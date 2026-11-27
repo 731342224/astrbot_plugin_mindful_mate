@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./logo.png" alt="心跳日程伴侣封面" width="220" />
   <h1>💓 心跳日程伴侣 (<code>astrbot_plugin_mindful_mate</code>)</h1>
-  <p><b>v2.6.0</b> · 适配 <code>AstrBot &gt;= 4.16</code></p>
+  <p><b>v2.6.1</b> · 适配 <code>AstrBot &gt;= 4.16</code></p>
   <p>集 <b>固定课表 · 单次日程 · 双模式每日任务 · 随手备忘 · 原生 Jev / Kev-4B 主动陪伴</b> 于一体的四模块全生命周期日程伴侣，采用极简四界面设计集成于 AstrBot 单侧边栏。</p>
 </div>
 
@@ -86,7 +86,7 @@
 ## 🚀 安装、无损迁移与首次使用建议
 
 ### 安装方式
-1. 在 AstrBot 管理后台「插件」页面上传发布压缩包 **`astrbot_plugin_mindful_mate_v2.6.0.zip`**（解压后顶层目录名为 `astrbot_plugin_mindful_mate`）。
+1. 在 AstrBot 管理后台「插件」页面上传发布压缩包 **`astrbot_plugin_mindful_mate_v2.6.1.zip`**（解压后顶层目录名为 `astrbot_plugin_mindful_mate`）。
 2. 如需导入导出 `.ics` 日历或使用原生网络依赖，请确保环境满足 `requirements.txt`：
    - `aiohttp>=3.9.0`
    - `icalendar>=5.0.0`
