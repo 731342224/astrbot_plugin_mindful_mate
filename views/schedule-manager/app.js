@@ -2382,14 +2382,16 @@ function bindUIEvents() {
 
 async function loadDayOverview() {
   try {
-    const res = await callBridgeApi(`day?date=${encodeURIComponent(state.todayDate)}`, "GET");
+    const res = await callBridgeApi("day", "POST", { date: state.todayDate });
     const payload = res?.data && res.data.day_overview ? res.data : res;
     if (payload && payload.day_overview) {
       state.dayOverview = payload.day_overview;
       renderTodayView();
+      renderDailyTasksLists();
     }
   } catch (err) {
     console.error("加载当日时间轴失败:", err);
+    showToast(`切换日期失败: ${err.message || err}`, "error");
   }
 }
 

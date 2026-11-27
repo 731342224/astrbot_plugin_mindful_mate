@@ -37,7 +37,7 @@ DECISION_MODEL_KEYWORDS = (
 TOPIC_HINT_MAP = {
     "just_finished": "刚结束一门课程或日程，顺势自然地关心对方刚才的体验或累不累",
     "upcoming_care": "接下来有即将开始的日程或带有情绪备注的安排，提前温柔关照一下",
-    "daily_task_nudge": "今天还有未打卡完成的每日任务/习惯，用轻松不催促的口吻顺便提醒一下",
+    "daily_task_nudge": "当前已有全天弹性任务或已过点的每日任务还未打卡，用轻松不催促的口吻顺便关心一下（严禁提前提及还没到点的定时任务）",
     "memo_followup": "记着对方未完成的随手备忘，自然地顺口关心或提醒一下",
     "casual_checkin": "距离上次互动有一段时间了，结合今天整体节奏自然地打个招呼",
 }
@@ -1086,6 +1086,23 @@ class ProactiveEngine:
             return await self._call_jev_via_main_llm(target_umo, status_card)
         return {"should_reach_out": False, "probability": 0.0, "reason": "unconfigured", "topic_hint": "", "protocol": "none"}
 
+    def _apply_decision_guards(
+        self, decision: Dict[str, Any], overview: Dict[str, Any], now: datetime
+    ) -> Dict[str, Any]:
+        """代码级硬兜底：若当前没有全天弹性或已过点的待打卡任务，强制拦截 daily_task_nudge 防止提前催促未到点任务。"""
+        guarded = dict(decision)
+        if guarded.get("should_reach_out") and str(guarded.get("topic_category", "")).strip() == "daily_task_nudge":
+            actionable, _ = self.manager.classify_pending_daily_tasks(overview.get("daily_tasks", []), now)
+            if not actionable:
+                guarded["should_reach_out"] = False
+                prev_reason = str(guarded.get("reason", "") or "").strip()
+                guarded["reason"] = (
+                    f"{prev_reason}｜已拦截：当前无已到点或全天弹性待打卡任务"
+                    if prev_reason
+                    else "已拦截：当前无已到点或全天弹性待打卡任务"
+                )
+        return guarded
+
     async def _check_jev_sentinel(self, now: datetime) -> bool:
         settings = self.storage.get_runtime_settings(self.plugin_config)
         if not settings.get("enable_jev_sentinel", True):
@@ -1135,6 +1152,7 @@ class ProactiveEngine:
 
         status_card = self._build_jev_status_card(now, silence_hours, overview, recent_turns)
         decision = await self._evaluate_decision(resolved, status_card, target_umo, threshold)
+        decision = self._apply_decision_guards(decision, overview, now)
 
         should = bool(decision.get("should_reach_out"))
         log_entry: Dict[str, Any] = {
@@ -1185,6 +1203,7 @@ class ProactiveEngine:
         status_card = self._build_jev_status_card(cur_dt, silence_hours, overview, recent_turns)
         t0 = time.monotonic()
         decision = await self._evaluate_decision(resolved, status_card, target_umo or "test", threshold)
+        decision = self._apply_decision_guards(decision, overview, cur_dt)
         latency_ms = int((time.monotonic() - t0) * 1000)
 
         return {
@@ -1224,12 +1243,18 @@ class ProactiveEngine:
         sched_txt = "；".join(sched_items) or "无今日日程"
 
         daily_tasks = overview.get("daily_tasks", [])
-        pending_daily = [t for t in daily_tasks if not t.get("done_today")]
         if daily_tasks:
-            done_cnt = len(daily_tasks) - len(pending_daily)
+            done_cnt = sum(1 for t in daily_tasks if t.get("done_today"))
+            actionable_daily, future_daily = self.manager.classify_pending_daily_tasks(daily_tasks, now)
+            cur_min = now.hour * 60 + now.minute
             pend_parts = []
-            for t in pending_daily[:4]:
-                t_mode = f"定时{t['time']}" if t.get("time") else "弹性"
+            for t in actionable_daily[:4]:
+                t_str = str(t.get("time") or "").strip()
+                if t_str:
+                    hh, mm = map(int, t_str.split(":"))
+                    t_mode = f"已过点{t_str}" if cur_min >= (hh * 60 + mm) else f"临近{t_str}"
+                else:
+                    t_mode = "弹性"
                 rep = t.get("repeat_label", "每天")
                 extra = []
                 if t.get("checklist_total"):
@@ -1238,8 +1263,17 @@ class ProactiveEngine:
                     extra.append(str(t["description"])[:40])
                 extra_txt = f",{'·'.join(extra)}" if extra else ""
                 pend_parts.append(f"{t['title']}({rep}·{t_mode},已坚持{t.get('streak', 0)}次{extra_txt})")
-            pend_txt = "；".join(pend_parts) or "今日全部完成"
-            daily_txt = f"完成 {done_cnt}/{len(daily_tasks)}｜未打卡：{pend_txt}"
+            fut_note = (
+                f"（另有 {len(future_daily)} 项定时任务尚未到点，到点由本地闹钟提醒，切勿提前提及或催促）"
+                if future_daily
+                else ""
+            )
+            if pend_parts:
+                daily_txt = f"完成 {done_cnt}/{len(daily_tasks)}｜当下待打卡：{'；'.join(pend_parts)}{fut_note}"
+            elif future_daily:
+                daily_txt = f"完成 {done_cnt}/{len(daily_tasks)}｜当下待打卡：无{fut_note}"
+            else:
+                daily_txt = f"完成 {done_cnt}/{len(daily_tasks)}｜今日全部完成"
         else:
             daily_txt = "今日无周期任务"
 
@@ -1333,7 +1367,7 @@ class ProactiveEngine:
                     "criteria": {
                         "just_finished": "A class or schedule just ended recently, good time to check in on how it went.",
                         "upcoming_care": "An upcoming schedule with emotional note or care-worthy plan is approaching.",
-                        "daily_task_nudge": "There are unchecked daily tasks or habits today worth a gentle nudge.",
+                        "daily_task_nudge": "There is at least one all-day flexible or already-due/overdue unchecked daily task listed under 当下待打卡 (never for future timed tasks before their scheduled time).",
                         "memo_followup": "There are unfinished casual memos suitable to mention lightly.",
                         "casual_checkin": "Long enough silence and pleasant context for a casual warm greeting.",
                         "do_not_disturb": "User just said goodbye, wants rest/focus, or context is unsuitable to interrupt.",
@@ -1382,7 +1416,7 @@ class ProactiveEngine:
             "你是潜意识主动关怀判别器。根据用户当前时间、沉默时长、今日课程与日程时间阶段（如刚结束某节课/某日程）、"
             "今日未打卡每日任务、未完成备忘录以及最近几轮真实对话语境，判断此刻是否自然且适合由陪伴角色主动发一条轻量关心消息。\n"
             "原则：1) 刚道别、用户明确表示要忙/休息/睡了、或语境沉重不宜打断时返回 false；"
-            "2) 刚结束某项课程/日程（如刚结束 5~60 分钟）、有待关心的备忘/每日任务/情绪备注、或长时间未联系且气氛合适时返回 true。\n"
+            "2) 刚结束某项课程/日程（如刚结束 5~60 分钟）、有待关心的备忘/「当下待打卡」中已到点或全天弹性任务/情绪备注、或长时间未联系且气氛合适时返回 true；切勿提前提及或催促尚未到点的定时任务。\n"
             "严格只输出 JSON：{\"should_reach_out\": true/false, \"reason\": \"简短原因\", \"topic_hint\": \"建议切入点\"}"
         )
 

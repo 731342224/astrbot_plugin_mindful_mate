@@ -758,6 +758,35 @@ class ScheduleManager:
         return None
 
     @staticmethod
+    def classify_pending_daily_tasks(
+        daily_tasks: List[Dict[str, Any]], now_dt: datetime
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """将当日未完成周期任务拆分为「当下待督促」与「未到点（未来）」，避免大模型提前念叨晚间定时任务。"""
+        cur_min = now_dt.hour * 60 + now_dt.minute
+        actionable: List[Dict[str, Any]] = []
+        future_timed: List[Dict[str, Any]] = []
+        for t in daily_tasks or []:
+            if t.get("done_today"):
+                continue
+            t_str = str(t.get("time") or "").strip()
+            t_min = _time_to_minutes(t_str) if t_str else None
+            if t_min is None:
+                actionable.append(t)
+            elif bool(t.get("effective_remind", t.get("remind"))):
+                # 轨道 A 准点必达任务：到点前交由本地闹钟准点处理；只有已过设定时间仍未打卡时才转入补催
+                if cur_min >= t_min:
+                    actionable.append(t)
+                else:
+                    future_timed.append(t)
+            else:
+                # 定时弹性任务：临近设定时间（<=60分钟）或已过点时进入当下待督促
+                if cur_min >= (t_min - 60):
+                    actionable.append(t)
+                else:
+                    future_timed.append(t)
+        return actionable, future_timed
+
+    @staticmethod
     def _format_banner_from_overview(now_dt: datetime, ov: Dict[str, Any]) -> str:
         now_hhmm = now_dt.strftime("%H:%M")
         if 1 <= ov["week_num"] <= ov["total_weeks"]:
@@ -801,8 +830,22 @@ class ScheduleManager:
         daily_part = ""
         if daily_tasks:
             done_cnt = sum(1 for t in daily_tasks if t.get("done_today"))
-            pending_titles = [t["title"][:10] for t in daily_tasks if not t.get("done_today")][:2]
-            pend_txt = f"(待:{','.join(pending_titles)})" if pending_titles else "(全完)"
+            actionable_tasks, future_tasks = ScheduleManager.classify_pending_daily_tasks(daily_tasks, now_dt)
+            if actionable_tasks:
+                act_labels = [
+                    f"{t['time'] + ' ' if t.get('time') else ''}{t['title'][:10]}"
+                    for t in actionable_tasks[:2]
+                ]
+                fut_suffix = f",未到点:{len(future_tasks)}项" if future_tasks else ""
+                pend_txt = f"(待:{','.join(act_labels)}{fut_suffix})"
+            elif future_tasks:
+                fut_labels = [
+                    f"{t.get('time', '')}{t['title'][:8]}"
+                    for t in future_tasks[:2]
+                ]
+                pend_txt = f"(未到点:{','.join(fut_labels)})"
+            else:
+                pend_txt = "(全完)"
             daily_part = f" | 每日: {done_cnt}/{len(daily_tasks)}{pend_txt}"
 
         banner = (

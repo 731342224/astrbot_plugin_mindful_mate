@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs
 
 from astrbot.api import llm_tool, logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -29,7 +30,7 @@ BANNER_PREFIX = "[实时状态看板 |"
     PLUGIN_NAME,
     "夜玄",
     "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生 Jev/Kev-4B 主动陪伴管家",
-    "2.7.1",
+    "2.7.3",
     "https://github.com/731342224/astrbot_plugin_schedule",
 )
 class SchedulePlugin(Star):
@@ -50,7 +51,7 @@ class SchedulePlugin(Star):
 
         self._register_web_apis()
         logger.info(
-            f"[{PLUGIN_NAME}] v2.7.1 已初始化 | 数据目录: {self.storage.data_dir} | "
+            f"[{PLUGIN_NAME}] v2.7.3 已初始化 | 数据目录: {self.storage.data_dir} | "
             f"主动引擎: {'启用' if self.proactive_engine else '关闭'}"
         )
 
@@ -352,12 +353,35 @@ class SchedulePlugin(Star):
             logger.warning(f"[{PLUGIN_NAME}] 解析请求 JSON 失败: {e}")
         return {}
 
+    def _get_query_param(self, key: str, default: str = "") -> str:
+        """兼容 Quart/Flask (args)、Starlette (query_params)、query dict 与原始 query_string。"""
+        for attr in ("args", "query_params", "query"):
+            mapping = getattr(request, attr, None)
+            if mapping is not None and hasattr(mapping, "get"):
+                try:
+                    val = mapping.get(key)
+                    if val is not None and str(val).strip():
+                        return str(val).strip()
+                except Exception:
+                    pass
+        raw_qs = getattr(request, "query_string", None)
+        if raw_qs:
+            try:
+                qs_text = raw_qs.decode("utf-8", errors="ignore") if isinstance(raw_qs, (bytes, bytearray)) else str(raw_qs)
+                parsed = parse_qs(qs_text, keep_blank_values=False)
+                vals = parsed.get(key)
+                if vals and str(vals[0]).strip():
+                    return str(vals[0]).strip()
+            except Exception:
+                pass
+        return default
+
     def _register_web_apis(self) -> None:
         if not hasattr(self.context, "register_web_api"):
             return
         routes = [
             (f"/{PLUGIN_NAME}/overview", self.api_overview, ["GET"], "获取学期配置、课程、今日时间轴、备忘与引擎状态"),
-            (f"/{PLUGIN_NAME}/day", self.api_day_overview, ["GET"], "获取指定日期的课程与日程时间轴"),
+            (f"/{PLUGIN_NAME}/day", self.api_day_overview, ["GET", "POST"], "获取指定日期的课程与日程时间轴"),
             (f"/{PLUGIN_NAME}/day/mute", self.api_day_mute, ["POST"], "一键静音或恢复指定日期全部闹钟"),
             (f"/{PLUGIN_NAME}/config/save", self.api_config_save, ["POST"], "保存学期与作息设置"),
             (f"/{PLUGIN_NAME}/import", self.api_import, ["POST"], "导入 .ics 或 .json 课表"),
@@ -441,9 +465,12 @@ class SchedulePlugin(Star):
 
     async def api_day_overview(self):
         try:
-            date_q = "today"
-            if hasattr(request, "query") and request.query:
-                date_q = str(request.query.get("date", "today") or "today")
+            date_q = ""
+            if getattr(request, "method", "GET") == "POST":
+                body = await self._parse_request_json()
+                date_q = str(body.get("date") or "").strip()
+            if not date_q:
+                date_q = self._get_query_param("date", "today") or "today"
             return json_response({"status": "ok", "day_overview": self.manager.get_day_overview(date_str=date_q)})
         except Exception as e:
             return error_response(str(e), status=400)
@@ -1074,10 +1101,10 @@ class SchedulePlugin(Star):
             body = {}
             if getattr(request, "method", "POST") == "POST":
                 body = await self._parse_request_json()
-            elif hasattr(request, "query"):
+            else:
                 body = {
-                    "file_type": request.query.get("file_type", "ics"),
-                    "profile_id": request.query.get("profile_id", ""),
+                    "file_type": self._get_query_param("file_type", "ics"),
+                    "profile_id": self._get_query_param("profile_id", ""),
                 }
 
             file_type = str(body.get("file_type", "ics")).strip().lower()
