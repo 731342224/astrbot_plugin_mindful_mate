@@ -50,6 +50,7 @@ DEFAULT_RUNTIME_SETTINGS: Dict[str, Any] = {
     "jev_check_interval_min": 45,
     "chat_cooldown_hours": 3.0,
     "trash_retention_days": 7,
+    "jev_log_retention_days": 7,
 }
 
 COURSE_PALETTE = [
@@ -1304,6 +1305,7 @@ class ScheduleStorage:
             "jev_check_interval_min": _coerce_int(_val("jev_check_interval_min"), 45, minimum=1),
             "chat_cooldown_hours": cd_val,
             "trash_retention_days": min(90, _coerce_int(_val("trash_retention_days"), 7, minimum=1)),
+            "jev_log_retention_days": min(365, _coerce_int(_val("jev_log_retention_days"), 7, minimum=0)),
         }
 
     def _purge_legacy_settings_overrides(self) -> None:
@@ -1448,15 +1450,137 @@ class ScheduleStorage:
             state["pinned_umo"] = ""
             self.save_state(state)
 
-    def append_jev_log(self, entry: Dict[str, Any], max_items: int = 8) -> None:
+    @staticmethod
+    def _resolve_log_ts(entry: Dict[str, Any]) -> float:
+        raw_ts = entry.get("ts")
+        if raw_ts is not None:
+            try:
+                val = float(raw_ts)
+                if val > 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+        raw_time = str(entry.get("time", "") or "").strip()
+        if raw_time:
+            try:
+                return datetime.strptime(raw_time[:19], "%Y-%m-%d %H:%M:%S").timestamp()
+            except Exception:
+                pass
+        return 0.0
+
+    def append_jev_log(
+        self, entry: Dict[str, Any], max_items: Optional[int] = None, now_ts: Optional[float] = None
+    ) -> Dict[str, Any]:
+        cur_ts = float(now_ts if now_ts is not None else time.time())
+        with self._lock:
+            state = self.load_state()
+            item = dict(entry)
+            if not item.get("id"):
+                item["id"] = f"log_{_short_uuid()}"
+            if not item.get("ts"):
+                item["ts"] = self._resolve_log_ts(item) or cur_ts
+            logs = [item] + list(state.get("jev_logs", []))
+            if max_items is not None and int(max_items) > 0:
+                logs = logs[: int(max_items)]
+            ret_days = min(
+                365,
+                _coerce_int(self.get_runtime_settings().get("jev_log_retention_days"), 7, minimum=0),
+            )
+            if ret_days > 0:
+                cutoff = cur_ts - ret_days * 86400.0
+                filtered = []
+                for lg in logs:
+                    if not isinstance(lg, dict):
+                        continue
+                    lg_ts = self._resolve_log_ts(lg)
+                    if lg_ts <= 0 or lg_ts >= cutoff:
+                        filtered.append(lg)
+                logs = filtered
+            state["jev_logs"] = logs
+            self.save_state(state)
+            return item
+
+    def purge_expired_jev_logs(
+        self, retention_days: Optional[int] = None, now_ts: Optional[float] = None
+    ) -> int:
+        cur_ts = float(now_ts if now_ts is not None else time.time())
+        with self._lock:
+            if retention_days is None:
+                retention_days = self.get_runtime_settings().get("jev_log_retention_days", 7)
+            days = min(365, _coerce_int(retention_days, 7, minimum=0))
+            if days <= 0:
+                return 0
+            state = self.load_state()
+            logs = list(state.get("jev_logs", []))
+            if not logs:
+                return 0
+            cutoff = cur_ts - days * 86400.0
+            kept: List[Dict[str, Any]] = []
+            purged = 0
+            for lg in logs:
+                if not isinstance(lg, dict):
+                    purged += 1
+                    continue
+                lg_ts = self._resolve_log_ts(lg)
+                if lg_ts > 0 and lg_ts < cutoff:
+                    purged += 1
+                else:
+                    kept.append(lg)
+            if purged > 0:
+                state["jev_logs"] = kept
+                self.save_state(state)
+            return purged
+
+    def delete_jev_log(self, log_id: str = "", index: Optional[int] = None) -> bool:
+        key = str(log_id or "").strip()
         with self._lock:
             state = self.load_state()
             logs = list(state.get("jev_logs", []))
-            logs.insert(0, dict(entry))
-            state["jev_logs"] = logs[:max_items]
+            if not logs:
+                return False
+            if key:
+                new_logs = [lg for lg in logs if str((lg or {}).get("id", "")) != key]
+                if len(new_logs) != len(logs):
+                    state["jev_logs"] = new_logs
+                    self.save_state(state)
+                    return True
+            if index is not None:
+                try:
+                    idx = int(index)
+                except (TypeError, ValueError):
+                    return False
+                if 0 <= idx < len(logs):
+                    logs.pop(idx)
+                    state["jev_logs"] = logs
+                    self.save_state(state)
+                    return True
+            return False
+
+    def clear_jev_logs(self, tests_only: bool = False) -> int:
+        with self._lock:
+            state = self.load_state()
+            logs = list(state.get("jev_logs", []))
+            if not logs:
+                return 0
+            if tests_only:
+                kept = [
+                    lg
+                    for lg in logs
+                    if str((lg or {}).get("protocol", "")) != "manual_test"
+                    and "[manual_test]" not in str((lg or {}).get("topic_hint", ""))
+                ]
+                removed = len(logs) - len(kept)
+                if removed > 0:
+                    state["jev_logs"] = kept
+                    self.save_state(state)
+                return removed
+            removed = len(logs)
+            state["jev_logs"] = []
             self.save_state(state)
+            return removed
 
     def get_session_state(self) -> Dict[str, Any]:
+        self.purge_expired_jev_logs()
         state = self.load_state()
         pinned = str(state.get("pinned_umo", "")).strip()
         active = str(state.get("active_umo", "")).strip()

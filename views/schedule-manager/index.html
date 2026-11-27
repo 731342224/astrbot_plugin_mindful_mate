@@ -766,8 +766,31 @@
       <div id="sub-set-logs" class="set-subpanel">
         <div class="card">
           <div class="card-header events-list-header">
-            <h2>📋 最近判断模型评估记录</h2>
-            <button type="button" class="btn btn-outline btn-xs" id="refreshLogsBtn">↻ 刷新记录</button>
+            <div>
+              <h2>📋 判断模型与推送评估记录 (<span id="jevLogsCount">0</span>)</h2>
+              <span class="muted-subtip">不设条数上限，按右侧自动清理周期静默过期（可设为关闭长期保留）</span>
+            </div>
+            <div class="logs-toolbar-row">
+              <div class="filter-pills" id="jevLogFilterPills">
+                <button type="button" class="btn btn-xs btn-primary log-filter-btn" data-log-filter="all">全部</button>
+                <button type="button" class="btn btn-xs btn-outline log-filter-btn" data-log-filter="sent">仅已推送</button>
+                <button type="button" class="btn btn-xs btn-outline log-filter-btn" data-log-filter="skip">暂不打扰</button>
+                <button type="button" class="btn btn-xs btn-outline log-filter-btn" data-log-filter="test">🧪 手动测试</button>
+              </div>
+              <label class="adv-custom-wrap" for="jevLogRetentionSelect">
+                <span>自动清理</span>
+                <select id="jevLogRetentionSelect" class="form-select" style="width: auto; padding: 4px 8px;">
+                  <option value="3">3 天</option>
+                  <option value="7" selected>7 天</option>
+                  <option value="14">14 天</option>
+                  <option value="30">30 天</option>
+                  <option value="0">关闭（长期保留）</option>
+                </select>
+              </label>
+              <button type="button" class="btn btn-outline btn-xs" id="clearTestLogsBtn" title="仅清除手动测试推送记录">🧪 清测试</button>
+              <button type="button" class="btn btn-danger btn-xs" id="clearAllLogsBtn">🧹 清空日志</button>
+              <button type="button" class="btn btn-outline btn-xs" id="refreshLogsBtn">↻ 刷新</button>
+            </div>
           </div>
           <div id="jevLogsContainer" class="events-list"></div>
         </div>

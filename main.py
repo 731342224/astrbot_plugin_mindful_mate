@@ -29,7 +29,7 @@ BANNER_PREFIX = "[实时状态看板 |"
     PLUGIN_NAME,
     "夜玄",
     "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生 Jev/Kev-4B 主动陪伴管家",
-    "2.7.0",
+    "2.7.1",
     "https://github.com/731342224/astrbot_plugin_schedule",
 )
 class SchedulePlugin(Star):
@@ -50,7 +50,7 @@ class SchedulePlugin(Star):
 
         self._register_web_apis()
         logger.info(
-            f"[{PLUGIN_NAME}] v2.7.0 已初始化 | 数据目录: {self.storage.data_dir} | "
+            f"[{PLUGIN_NAME}] v2.7.1 已初始化 | 数据目录: {self.storage.data_dir} | "
             f"主动引擎: {'启用' if self.proactive_engine else '关闭'}"
         )
 
@@ -854,6 +854,24 @@ class SchedulePlugin(Star):
                 msg = "已解除目标会话锁定"
             elif action == "rescan":
                 msg = "已重新扫描可用判断模型与提供商"
+            elif action == "set_log_retention":
+                days = int(body.get("days", 7) if body.get("days") is not None else 7)
+                saved = await self._apply_runtime_settings({"jev_log_retention_days": days})
+                ret = int(saved.get("jev_log_retention_days", 7))
+                self.storage.purge_expired_jev_logs(retention_days=ret)
+                msg = f"评估日志自动清理已设为 {ret} 天" if ret > 0 else "已关闭评估日志自动清理（长期保留全部记录）"
+            elif action == "delete_log":
+                ok = self.storage.delete_jev_log(
+                    log_id=str(body.get("id") or body.get("log_id") or "").strip(),
+                    index=body.get("index"),
+                )
+                msg = "已移除该条评估日志" if ok else "未找到该条评估日志"
+            elif action == "clear_test_logs":
+                removed_cnt = self.storage.clear_jev_logs(tests_only=True)
+                msg = f"已清理 {removed_cnt} 条手动测试记录"
+            elif action == "clear_logs":
+                removed_cnt = self.storage.clear_jev_logs(tests_only=False)
+                msg = f"已清空全部评估日志（共 {removed_cnt} 条）"
             else:
                 updates: Dict[str, Any] = {}
                 for key in (
@@ -877,6 +895,7 @@ class SchedulePlugin(Star):
                     "jev_check_interval_min",
                     "chat_cooldown_hours",
                     "trash_retention_days",
+                    "jev_log_retention_days",
                 ):
                     if key in body:
                         updates[key] = body[key]

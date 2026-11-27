@@ -61,6 +61,8 @@ const state = {
   trash: [],
   todayCompletedExpanded: false,
   emptyTrashConfirmTimer: null,
+  logFilter: "all",
+  clearLogsConfirmTimer: null,
   availableProviders: [],
   settings: {
     enable_proactive_reminder: false,
@@ -85,6 +87,7 @@ const state = {
     jev_check_interval_min: 45,
     chat_cooldown_hours: 3.0,
     trash_retention_days: 7,
+    jev_log_retention_days: 7,
   },
   clearJevKeyPending: false,
   sessionState: { active_umo: "", pinned_umo: "", target_umo: "", sessions: {}, jev_logs: [] },
@@ -2349,6 +2352,21 @@ function bindUIEvents() {
     await loadOverview(true);
     showToast("已刷新评估记录", "success");
   });
+  document.querySelectorAll(".log-filter-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.logFilter = btn.dataset.logFilter || "all";
+      document.querySelectorAll(".log-filter-btn").forEach((b) => {
+        b.classList.remove("btn-primary");
+        b.classList.add("btn-outline");
+      });
+      btn.classList.remove("btn-outline");
+      btn.classList.add("btn-primary");
+      renderJevLogs();
+    });
+  });
+  document.getElementById("jevLogRetentionSelect")?.addEventListener("change", handleLogRetentionChange);
+  document.getElementById("clearTestLogsBtn")?.addEventListener("click", handleClearTestLogs);
+  document.getElementById("clearAllLogsBtn")?.addEventListener("click", handleClearAllLogs);
 
   document.getElementById("presetJevBtn")?.addEventListener("click", () => applyJudgePreset("jev"));
   document.getElementById("presetKevBtn")?.addEventListener("click", () => applyJudgePreset("kev"));
@@ -3731,36 +3749,159 @@ function renderProactiveTab() {
 
   const logsEl = document.getElementById("jevLogsContainer");
   if (logsEl) {
-    const logs = Array.isArray(ss.jev_logs) ? ss.jev_logs : [];
-    if (!logs.length) {
-      logsEl.innerHTML = `<div class="empty-state">暂无判断模型评估日志。开启主动引擎或点击上方“立即测一次判别打分”即可查看。</div>`;
-    } else {
-      logsEl.innerHTML = logs
-        .map((log) => {
-          const probStr = typeof log.probability === "number" ? ` · 概率 ${log.probability.toFixed(2)}` : "";
-          const protoStr = log.protocol ? ` · ${log.protocol}` : "";
-          const previewHtml = log.sent_preview
-            ? `<div class="event-meta-line"><span>📨 ${escapeHtml(log.sent_preview)}</span></div>`
-            : "";
-          return `
-          <div class="event-row">
-            <div class="event-info-main">
-              <div class="event-title-line">
-                <span class="event-type-tag ${log.should_reach_out ? "custom" : ""}">
-                  ${log.should_reach_out ? "✅ 放行搭话" : "⏸️ 暂不打扰"}
-                </span>
-                <span class="event-title-text">${escapeHtml(log.topic_hint || log.reason || "评估完成")}</span>
-              </div>
-              <div class="event-meta-line">
-                <span>🕒 ${escapeHtml(log.time || "")}${escapeHtml(probStr)}${escapeHtml(protoStr)}</span>
-                <span>💬 ${escapeHtml(log.reason || "")}</span>
-              </div>
-              ${previewHtml}
-            </div>
-          </div>`;
-        })
-        .join("");
+    renderJevLogs();
+  }
+}
+
+function renderJevLogs() {
+  const logsEl = document.getElementById("jevLogsContainer");
+  const countEl = document.getElementById("jevLogsCount");
+  const retSel = document.getElementById("jevLogRetentionSelect");
+  const allLogs = Array.isArray(state.sessionState?.jev_logs) ? state.sessionState.jev_logs : [];
+
+  if (countEl) countEl.textContent = String(allLogs.length);
+  if (retSel && state.settings && state.settings.jev_log_retention_days !== undefined) {
+    const val = String(state.settings.jev_log_retention_days);
+    if (Array.from(retSel.options).some((o) => o.value === val)) {
+      retSel.value = val;
     }
+  }
+  if (!logsEl) return;
+
+  const isTestEntry = (lg) =>
+    lg?.protocol === "manual_test" || String(lg?.topic_hint || "").includes("[manual_test]");
+
+  const indexed = allLogs.map((log, origIndex) => ({ log, origIndex }));
+  const filtered = indexed.filter(({ log }) => {
+    if (state.logFilter === "sent") return Boolean(log?.should_reach_out);
+    if (state.logFilter === "skip") return !log?.should_reach_out;
+    if (state.logFilter === "test") return isTestEntry(log);
+    return true;
+  });
+
+  if (!filtered.length) {
+    logsEl.innerHTML = `<div class="empty-state">${
+      allLogs.length ? "当前筛选条件下暂无评估记录。" : "暂无判断模型评估日志。开启主动引擎或点击“立即测一次判别打分”即可查看。"
+    }</div>`;
+    return;
+  }
+
+  logsEl.innerHTML = "";
+  for (const { log, origIndex } of filtered) {
+    const isTest = isTestEntry(log);
+    const proto = String(log.protocol || "");
+    const isAlarm = proto.endsWith("_alarm");
+    const probStr = typeof log.probability === "number" ? ` · 概率 ${log.probability.toFixed(2)}` : "";
+    const protoStr = proto ? ` · ${proto}` : "";
+    const tagClass = isTest ? "test-tag" : isAlarm ? "alarm-tag" : log.should_reach_out ? "custom" : "";
+    const tagText = isTest
+      ? "🧪 手动测试"
+      : isAlarm
+      ? "🔔 闹钟必达"
+      : log.should_reach_out
+      ? "✅ 放行搭话"
+      : "⏸️ 暂不打扰";
+    const previewHtml = log.sent_preview
+      ? `<div class="event-meta-line"><span>📨 ${escapeHtml(log.sent_preview)}</span></div>`
+      : "";
+
+    const row = document.createElement("div");
+    row.className = "event-row";
+    row.innerHTML = `
+      <div class="event-info-main">
+        <div class="event-title-line">
+          <span class="event-type-tag ${tagClass}">${tagText}</span>
+          <span class="event-title-text">${escapeHtml(log.topic_hint || log.reason || "评估完成")}</span>
+        </div>
+        <div class="event-meta-line">
+          <span>🕒 ${escapeHtml(log.time || "")}${escapeHtml(probStr)}${escapeHtml(protoStr)}</span>
+          <span>💬 ${escapeHtml(log.reason || "")}</span>
+        </div>
+        ${previewHtml}
+      </div>
+      <div class="timeline-controls">
+        <button type="button" class="btn btn-ghost btn-xs log-del-btn" title="删除此条日志">×</button>
+      </div>
+    `;
+    row.querySelector(".log-del-btn").addEventListener("click", () =>
+      handleDeleteJevLog(log.id || "", origIndex)
+    );
+    logsEl.appendChild(row);
+  }
+}
+
+async function handleLogRetentionChange(e) {
+  const days = parseInt(e.target.value || "7", 10);
+  const safeDays = isNaN(days) ? 7 : days;
+  try {
+    const res = await callBridgeApi("proactive/settings", "POST", {
+      action: "set_log_retention",
+      days: safeDays,
+    });
+    const data = res?.data || res;
+    if (data.settings) state.settings = { ...state.settings, ...data.settings };
+    if (data.session_state) state.sessionState = data.session_state;
+    renderJevLogs();
+    showToast(data.message || "日志清理策略已更新", "success");
+  } catch (err) {
+    showToast(`更新日志清理策略失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleDeleteJevLog(logId, index) {
+  try {
+    const res = await callBridgeApi("proactive/settings", "POST", {
+      action: "delete_log",
+      id: logId,
+      index,
+    });
+    const data = res?.data || res;
+    if (data.session_state) state.sessionState = data.session_state;
+    renderJevLogs();
+    showToast("已删除该条日志", "success");
+  } catch (err) {
+    showToast(`删除日志失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleClearTestLogs() {
+  try {
+    const res = await callBridgeApi("proactive/settings", "POST", { action: "clear_test_logs" });
+    const data = res?.data || res;
+    if (data.session_state) state.sessionState = data.session_state;
+    renderJevLogs();
+    showToast(data.message || "已清理手动测试日志", "success");
+  } catch (err) {
+    showToast(`清理失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleClearAllLogs() {
+  const btn = document.getElementById("clearAllLogsBtn");
+  if (!btn) return;
+  const allLogs = Array.isArray(state.sessionState?.jev_logs) ? state.sessionState.jev_logs : [];
+  if (!allLogs.length) return showToast("当前没有评估日志", "info");
+  if (btn.dataset.confirming !== "1") {
+    btn.dataset.confirming = "1";
+    btn.textContent = "⚠️ 再点确认清空";
+    clearTimeout(state.clearLogsConfirmTimer);
+    state.clearLogsConfirmTimer = setTimeout(() => {
+      btn.dataset.confirming = "0";
+      btn.textContent = "🧹 清空日志";
+    }, 3000);
+    return;
+  }
+  btn.dataset.confirming = "0";
+  btn.textContent = "🧹 清空日志";
+  clearTimeout(state.clearLogsConfirmTimer);
+  try {
+    const res = await callBridgeApi("proactive/settings", "POST", { action: "clear_logs" });
+    const data = res?.data || res;
+    if (data.session_state) state.sessionState = data.session_state;
+    renderJevLogs();
+    showToast(data.message || "已清空全部评估日志", "success");
+  } catch (err) {
+    showToast(`清空日志失败: ${err.message || err}`, "error");
   }
 }
 

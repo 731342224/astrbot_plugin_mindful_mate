@@ -887,6 +887,7 @@ class ProactiveEngine:
         today_str = cur_dt.strftime("%Y-%m-%d")
         self.storage.cleanup_triggered_keys(today_str)
         self.storage.purge_expired_trash(now_ts=cur_dt.timestamp())
+        self.storage.purge_expired_jev_logs(now_ts=cur_dt.timestamp())
 
         hard_fired = await self._check_hard_reminders(cur_dt)
         soft_fired = await self._check_jev_sentinel(cur_dt)
