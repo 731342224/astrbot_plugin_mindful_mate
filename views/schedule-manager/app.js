@@ -58,6 +58,9 @@ const state = {
   dayOverview: null,
   memos: [],
   dailyTasks: [],
+  trash: [],
+  todayCompletedExpanded: false,
+  emptyTrashConfirmTimer: null,
   availableProviders: [],
   settings: {
     enable_proactive_reminder: false,
@@ -81,6 +84,7 @@ const state = {
     jev_api_key_masked: "",
     jev_check_interval_min: 45,
     chat_cooldown_hours: 3.0,
+    trash_retention_days: 7,
   },
   clearJevKeyPending: false,
   sessionState: { active_umo: "", pinned_umo: "", target_umo: "", sessions: {}, jev_logs: [] },
@@ -304,6 +308,9 @@ async function loadOverview(preserveSelectedWeek = false) {
     if (payload && Array.isArray(payload.daily_tasks)) {
       state.dailyTasks = payload.daily_tasks;
     }
+    if (payload && Array.isArray(payload.trash)) {
+      state.trash = payload.trash;
+    }
     if (payload && Array.isArray(payload.available_providers)) {
       state.availableProviders = payload.available_providers;
     }
@@ -336,6 +343,7 @@ async function loadOverview(preserveSelectedWeek = false) {
     renderTodayView();
     renderMemosLists();
     renderDailyTasksLists();
+    renderTrashList();
     renderProactiveTab();
     populateTargetCoursesSelect();
   } catch (err) {
@@ -1541,14 +1549,17 @@ function renderEventsList() {
 
     row.querySelector(".delete-evt-btn").addEventListener("click", async () => {
       try {
-        await callBridgeApi("events/save", "POST", {
+        const res = await callBridgeApi("events/save", "POST", {
           action: "delete",
           event: { id: evt.id },
         });
-        showToast(`已删除记录：${evt.title}`, "success");
+        const data = res?.data || res;
+        if (Array.isArray(data?.trash)) state.trash = data.trash;
+        renderTrashList();
+        showToast(`已移入回收站：${evt.title}`, "success");
         await Promise.all([loadEvents(), loadDayOverview()]);
       } catch (err) {
-        showToast(`删除失败: ${err.message || err}`, "error");
+        showToast(`移入回收站失败: ${err.message || err}`, "error");
       }
     });
 
@@ -2267,6 +2278,24 @@ function bindUIEvents() {
   document.getElementById("todayDailyTaskForm")?.addEventListener("submit", handleTodayDailyTaskSubmit);
   document.getElementById("tabDailyTaskForm")?.addEventListener("submit", handleTabDailyTaskSubmit);
 
+  document.getElementById("todayCompletedToggleBtn")?.addEventListener("click", () => {
+    state.todayCompletedExpanded = !state.todayCompletedExpanded;
+    const listEl = document.getElementById("todayCompletedList");
+    const chevEl = document.getElementById("todayCompletedChevron");
+    if (listEl) listEl.style.display = state.todayCompletedExpanded ? "flex" : "none";
+    if (chevEl) chevEl.textContent = state.todayCompletedExpanded ? "▾" : "▸";
+  });
+
+  document.getElementById("archiveCompletedEventsBtn")?.addEventListener("click", handleArchiveCompletedEvents);
+  document.getElementById("openAddDailyTaskModalBtn")?.addEventListener("click", () => openDailyTaskModal(null));
+  document.getElementById("dailyTaskModalForm")?.addEventListener("submit", handleDailyTaskModalSubmit);
+  document.getElementById("dtModalRepeatType")?.addEventListener("change", syncDailyTaskModalRepeatUI);
+  document.querySelectorAll(".dt-wd-pill").forEach((pill) => {
+    pill.addEventListener("click", () => pill.classList.toggle("selected"));
+  });
+  document.getElementById("trashRetentionSelect")?.addEventListener("change", handleTrashRetentionChange);
+  document.getElementById("emptyTrashBtn")?.addEventListener("click", handleEmptyTrash);
+
   document.querySelectorAll(".evt-filter-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.eventFilter = btn.dataset.filter || "all";
@@ -2486,13 +2515,14 @@ async function clearDayScheduleOverride(eventId) {
   }
 }
 
-async function toggleDayScheduleRemind(eventId, remind) {
+async function toggleDayScheduleRemind(eventId, patch = {}) {
+  const bodyPatch = typeof patch === "boolean" ? { remind: patch } : { ...(patch || {}) };
   try {
     const res = await callBridgeApi("schedule/toggle", "POST", {
       id: eventId,
       scope: "day",
       date: state.todayDate,
-      remind: Boolean(remind),
+      ...bodyPatch,
     });
     const data = res?.data || res;
     if (data.day_overview) {
@@ -2504,10 +2534,61 @@ async function toggleDayScheduleRemind(eventId, remind) {
     }
     syncAdvanceStatsFromPayload(data);
     renderTodayView();
-    showToast(data.message || "已更新今日日程提醒状态", "success");
+    showToast(data.message || "已仅更新今日日程安排", "success");
   } catch (err) {
     showToast(`更新日程失败: ${err.message || err}`, "error");
     await loadDayOverview();
+  }
+}
+
+async function toggleDayDailyTask(taskId, patch = {}) {
+  try {
+    const res = await callBridgeApi("daily_tasks", "POST", {
+      id: taskId,
+      scope: "day",
+      date: state.todayDate,
+      ...(patch || {}),
+    });
+    const data = res?.data || res;
+    if (data.day_overview) {
+      state.dayOverview = data.day_overview;
+    } else if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    } else {
+      await loadDayOverview();
+    }
+    syncAdvanceStatsFromPayload(data);
+    renderDailyTasksLists();
+    renderTodayView();
+    showToast(data.message || "已仅更新今日周期任务设置", "success");
+  } catch (err) {
+    showToast(`更新今日任务失败: ${err.message || err}`, "error");
+    await loadDayOverview();
+  }
+}
+
+async function clearDayDailyTaskOverride(taskId) {
+  try {
+    const res = await callBridgeApi("daily_tasks", "POST", {
+      id: taskId,
+      scope: "day",
+      date: state.todayDate,
+      clear_override: true,
+    });
+    const data = res?.data || res;
+    if (data.day_overview) {
+      state.dayOverview = data.day_overview;
+    } else if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    } else {
+      await loadDayOverview();
+    }
+    syncAdvanceStatsFromPayload(data);
+    renderDailyTasksLists();
+    renderTodayView();
+    showToast(data.message || "已撤回今日临时修改，恢复跟随任务模板", "success");
+  } catch (err) {
+    showToast(`撤回失败: ${err.message || err}`, "error");
   }
 }
 
@@ -2677,6 +2758,137 @@ async function handleTodayQuickScheduleSubmit(e) {
   }
 }
 
+function buildTaskChecklistHtml(taskId, checklist, doneIndices) {
+  if (!Array.isArray(checklist) || !checklist.length) return "";
+  const doneSet = new Set(Array.isArray(doneIndices) ? doneIndices : []);
+  return `<div class="task-checklist">${checklist
+    .map((step, idx) => {
+      const checked = doneSet.has(idx);
+      return `<label class="task-checklist-item ${checked ? "is-checked" : ""}">
+        <input type="checkbox" class="task-ck-box" data-task-id="${escapeHtml(taskId)}" data-index="${idx}" ${
+        checked ? "checked" : ""
+      } />
+        <span>${escapeHtml(step)}</span>
+      </label>`;
+    })
+    .join("")}</div>`;
+}
+
+function attachChecklistHandlers(containerEl, taskId) {
+  containerEl.querySelectorAll(".task-ck-box").forEach((box) => {
+    box.addEventListener("change", (ev) => {
+      const idx = parseInt(ev.target.dataset.index || "0", 10);
+      handleDailyTaskOp("toggle_checklist", taskId, {
+        index: idx,
+        checked: ev.target.checked,
+        date: state.todayDate,
+      });
+    });
+  });
+}
+
+function renderTodayCompletedList(completedItems) {
+  const secEl = document.getElementById("todayCompletedSection");
+  const countEl = document.getElementById("todayCompletedCount");
+  const listEl = document.getElementById("todayCompletedList");
+  const chevEl = document.getElementById("todayCompletedChevron");
+  if (!secEl || !listEl || !countEl) return;
+
+  const items = Array.isArray(completedItems) ? completedItems : [];
+  countEl.textContent = String(items.length);
+  if (!items.length) {
+    secEl.style.display = "none";
+    listEl.innerHTML = "";
+    return;
+  }
+
+  secEl.style.display = "block";
+  listEl.style.display = state.todayCompletedExpanded ? "flex" : "none";
+  if (chevEl) chevEl.textContent = state.todayCompletedExpanded ? "▾" : "▸";
+  listEl.innerHTML = "";
+
+  for (const item of items) {
+    const kind = item.kind;
+    const tagTxt =
+      kind === "course"
+        ? "📚 固定课程"
+        : kind === "daily_task"
+        ? "🔁 周期任务"
+        : kind === "memo"
+        ? "📝 备忘"
+        : "📌 单次日程";
+    const statusTxt = kind === "course" ? "已结束" : item.status_label || "已完成";
+    const timePart =
+      item.start_time && item.start_time !== "00:00"
+        ? item.end_time
+          ? `${item.start_time}-${item.end_time}`
+          : item.start_time
+        : kind === "memo"
+        ? "今日完成"
+        : "全天";
+    const row = document.createElement("div");
+    row.className = "timeline-row is-muted-done";
+    row.innerHTML = `
+      <div class="timeline-left">
+        <div class="timeline-clock">
+          <span>${escapeHtml(timePart)}</span>
+          <span class="timeline-clock-sub">${escapeHtml(statusTxt)}</span>
+        </div>
+        <div class="event-info-main">
+          <div class="event-title-line">
+            <span class="event-type-tag">${tagTxt}</span>
+            <span class="event-title-text">${escapeHtml(item.title)}</span>
+            <span class="phase-badge ended">${escapeHtml(statusTxt)}</span>
+            ${item.repeat_label ? `<span class="repeat-cycle-badge">${escapeHtml(item.repeat_label)}</span>` : ""}
+          </div>
+          ${item.location || item.note ? `<div class="event-meta-line">${item.location ? `<span>📍 ${escapeHtml(item.location)}</span>` : ""}${item.note ? `<span>💬 ${escapeHtml(item.note)}</span>` : ""}</div>` : ""}
+        </div>
+      </div>
+      <div class="timeline-controls">
+        ${
+          kind === "course"
+            ? `<span class="slot-meta-text">已下课</span>`
+            : `<button type="button" class="btn btn-outline btn-xs completed-undo-btn">↩️ 撤销</button>`
+        }
+        ${
+          kind === "custom_event" || kind === "memo"
+            ? `<button type="button" class="btn btn-ghost btn-xs completed-trash-btn" title="移入回收站">🗑️ 回收站</button>`
+            : ""
+        }
+      </div>
+    `;
+
+    row.querySelector(".completed-undo-btn")?.addEventListener("click", () => {
+      if (kind === "daily_task") {
+        handleDailyTaskOp("toggle_done", item.id, { done: false, date: state.todayDate });
+      } else if (kind === "memo") {
+        handleMemoOp("toggle", item.id, false);
+      } else {
+        toggleScheduleItem(item.id, { done: false });
+      }
+    });
+
+    row.querySelector(".completed-trash-btn")?.addEventListener("click", async () => {
+      if (kind === "memo") {
+        await handleMemoOp("delete", item.id);
+      } else {
+        try {
+          const res = await callBridgeApi("events/save", "POST", { action: "delete", event: { id: item.id } });
+          const data = res?.data || res;
+          if (Array.isArray(data?.trash)) state.trash = data.trash;
+          renderTrashList();
+          showToast(`已移入回收站：${item.title}`, "success");
+          await Promise.all([loadEvents(), loadDayOverview()]);
+        } catch (err) {
+          showToast(`移入回收站失败: ${err.message || err}`, "error");
+        }
+      }
+    });
+
+    listEl.appendChild(row);
+  }
+}
+
 function renderTodayView() {
   const picker = document.getElementById("todayDatePicker");
   if (picker) picker.value = state.todayDate;
@@ -2702,7 +2914,14 @@ function renderTodayView() {
     mutedNotice.style.display = isMutedDay ? "block" : "none";
   }
 
-  const items = Array.isArray(ov.timeline) ? ov.timeline : [];
+  const items = Array.isArray(ov.active_timeline)
+    ? ov.active_timeline
+    : Array.isArray(ov.timeline)
+    ? ov.timeline
+    : [];
+  const completedItems = Array.isArray(ov.completed_items) ? ov.completed_items : [];
+  renderTodayCompletedList(completedItems);
+
   if (counterEl) {
     const activeCnt = items.filter((x) => x.status !== "cancelled").length;
     counterEl.textContent = String(activeCnt);
@@ -2715,7 +2934,7 @@ function renderTodayView() {
     statsRowEl.innerHTML = `
       <span class="stat-chip">📚 课程 ${ov.stats.course_count} 节</span>
       <span class="stat-chip">📌 日程 ${ov.stats.schedule_count} 项</span>
-      <span class="stat-chip">🔁 每日 ${ov.stats.daily_done_count ?? 0}/${ov.stats.daily_total_count ?? 0}</span>
+      <span class="stat-chip">🔁 周期 ${ov.stats.daily_done_count ?? 0}/${ov.stats.daily_total_count ?? 0}</span>
       <span class="stat-chip">🔔 必达闹钟 ${ov.stats.alarm_on_count} 项</span>
       <span class="stat-chip">📝 备忘 ${ov.stats.unfinished_memo_count} 条</span>
     `;
@@ -2725,7 +2944,12 @@ function renderTodayView() {
   }
 
   if (!items.length) {
-    timelineEl.innerHTML = `<div class="empty-state">当天暂无固定课程、日程或定时每日任务。可在上方快速记一条，或在聊天中直接跟 AI 说！</div>`;
+    timelineEl.innerHTML = `<div class="empty-state">${
+      completedItems.length
+        ? "今日待办日程与课程已全部完成，可在下方展开「今日已完成清单」查看！"
+        : "当天暂无固定课程、日程或定时周期任务。可在上方快速记一条，或在聊天中直接跟 AI 说！"
+    }</div>`;
+    renderDailyTasksLists();
     return;
   }
 
@@ -2744,9 +2968,9 @@ function renderTodayView() {
     const subClock = isCourse
       ? `第${item.start_period}-${item.end_period}节`
       : isDaily
-      ? `每日习惯 · 🔥${item.streak || 0}天`
+      ? `${item.repeat_label || "每天"} · 🔥${item.streak || 0}`
       : "单次日程";
-    const typeTagHtml = isCourse ? "📚 课程" : isDaily ? "🔁 每日" : "📌 日程";
+    const typeTagHtml = isCourse ? "📚 课程" : isDaily ? "🔁 周期" : "📌 日程";
     const locTxt = item.location ? `📍 ${escapeHtml(item.location)}` : "";
     const teacherTxt = item.teacher ? `👤 ${escapeHtml(item.teacher)}` : "";
     const noteTxt = item.note ? `💬 ${escapeHtml(item.note)}` : "";
@@ -2771,23 +2995,27 @@ function renderTodayView() {
     } else {
       if (item.day_override_has_remind) overrideParts.push("开关");
       if (item.day_override_has_advance) overrideParts.push("提前时间");
+      if (item.day_override_has_time) overrideParts.push("今日时间");
     }
-    const overrideDetail = overrideParts.length ? `仅今日修改了${overrideParts.join("与")}` : "仅今日临时修改";
+    const overrideDetail = overrideParts.length ? `仅今日修改了${overrideParts.join("、")}` : "仅今日临时修改";
     const overrideTitle = item.bypass_module_off
       ? `已仅今日单独开启（不受模块总开关关闭影响），点击撤回今日临时修改并恢复跟随总开关`
-      : `${overrideDetail}（不影响下周课表），点击撤回今日临时修改并恢复跟随课表`;
+      : `${overrideDetail}（不影响长期模板），点击撤回今日临时修改`;
 
     const switchTitle = item.bypass_module_off
       ? "已仅今日单独开启（不受模块总开关关闭影响）"
       : showModuleOffBadge
       ? "该分类总开关已关闭（拨开可仅今日单独开启，不影响总开关）"
-      : isCourse
-      ? effectiveRemind
-        ? "仅切换今天这节课提醒（不影响课表）"
-        : "仅今天已静音（不影响课表）"
       : effectiveRemind
-      ? "已开启准点提醒"
-      : "已静音（仅让 AI 知道）";
+      ? "仅切换今天这项提醒（不影响长期模板）"
+      : "仅今天已静音（不影响长期模板）";
+
+    const descHtml = item.description
+      ? `<div class="task-desc-block">${escapeHtml(item.description)}</div>`
+      : "";
+    const ckHtml = isDaily
+      ? buildTaskChecklistHtml(item.id, item.checklist, item.checklist_done_indices)
+      : "";
 
     row.innerHTML = `
       <div class="timeline-left">
@@ -2819,13 +3047,22 @@ function renderTodayView() {
             ${teacherTxt ? `<span>${teacherTxt}</span>` : ""}
             ${noteTxt ? `<span>${noteTxt}</span>` : ""}
           </div>
+          ${descHtml}
+          ${ckHtml}
         </div>
       </div>
       <div class="timeline-controls">
         ${
           !isCancelled
             ? `
-          <div class="adv-custom-wrap" title="自定义提前提醒分钟（0=准点，0~180）">
+          ${
+            isDaily
+              ? `<input type="time" class="form-input tl-time-input" value="${escapeHtml(
+                  item.start_time || ""
+                )}" title="仅今日临时调整时间（不影响模板）" />`
+              : ""
+          }
+          <div class="adv-custom-wrap" title="仅今日自定义提前提醒分钟（0=准点，0~180）">
             <span>提前</span>
             <input type="number" class="form-input adv-min-input tl-adv-input" min="0" max="180" value="${
               item.advance_min !== undefined && item.advance_min !== null ? Number(item.advance_min) : 30
@@ -2848,22 +3085,31 @@ function renderTodayView() {
     `;
 
     if (!isCancelled) {
+      if (isDaily) {
+        attachChecklistHandlers(row, item.id);
+      }
       row.querySelector(".day-override-btn")?.addEventListener("click", () => {
         if (isCourse) {
           clearDayCourseOverride(item.id);
+        } else if (isDaily) {
+          clearDayDailyTaskOverride(item.id);
         } else {
           clearDayScheduleOverride(item.id);
+        }
+      });
+      row.querySelector(".tl-time-input")?.addEventListener("change", (ev) => {
+        const val = ev.target.value.trim();
+        if (val) {
+          toggleDayDailyTask(item.id, { time: val });
         }
       });
       row.querySelector(".tl-remind-switch").addEventListener("change", (ev) => {
         if (isCourse) {
           toggleCourseRemind(item.id, ev.target.checked, null, "day");
         } else if (isDaily) {
-          handleDailyTaskOp("toggle_remind", item.id, { remind: ev.target.checked });
-        } else if (!schedModOn || item.is_day_override) {
-          toggleDayScheduleRemind(item.id, ev.target.checked);
+          toggleDayDailyTask(item.id, { remind: ev.target.checked });
         } else {
-          toggleScheduleItem(item.id, { remind: ev.target.checked });
+          toggleDayScheduleRemind(item.id, { remind: ev.target.checked });
         }
       });
       row.querySelector(".tl-adv-input").addEventListener("change", (ev) => {
@@ -2872,9 +3118,9 @@ function renderTodayView() {
         if (isCourse) {
           toggleCourseRemind(item.id, null, val, "day");
         } else if (isDaily) {
-          handleDailyTaskOp("update", item.id, { advance_min: val });
+          toggleDayDailyTask(item.id, { advance_min: val });
         } else {
-          toggleScheduleItem(item.id, { advance_min: val });
+          toggleDayScheduleRemind(item.id, { advance_min: val });
         }
       });
       if (!isCourse) {
@@ -2890,6 +3136,7 @@ function renderTodayView() {
 
     timelineEl.appendChild(row);
   }
+  renderDailyTasksLists();
 }
 
 async function handleMemoAddSubmit(e, inputId) {
@@ -2920,11 +3167,16 @@ async function handleMemoOp(action, id, done = null) {
     const res = await callBridgeApi("memos", "POST", payload);
     const data = res?.data || res;
     if (Array.isArray(data.memos)) state.memos = data.memos;
+    if (Array.isArray(data.trash)) state.trash = data.trash;
     if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
       state.dayOverview = data.today_overview;
     }
     renderMemosLists();
+    renderTrashList();
     renderTodayView();
+    if (action === "delete") {
+      showToast("备忘已移入回收站", "success");
+    }
   } catch (err) {
     showToast(`备忘操作失败: ${err.message || err}`, "error");
   }
@@ -3015,15 +3267,127 @@ async function handleDailyTaskOp(action, id, extra = {}) {
     const res = await callBridgeApi("daily_tasks", "POST", { action, id, ...extra });
     const data = res?.data || res;
     if (Array.isArray(data.daily_tasks)) state.dailyTasks = data.daily_tasks;
-    if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+    if (Array.isArray(data.trash)) state.trash = data.trash;
+    if (data.day_overview) {
+      state.dayOverview = data.day_overview;
+    } else if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
       state.dayOverview = data.today_overview;
     } else {
       await loadDayOverview();
     }
     renderDailyTasksLists();
+    renderTrashList();
     renderTodayView();
+    if (action === "delete") {
+      showToast("周期任务已移入回收站", "success");
+    }
   } catch (err) {
-    showToast(`每日任务操作失败: ${err.message || err}`, "error");
+    showToast(`周期任务操作失败: ${err.message || err}`, "error");
+  }
+}
+
+function syncDailyTaskModalRepeatUI() {
+  const rt = document.getElementById("dtModalRepeatType")?.value || "daily";
+  const intGroup = document.getElementById("dtModalIntervalGroup");
+  const wdGroup = document.getElementById("dtModalWeekdaysGroup");
+  if (intGroup) intGroup.style.display = rt === "interval" ? "flex" : "none";
+  if (wdGroup) wdGroup.style.display = rt === "weekdays" ? "flex" : "none";
+}
+
+function openDailyTaskModal(taskObj = null) {
+  const modal = document.getElementById("dailyTaskModal");
+  if (!modal) return;
+  const isEdit = Boolean(taskObj && taskObj.id);
+  document.getElementById("dailyTaskModalTitle").textContent = isEdit ? "✏️ 编辑周期任务" : "＋ 新建周期任务";
+  document.getElementById("dtModalId").value = isEdit ? taskObj.id : "";
+  document.getElementById("dtModalTitle").value = isEdit ? taskObj.title || "" : "";
+  document.getElementById("dtModalRepeatType").value = isEdit ? taskObj.repeat_type || "daily" : "daily";
+  document.getElementById("dtModalIntervalDays").value = String(isEdit ? taskObj.interval_days || 2 : 2);
+
+  const selectedWds = new Set(
+    isEdit && Array.isArray(taskObj.repeat_weekdays) && taskObj.repeat_weekdays.length
+      ? taskObj.repeat_weekdays.map(Number)
+      : [1, 2, 3, 4, 5]
+  );
+  document.querySelectorAll(".dt-wd-pill").forEach((pill) => {
+    const d = parseInt(pill.dataset.day || "0", 10);
+    pill.classList.toggle("selected", selectedWds.has(d));
+  });
+
+  document.getElementById("dtModalStartDate").value = isEdit ? taskObj.start_date || "" : state.todayDate;
+  document.getElementById("dtModalEndDate").value = isEdit ? taskObj.end_date || "" : "";
+  document.getElementById("dtModalTime").value = isEdit ? taskObj.base_time || taskObj.time || "" : "";
+  document.getElementById("dtModalRemind").checked = isEdit ? Boolean(taskObj.base_remind ?? taskObj.remind) : false;
+  document.getElementById("dtModalAdvance").value = String(
+    isEdit ? taskObj.base_advance_min ?? taskObj.advance_min ?? 15 : 15
+  );
+  document.getElementById("dtModalNote").value = isEdit ? taskObj.note || "" : "";
+  document.getElementById("dtModalDescription").value = isEdit ? taskObj.description || "" : "";
+  document.getElementById("dtModalChecklist").value =
+    isEdit && Array.isArray(taskObj.checklist) ? taskObj.checklist.join("\n") : "";
+
+  syncDailyTaskModalRepeatUI();
+  modal.style.display = "flex";
+}
+
+async function handleDailyTaskModalSubmit(e) {
+  e.preventDefault();
+  const id = document.getElementById("dtModalId").value.trim();
+  const title = document.getElementById("dtModalTitle").value.trim();
+  if (!title) return showToast("请填写任务名称", "error");
+  const repeat_type = document.getElementById("dtModalRepeatType").value || "daily";
+  const interval_days = Math.max(1, parseInt(document.getElementById("dtModalIntervalDays").value || "2", 10) || 2);
+  const repeat_weekdays = Array.from(document.querySelectorAll(".dt-wd-pill.selected"))
+    .map((el) => parseInt(el.dataset.day || "0", 10))
+    .filter((n) => n >= 1 && n <= 7);
+  if (repeat_type === "weekdays" && !repeat_weekdays.length) {
+    return showToast("请至少选择一个执行星期", "error");
+  }
+  const start_date = document.getElementById("dtModalStartDate").value.trim();
+  const end_date = document.getElementById("dtModalEndDate").value.trim();
+  const time = document.getElementById("dtModalTime").value.trim();
+  const remind = document.getElementById("dtModalRemind").checked;
+  const advance_min = parseAdvanceMinutes(document.getElementById("dtModalAdvance").value, 15);
+  const note = document.getElementById("dtModalNote").value.trim();
+  const description = document.getElementById("dtModalDescription").value.trim();
+  const checklist = document
+    .getElementById("dtModalChecklist")
+    .value.split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const payload = {
+    action: id ? "edit" : "add",
+    title,
+    time,
+    remind,
+    advance_min,
+    note,
+    description,
+    checklist,
+    repeat_type,
+    interval_days,
+    repeat_weekdays,
+    start_date,
+    end_date,
+  };
+  if (id) payload.id = id;
+
+  try {
+    const res = await callBridgeApi("daily_tasks", "POST", payload);
+    const data = res?.data || res;
+    if (Array.isArray(data.daily_tasks)) state.dailyTasks = data.daily_tasks;
+    if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    } else {
+      await loadDayOverview();
+    }
+    closeModal("dailyTaskModal");
+    renderDailyTasksLists();
+    renderTodayView();
+    showToast(data.message || "周期任务已保存", "success");
+  } catch (err) {
+    showToast(`保存周期任务失败: ${err.message || err}`, "error");
   }
 }
 
@@ -3032,51 +3396,81 @@ function renderDailyTasksLists() {
   const tabEl = document.getElementById("tabDailyTasksList");
   const counterEl = document.getElementById("dailyTasksCounter");
 
-  const tasks = Array.isArray(state.dayOverview?.daily_tasks) && state.todayDate !== formatDateYMD(new Date())
+  const todayAllTasks = Array.isArray(state.dayOverview?.daily_tasks)
     ? state.dayOverview.daily_tasks
-    : state.dailyTasks;
+    : (state.dailyTasks || []).filter((t) => t.scheduled_today !== false);
+  const todayPendingTasks = todayAllTasks.filter((t) => !t.done_today);
+
   if (counterEl) {
-    const pendingCnt = (state.dailyTasks || []).filter((t) => !t.done_today).length;
-    counterEl.textContent = String(pendingCnt || (state.dailyTasks || []).length);
+    counterEl.textContent = String((state.dailyTasks || []).length);
   }
 
   const renderInto = (el, list, compact) => {
     if (!el) return;
     if (!list || !list.length) {
-      el.innerHTML = `<div class="empty-state">暂无每日任务。可记每天必做的习惯（定时必达或弹性关心）。</div>`;
+      el.innerHTML = `<div class="empty-state">${
+        compact
+          ? todayAllTasks.length
+            ? "今日周期任务已全部打卡完成 🎉"
+            : "当天没有安排周期任务。"
+          : "暂无周期任务。点击右上角「新建详细周期任务」即可设置隔几天执行或详细任务要求。"
+      }</div>`;
       return;
     }
     el.innerHTML = "";
+    const dailyModOn = state.settings?.enable_daily_task_reminders !== false;
     for (const t of list) {
       const isDone = Boolean(t.done_today);
-      const hasAlarm = Boolean(t.remind && t.time);
-      const modeBadge = hasAlarm
-        ? `<span class="phase-badge upcoming">🔔 准点必达 ${escapeHtml(t.time)}</span>`
-        : `<span class="phase-badge">🌿 弹性关心${t.time ? " · " + escapeHtml(t.time) : ""}</span>`;
+      const effRem = typeof t.effective_remind === "boolean" ? t.effective_remind : Boolean(t.remind && t.time && dailyModOn);
+      const modeBadge = t.time
+        ? effRem
+          ? `<span class="phase-badge upcoming">🔔 必达 ${escapeHtml(t.time)}</span>`
+          : `<span class="phase-badge">🔕 定时 ${escapeHtml(t.time)}</span>`
+        : `<span class="phase-badge">🌿 弹性关心</span>`;
+      const repeatBadge = `<span class="repeat-cycle-badge">${escapeHtml(t.repeat_label || "每天")}</span>`;
+      const restBadge =
+        !compact && t.scheduled_today === false ? `<span class="phase-badge ended">今日休息</span>` : "";
+      const overrideBadge =
+        compact && t.is_day_override
+          ? `<button type="button" class="day-override-badge day-override-btn" title="仅今日临时修改，点击撤回">仅今日 ×</button>`
+          : "";
+      const descHtml = t.description
+        ? `<div class="task-desc-block">${escapeHtml(t.description)}</div>`
+        : "";
+      const ckHtml = buildTaskChecklistHtml(t.id, t.checklist, t.checklist_done_indices);
+
       const row = document.createElement("div");
       row.className = `event-row ${isDone ? "is-muted-done" : ""}`;
       row.innerHTML = `
         <div class="event-info-main">
           <div class="event-title-line">
             <span class="event-title-text" style="${isDone ? "text-decoration:line-through" : ""}">${escapeHtml(t.title)}</span>
+            ${repeatBadge}
             ${modeBadge}
-            <span class="stat-chip">🔥 ${t.streak || 0}天</span>
+            ${restBadge}
+            ${overrideBadge}
+            <span class="stat-chip">🔥 ${t.streak || 0}次</span>
           </div>
           ${t.note ? `<div class="event-meta-line"><span>💬 ${escapeHtml(t.note)}</span></div>` : ""}
+          ${descHtml}
+          ${ckHtml}
         </div>
         <div class="timeline-controls">
           ${
             !compact && t.time
-              ? `<label class="switch-pill" title="切换准点必达闹钟开关">
+              ? `<label class="switch-pill" title="切换模板默认准点必达闹钟开关">
                    <input type="checkbox" class="dt-remind-switch" ${t.remind ? "checked" : ""} />
                    <span class="slider"></span>
                  </label>`
               : ""
           }
+          ${!compact ? `<button type="button" class="btn btn-outline btn-xs dt-edit-btn">✏️ 编辑</button>` : ""}
           <button type="button" class="btn btn-outline btn-xs dt-done-btn">${isDone ? "已打卡" : "✓ 打卡"}</button>
-          ${!compact ? `<button type="button" class="btn btn-ghost btn-xs dt-del-btn">删</button>` : ""}
+          ${!compact ? `<button type="button" class="btn btn-ghost btn-xs dt-del-btn" title="移入回收站">🗑️ 移入</button>` : ""}
         </div>
       `;
+      attachChecklistHandlers(row, t.id);
+      row.querySelector(".day-override-btn")?.addEventListener("click", () => clearDayDailyTaskOverride(t.id));
       row.querySelector(".dt-done-btn").addEventListener("click", () =>
         handleDailyTaskOp("toggle_done", t.id, { done: !isDone, date: state.todayDate })
       );
@@ -3086,14 +3480,152 @@ function renderDailyTasksLists() {
         );
       }
       if (!compact) {
+        row.querySelector(".dt-edit-btn")?.addEventListener("click", () => openDailyTaskModal(t));
         row.querySelector(".dt-del-btn")?.addEventListener("click", () => handleDailyTaskOp("delete", t.id));
       }
       el.appendChild(row);
     }
   };
 
-  renderInto(todayEl, tasks, true);
+  renderInto(todayEl, todayPendingTasks, true);
   renderInto(tabEl, state.dailyTasks, false);
+}
+
+// ==================== 回收站管理 ====================
+
+function renderTrashList() {
+  const container = document.getElementById("trashListContainer");
+  const counterEl = document.getElementById("trashCounter");
+  const retSelect = document.getElementById("trashRetentionSelect");
+  const items = Array.isArray(state.trash) ? state.trash : [];
+
+  if (counterEl) counterEl.textContent = String(items.length);
+  if (retSelect && state.settings?.trash_retention_days) {
+    const val = String(state.settings.trash_retention_days);
+    if (Array.from(retSelect.options).some((o) => o.value === val)) {
+      retSelect.value = val;
+    }
+  }
+  if (!container) return;
+
+  if (!items.length) {
+    container.innerHTML = `<div class="empty-state">回收站空空如也。删除的单次日程、停课、周期任务和备忘会先暂存于此。</div>`;
+    return;
+  }
+
+  container.innerHTML = "";
+  for (const item of items) {
+    const row = document.createElement("div");
+    row.className = "event-row";
+    row.innerHTML = `
+      <div class="event-info-main">
+        <div class="event-title-line">
+          <span class="event-type-tag">${escapeHtml(item.kind_label || "🗑️ 已删除")}</span>
+          <span class="event-title-text">${escapeHtml(item.title || "")}</span>
+          <span class="trash-expire-badge">剩余 ${item.remaining_days || 7} 天自动清除</span>
+        </div>
+        <div class="event-meta-line">
+          ${item.summary ? `<span>📌 ${escapeHtml(item.summary)}</span>` : ""}
+          ${item.deleted_at ? `<span>🗑️ 移入时间：${escapeHtml(item.deleted_at)}</span>` : ""}
+        </div>
+      </div>
+      <div class="timeline-controls">
+        <button type="button" class="btn btn-outline btn-xs trash-restore-btn">↩️ 恢复</button>
+        <button type="button" class="btn btn-danger btn-xs trash-purge-btn">彻底删除</button>
+      </div>
+    `;
+    row.querySelector(".trash-restore-btn").addEventListener("click", () => handleRestoreTrash(item.trash_id));
+    row.querySelector(".trash-purge-btn").addEventListener("click", () => handleDeleteTrash(item.trash_id));
+    container.appendChild(row);
+  }
+}
+
+async function applyTrashApiResponse(res) {
+  const data = res?.data || res;
+  if (Array.isArray(data.trash)) state.trash = data.trash;
+  if (Array.isArray(data.events)) state.events = data.events;
+  if (Array.isArray(data.daily_tasks)) state.dailyTasks = data.daily_tasks;
+  if (Array.isArray(data.memos)) state.memos = data.memos;
+  if (data.settings) state.settings = { ...state.settings, ...data.settings };
+  if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+    state.dayOverview = data.today_overview;
+  } else {
+    await loadDayOverview();
+  }
+  syncAdvanceStatsFromPayload(data);
+  renderTrashList();
+  renderEventsList();
+  renderDailyTasksLists();
+  renderMemosLists();
+  renderTodayView();
+  return data;
+}
+
+async function handleRestoreTrash(trashId) {
+  try {
+    const res = await callBridgeApi("trash", "POST", { action: "restore", trash_id: trashId });
+    const data = await applyTrashApiResponse(res);
+    showToast(data.message || "已从回收站恢复", "success");
+  } catch (err) {
+    showToast(`恢复失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleDeleteTrash(trashId) {
+  try {
+    const res = await callBridgeApi("trash", "POST", { action: "delete", trash_id: trashId });
+    const data = await applyTrashApiResponse(res);
+    showToast(data.message || "已彻底删除", "success");
+  } catch (err) {
+    showToast(`彻底删除失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleEmptyTrash() {
+  const btn = document.getElementById("emptyTrashBtn");
+  if (!btn) return;
+  if (!state.trash.length) return showToast("回收站本来就是空的", "info");
+  if (btn.dataset.confirming !== "1") {
+    btn.dataset.confirming = "1";
+    btn.textContent = "⚠️ 再次点击确认清空";
+    clearTimeout(state.emptyTrashConfirmTimer);
+    state.emptyTrashConfirmTimer = setTimeout(() => {
+      btn.dataset.confirming = "0";
+      btn.textContent = "🔥 清空回收站";
+    }, 3000);
+    return;
+  }
+  btn.dataset.confirming = "0";
+  btn.textContent = "🔥 清空回收站";
+  clearTimeout(state.emptyTrashConfirmTimer);
+  try {
+    const res = await callBridgeApi("trash", "POST", { action: "empty" });
+    const data = await applyTrashApiResponse(res);
+    showToast(data.message || "已清空回收站", "success");
+  } catch (err) {
+    showToast(`清空回收站失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleArchiveCompletedEvents() {
+  try {
+    const res = await callBridgeApi("events/save", "POST", { action: "archive_completed" });
+    const data = await applyTrashApiResponse(res);
+    showToast(data.message || "已清理完成日程", "success");
+  } catch (err) {
+    showToast(`清理失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleTrashRetentionChange(e) {
+  const days = parseInt(e.target.value || "7", 10) || 7;
+  try {
+    const res = await callBridgeApi("trash", "POST", { action: "set_retention", days });
+    const data = await applyTrashApiResponse(res);
+    showToast(data.message || `已设置保留 ${days} 天`, "success");
+  } catch (err) {
+    showToast(`更新保留天数失败: ${err.message || err}`, "error");
+  }
 }
 
 function renderProactiveTab() {
@@ -3207,6 +3739,9 @@ function renderProactiveTab() {
         .map((log) => {
           const probStr = typeof log.probability === "number" ? ` · 概率 ${log.probability.toFixed(2)}` : "";
           const protoStr = log.protocol ? ` · ${log.protocol}` : "";
+          const previewHtml = log.sent_preview
+            ? `<div class="event-meta-line"><span>📨 ${escapeHtml(log.sent_preview)}</span></div>`
+            : "";
           return `
           <div class="event-row">
             <div class="event-info-main">
@@ -3220,6 +3755,7 @@ function renderProactiveTab() {
                 <span>🕒 ${escapeHtml(log.time || "")}${escapeHtml(probStr)}${escapeHtml(protoStr)}</span>
                 <span>💬 ${escapeHtml(log.reason || "")}</span>
               </div>
+              ${previewHtml}
             </div>
           </div>`;
         })

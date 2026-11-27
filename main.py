@@ -28,8 +28,8 @@ BANNER_PREFIX = "[实时状态看板 |"
 @register(
     PLUGIN_NAME,
     "夜玄",
-    "心跳日程伴侣：四模块解耦智能课表、日程、每日任务与原生 Jev/Kev-4B 主动陪伴管家",
-    "2.6.1",
+    "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生 Jev/Kev-4B 主动陪伴管家",
+    "2.7.0",
     "https://github.com/731342224/astrbot_plugin_schedule",
 )
 class SchedulePlugin(Star):
@@ -50,7 +50,7 @@ class SchedulePlugin(Star):
 
         self._register_web_apis()
         logger.info(
-            f"[{PLUGIN_NAME}] v2.6.1 已初始化 | 数据目录: {self.storage.data_dir} | "
+            f"[{PLUGIN_NAME}] v2.7.0 已初始化 | 数据目录: {self.storage.data_dir} | "
             f"主动引擎: {'启用' if self.proactive_engine else '关闭'}"
         )
 
@@ -235,7 +235,7 @@ class SchedulePlugin(Star):
         当用户在聊天中自然提到具体的课程安排、即将到来的单次行程（如“明天下午两点去拔牙/开会/约饭”）、每天要坚持的习惯/任务（如“每天晚上九点提醒我吃维生素”或“我今天背完单词了”）、临时停课或待办事项，或要求调整免打扰、上课期间是否暂停搭话、闹钟总开关等偏好时，即使未显式说“帮我记一下”，也应主动调用本工具处理（配置唯一存于 settings.json，切勿手工修改 state.json）。
 
         Args:
-            action(string): 操作类型。可选值："list_all"（查看全周课表、待办日程、每日任务与备忘总表）、"query_day"（查询指定日期日程，配合 date_str 使用；传 "daily" 可查今日每日任务）、"toggle_course_remind"（按课程名称/简称或 ID 开关单门课提醒或调整提前分钟数）、"add_course"（新增固定课程）、"delete_course"（删除固定课程）、"add_schedule"（新增单次定时日程）、"update_schedule"（更新单次日程、标记完成或开关提醒）、"delete_schedule"（删除单次日程或停课记录）、"cancel_course"（标记某门课当日停课）、"add_memo"（记一条无钟点备忘）、"complete_memo"（将备忘标记为完成）、"delete_memo"（删除备忘）、"add_daily_task"（新增每日重复任务/习惯；传 start_time 且 enable_remind=true 为准点必达闹钟，否则为弹性关心）、"complete_daily_task"（打卡完成今日每日任务）、"update_daily_task"（修改每日任务时间或开关）、"delete_daily_task"（删除每日任务）、"update_quiet_hours"（修改免打扰时段，如 "00:30-08:00, 12:30-14:00"）、"update_settings"（查看或修改常用提醒设置：不传 settings_json 为查看；传入 JSON 可改 quiet_hours、pause_jev_during_busy、enable_course_reminders、enable_schedule_reminders、enable_daily_task_reminders、default_course_advance_min、default_schedule_advance_min、mute_hard_reminders_in_quiet、enable_proactive_reminder、enable_jev_sentinel、chat_cooldown_hours，修改后实时热生效）、"switch_profile"（切换课表档案）、"create_profile"（新建课表档案）。
+            action(string): 操作类型。可选值："list_all"（查看全周课表、待办日程、周期任务与备忘总表）、"query_day"（查询指定日期日程，配合 date_str 使用；传 "daily" 可查今日周期任务）、"toggle_course_remind"（按课程名称/简称或 ID 开关单门课提醒或调整提前分钟数）、"add_course"（新增固定课程）、"delete_course"（删除固定课程）、"add_schedule"（新增单次定时日程）、"update_schedule"（更新单次日程、标记完成或开关提醒）、"delete_schedule"（将单次日程或停课记录移入回收站）、"cancel_course"（标记某门课当日停课）、"add_memo"（记一条无钟点备忘）、"complete_memo"（将备忘标记为完成）、"delete_memo"（将备忘移入回收站）、"add_daily_task"（新增周期重复任务/习惯，支持 daily/interval/weekdays 与详细要求）、"complete_daily_task"（打卡完成今日周期任务）、"update_daily_task"（修改周期任务时间、周期、详细要求或开关）、"delete_daily_task"（将周期任务移入回收站）、"update_quiet_hours"（修改免打扰时段，如 "00:30-08:00, 12:30-14:00"）、"update_settings"（查看或修改常用提醒设置：不传 settings_json 为查看；传入 JSON 可改 quiet_hours、pause_jev_during_busy、enable_course_reminders、enable_schedule_reminders、enable_daily_task_reminders、default_course_advance_min、default_schedule_advance_min、mute_hard_reminders_in_quiet、enable_proactive_reminder、enable_jev_sentinel、chat_cooldown_hours、trash_retention_days，修改后实时热生效）、"switch_profile"（切换课表档案）、"create_profile"（新建课表档案）。
             target(string): 目标名称、内容或 ID（课程名、日程标题、备忘内容、课表名或对应 ID）。
             date_str(string): 日期参数，支持 "today"、"tomorrow"、"day_after_tomorrow"、"this_week"、"next_week"、"YYYY-MM-DD" 等。
             day_of_week(string): 星期几（如 "1"~"7" 或 "周一"~"周日"，仅 add_course 使用）。
@@ -369,7 +369,8 @@ class SchedulePlugin(Star):
             (f"/{PLUGIN_NAME}/events/save", self.api_events_save, ["POST"], "新增、编辑或删除单次日程与停课"),
             (f"/{PLUGIN_NAME}/schedule/toggle", self.api_schedule_toggle, ["POST"], "切换单次日程提醒开关、提前分钟数或完成状态"),
             (f"/{PLUGIN_NAME}/memos", self.api_memos_manage, ["GET", "POST"], "管理随手备忘录"),
-            (f"/{PLUGIN_NAME}/daily_tasks", self.api_daily_tasks_manage, ["GET", "POST"], "管理每日任务与打卡"),
+            (f"/{PLUGIN_NAME}/daily_tasks", self.api_daily_tasks_manage, ["GET", "POST"], "管理周期任务与打卡"),
+            (f"/{PLUGIN_NAME}/trash", self.api_trash_manage, ["GET", "POST"], "管理回收站与保留天数"),
             (f"/{PLUGIN_NAME}/profiles", self.api_profiles_manage, ["GET", "POST"], "管理与切换多份课表档案"),
             (f"/{PLUGIN_NAME}/proactive/settings", self.api_proactive_settings, ["GET", "POST"], "获取或修改主动陪伴策略与锁定会话"),
             (f"/{PLUGIN_NAME}/proactive/test_wakeup", self.api_proactive_test_wakeup, ["POST"], "一键测试跨平台完整人设唤醒"),
@@ -426,6 +427,7 @@ class SchedulePlugin(Star):
                     "today_overview": self.manager.get_today_overview(),
                     "memos": [m.to_dict() for m in self.storage.load_memos()],
                     "daily_tasks": self.manager.list_daily_tasks(include_disabled=True),
+                    "trash": self.manager.list_trash(),
                     "settings": self._build_settings_snapshot(),
                     "advance_sync": self._build_advance_sync_stats(),
                     "session_state": self.storage.get_session_state(),
@@ -607,11 +609,13 @@ class SchedulePlugin(Star):
                             "advance_sync": self._build_advance_sync_stats(),
                         }
                     )
+                raw_time = body.get("start_time") if "start_time" in body else (body.get("time") if "time" in body else None)
                 ov = self.manager.toggle_day_schedule_remind(
                     date_str=resolved_d,
                     event_id=target,
                     enable_remind=body.get("remind") if "remind" in body else None,
                     advance_min=body.get("advance_min") if "advance_min" in body else None,
+                    time_str=raw_time,
                 )
                 return json_response(
                     {
@@ -674,7 +678,7 @@ class SchedulePlugin(Star):
             elif action == "delete":
                 removed = self.manager.delete_memo(str(body.get("id") or body.get("content") or ""))
                 memo = removed[0] if removed else None
-                msg = "备忘已删除"
+                msg = "备忘已移入回收站"
             else:
                 return error_response(f"不支持的备忘操作: {action}", status=400)
 
@@ -684,6 +688,7 @@ class SchedulePlugin(Star):
                     "message": msg,
                     "memo": memo.to_dict() if memo else None,
                     "memos": [m.to_dict() for m in self.storage.load_memos()],
+                    "trash": self.manager.list_trash(),
                     "today_overview": self.manager.get_today_overview(),
                 }
             )
@@ -702,8 +707,53 @@ class SchedulePlugin(Star):
                 )
             body = await self._parse_request_json()
             action = str(body.get("action", "add")).strip().lower()
+            scope = str(body.get("scope", "task")).strip().lower()
             target = str(body.get("id") or body.get("title") or "").strip()
 
+            if scope == "day":
+                if not target:
+                    return error_response("缺少周期任务 id 或 title", status=400)
+                date_q = str(body.get("date") or "today").strip()
+                resolved_d = self.manager.resolve_date_str(date_q).strftime("%Y-%m-%d")
+                if bool(body.get("clear_override", False)):
+                    cleared = self.manager.clear_day_course_override(date_str=resolved_d, course_id=target)
+                    return json_response(
+                        {
+                            "status": "ok",
+                            "scope": "day",
+                            "date": resolved_d,
+                            "cleared": cleared,
+                            "message": f"已撤回 {resolved_d} 该任务的今日临时修改，恢复跟随模板",
+                            "daily_tasks": self.manager.list_daily_tasks(include_disabled=True),
+                            "day_overview": self.manager.get_day_overview(date_str=resolved_d),
+                            "today_overview": self.manager.get_today_overview(),
+                            "advance_sync": self._build_advance_sync_stats(),
+                        }
+                    )
+                ov = self.manager.toggle_day_daily_task_remind(
+                    date_str=resolved_d,
+                    task_id=target,
+                    enable_remind=body.get("remind") if "remind" in body else None,
+                    advance_min=body.get("advance_min") if "advance_min" in body else None,
+                    time_str=body.get("time") if "time" in body else (body.get("start_time") if "start_time" in body else None),
+                )
+                return json_response(
+                    {
+                        "status": "ok",
+                        "scope": "day",
+                        "date": resolved_d,
+                        "override": ov,
+                        "message": "已仅今日单独开启该任务提醒（不受总开关关闭影响）"
+                        if ov.get("bypass_module")
+                        else f"已仅更新 {resolved_d} 当天该任务安排（不影响长期模板）",
+                        "daily_tasks": self.manager.list_daily_tasks(include_disabled=True),
+                        "day_overview": self.manager.get_day_overview(date_str=resolved_d),
+                        "today_overview": self.manager.get_today_overview(),
+                        "advance_sync": self._build_advance_sync_stats(),
+                    }
+                )
+
+            extra_payload: Dict[str, Any] = {}
             if action == "add":
                 task = self.manager.add_daily_task(
                     title=str(body.get("title", "")),
@@ -711,16 +761,31 @@ class SchedulePlugin(Star):
                     remind=bool(body.get("remind", False)),
                     advance_min=int(body.get("advance_min", 15) if body.get("advance_min") is not None else 15),
                     note=str(body.get("note", "")),
+                    description=str(body.get("description", "")),
+                    checklist=body.get("checklist"),
+                    repeat_type=str(body.get("repeat_type", "daily") or "daily"),
+                    interval_days=body.get("interval_days", 1),
+                    repeat_weekdays=body.get("repeat_weekdays"),
+                    start_date=str(body.get("start_date", "") or ""),
+                    end_date=str(body.get("end_date", "") or ""),
                 )
-                msg = f"已添加每日任务《{task.title}》"
+                msg = f"已添加周期任务《{task.title}》"
             elif action in ("toggle_done", "complete"):
                 task = self.manager.complete_daily_task(
                     target=target,
                     done=bool(body.get("done", True)),
                     date_str=str(body.get("date") or "today"),
                 )
-                msg = "已更新每日任务打卡状态"
-            elif action in ("update", "toggle_remind"):
+                msg = "已更新周期任务打卡状态"
+            elif action == "toggle_checklist":
+                task = self.manager.toggle_daily_task_checklist_item(
+                    target=target,
+                    index=int(body.get("index", 0)),
+                    checked=bool(body.get("checked", True)),
+                    date_str=str(body.get("date") or "today"),
+                )
+                msg = "已完成子步骤更新" if str(body.get("date") or "today") in (task.completed_dates or []) else "已更新子步骤状态"
+            elif action in ("update", "toggle_remind", "edit"):
                 task = self.manager.update_daily_task(
                     target=target,
                     title=body.get("title") if body.get("id") and "title" in body else None,
@@ -729,24 +794,35 @@ class SchedulePlugin(Star):
                     advance_min=body.get("advance_min") if "advance_min" in body else None,
                     note=body.get("note") if "note" in body else None,
                     enabled=body.get("enabled") if "enabled" in body else None,
+                    description=body.get("description") if "description" in body else None,
+                    checklist=body.get("checklist") if "checklist" in body else None,
+                    repeat_type=body.get("repeat_type") if "repeat_type" in body else None,
+                    interval_days=body.get("interval_days") if "interval_days" in body else None,
+                    repeat_weekdays=body.get("repeat_weekdays") if "repeat_weekdays" in body else None,
+                    start_date=body.get("start_date") if "start_date" in body else None,
+                    end_date=body.get("end_date") if "end_date" in body else None,
                 )
-                msg = "每日任务设置已更新"
+                msg = "周期任务设置已更新"
             elif action == "delete":
                 removed = self.manager.delete_daily_task(target=target)
                 task = removed[0] if removed else None
-                msg = "每日任务已删除"
+                extra_payload["trash"] = self.manager.list_trash()
+                msg = "周期任务已移入回收站"
             else:
-                return error_response(f"不支持的每日任务操作: {action}", status=400)
+                return error_response(f"不支持的周期任务操作: {action}", status=400)
 
-            return json_response(
-                {
-                    "status": "ok",
-                    "message": msg,
-                    "task": task.to_dict() if task else None,
-                    "daily_tasks": self.manager.list_daily_tasks(include_disabled=True),
-                    "today_overview": self.manager.get_today_overview(),
-                }
-            )
+            date_q = str(body.get("date") or "").strip()
+            resp_data: Dict[str, Any] = {
+                "status": "ok",
+                "message": msg,
+                "task": task.to_dict() if task else None,
+                "daily_tasks": self.manager.list_daily_tasks(include_disabled=True),
+                "today_overview": self.manager.get_today_overview(),
+                **extra_payload,
+            }
+            if date_q and date_q != "today":
+                resp_data["day_overview"] = self.manager.get_day_overview(date_str=date_q)
+            return json_response(resp_data)
         except Exception as e:
             return error_response(str(e), status=400)
 
@@ -800,6 +876,7 @@ class SchedulePlugin(Star):
                     "jev_model",
                     "jev_check_interval_min",
                     "chat_cooldown_hours",
+                    "trash_retention_days",
                 ):
                     if key in body:
                         updates[key] = body[key]
@@ -1126,17 +1203,34 @@ class SchedulePlugin(Star):
             body = await self._parse_request_json()
             action = str(body.get("action", "save")).strip().lower()
             event_payload = dict(body.get("event") if isinstance(body.get("event"), dict) else body)
+            if action == "archive_completed":
+                cnt = self.manager.archive_completed_schedules_to_trash()
+                return json_response(
+                    {
+                        "status": "ok",
+                        "archived_count": cnt,
+                        "message": f"已将 {cnt} 条已完成日程或历史停课记录移入回收站"
+                        if cnt > 0
+                        else "当前没有需要清理的已完成日程或过期停课记录",
+                        "events": self._serialize_events(),
+                        "trash": self.manager.list_trash(),
+                        "today_overview": self.manager.get_today_overview(),
+                        "advance_sync": self._build_advance_sync_stats(),
+                    }
+                )
             if action == "delete":
                 event_id = str(event_payload.get("id") or body.get("id") or "").strip()
                 if not event_id:
                     return error_response("删除日程缺少 id 参数", status=400)
-                deleted = self.storage.delete_event_by_id(event_id)
+                removed = self.manager.delete_schedule(target=event_id, move_to_trash=True)
+                deleted = bool(removed)
                 return json_response(
                     {
                         "status": "ok",
                         "deleted": deleted,
-                        "message": "日程记录已删除" if deleted else "未找到该日程记录",
+                        "message": "日程记录已移入回收站" if deleted else "未找到该日程记录",
                         "events": self._serialize_events(),
+                        "trash": self.manager.list_trash(),
                         "today_overview": self.manager.get_today_overview(),
                         "advance_sync": self._build_advance_sync_stats(),
                     }
@@ -1168,6 +1262,72 @@ class SchedulePlugin(Star):
                     "events": self._serialize_events(),
                     "today_overview": self.manager.get_today_overview(),
                     "advance_sync": self._build_advance_sync_stats(),
+                }
+            )
+        except Exception as e:
+            return error_response(str(e), status=400)
+
+    async def api_trash_manage(self):
+        try:
+            if getattr(request, "method", "POST") == "GET":
+                rt = self.storage.get_runtime_settings(self.plugin_config)
+                return json_response(
+                    {
+                        "status": "ok",
+                        "trash": self.manager.list_trash(),
+                        "trash_retention_days": rt.get("trash_retention_days", 7),
+                    }
+                )
+
+            body = await self._parse_request_json()
+            action = str(body.get("action", "list")).strip().lower()
+            trash_id = str(body.get("trash_id") or body.get("id") or "").strip()
+            msg = "操作成功"
+            extra: Dict[str, Any] = {}
+
+            if action == "restore":
+                if not trash_id:
+                    return error_response("恢复失败：缺少 trash_id", status=400)
+                entry = self.manager.restore_trash_item(trash_id)
+                msg = f"已从回收站恢复《{entry.get('title', '')}》"
+            elif action == "delete":
+                if not trash_id:
+                    return error_response("彻底删除失败：缺少 trash_id", status=400)
+                deleted = self.storage.delete_trash_item(trash_id)
+                msg = "已彻底删除该记录" if deleted else "回收站中未找到该记录"
+            elif action == "empty":
+                removed_count = self.storage.empty_trash()
+                extra["removed_count"] = removed_count
+                msg = f"已清空回收站（共彻底移除 {removed_count} 条记录）"
+            elif action == "archive_completed_schedules":
+                archived_count = self.manager.archive_completed_schedules_to_trash()
+                extra["archived_count"] = archived_count
+                msg = (
+                    f"已将 {archived_count} 条已完成日程/历史停课移入回收站"
+                    if archived_count > 0
+                    else "暂无可移入回收站的已完成日程或过期停课"
+                )
+            elif action == "set_retention":
+                days = int(body.get("days", 7) if body.get("days") is not None else 7)
+                saved = self.storage.update_runtime_settings({"trash_retention_days": days})
+                extra["settings"] = self._build_settings_snapshot()
+                msg = f"回收站自动清除周期已设为 {saved.get('trash_retention_days', 7)} 天"
+            elif action != "list":
+                return error_response(f"不支持的回收站操作: {action}", status=400)
+
+            rt = self.storage.get_runtime_settings(self.plugin_config)
+            return json_response(
+                {
+                    "status": "ok",
+                    "message": msg,
+                    "trash": self.manager.list_trash(),
+                    "trash_retention_days": rt.get("trash_retention_days", 7),
+                    "events": self._serialize_events(),
+                    "daily_tasks": self.manager.list_daily_tasks(include_disabled=True),
+                    "memos": [m.to_dict() for m in self.storage.load_memos()],
+                    "today_overview": self.manager.get_today_overview(),
+                    "advance_sync": self._build_advance_sync_stats(),
+                    **extra,
                 }
             )
         except Exception as e:

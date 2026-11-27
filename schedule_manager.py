@@ -1,7 +1,9 @@
 """独立课表、日程与备忘录核心业务层：仅依赖 storage.py，不依赖任何后台协程或 Web 服务。"""
 
 import json
+import math
 import re
+import time as _time
 import uuid
 from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -565,14 +567,19 @@ class ScheduleManager:
                         item["remind"] = bool(ov["remind"])
                     if ov.get("advance_min") is not None:
                         item["advance_min"] = int(ov["advance_min"])
+                    if kind == "custom_event" and ov.get("time"):
+                        item["base_start_time"] = item.get("start_time", "")
+                        item["start_time"] = str(ov["time"]).strip()
                     item["is_day_override"] = True
                     item["day_override_has_remind"] = "remind" in ov
                     item["day_override_has_advance"] = ov.get("advance_min") is not None
+                    item["day_override_has_time"] = bool(kind == "custom_event" and ov.get("time"))
                     bypass = bool(ov.get("bypass_module")) and bool(ov.get("remind", False))
                 else:
                     item["is_day_override"] = False
                     item["day_override_has_remind"] = False
                     item["day_override_has_advance"] = False
+                    item["day_override_has_time"] = False
                     bypass = False
                 item["module_enabled"] = mod_on
                 item["bypass_module_off"] = (not mod_on) and bypass
@@ -585,19 +592,15 @@ class ScheduleManager:
         today_schedules = [item for item in annotated_active if item["kind"] == "custom_event"]
         pending_schedules = [item for item in today_schedules if not item.get("done")]
 
-        timeline = sorted(
-            annotated_active + annotated_cancelled,
-            key=lambda x: (x.get("start_time") or "00:00", 0 if x["kind"] == "course" else 1),
-        )
-
         all_events = self.storage.load_events(profile_id=pid)
         upcoming_schedules = [
             e.to_dict()
             for e in all_events
             if e.type == "custom_event" and not e.done and e.date >= now_dt.date().strftime("%Y-%m-%d")
         ]
-        unfinished_memos = [m.to_dict() for m in self.storage.load_memos() if not m.done]
-        daily_tasks = self.list_daily_tasks(target_date=target_d, now_dt=now_dt)
+        all_memos = self.storage.load_memos()
+        unfinished_memos = [m.to_dict() for m in all_memos if not m.done]
+        daily_tasks = self.list_daily_tasks(target_date=target_d, now_dt=now_dt, scheduled_only=True)
 
         timed_daily_items = []
         for dt_item in daily_tasks:
@@ -608,12 +611,25 @@ class ScheduleManager:
                         "id": dt_item["id"],
                         "title": dt_item["title"],
                         "start_time": dt_item["time"],
+                        "base_start_time": dt_item.get("base_time", dt_item["time"]),
                         "end_time": "",
                         "note": dt_item.get("note", ""),
+                        "description": dt_item.get("description", ""),
+                        "checklist": list(dt_item.get("checklist") or []),
+                        "checklist_done_indices": list(dt_item.get("checklist_done_indices") or []),
+                        "repeat_type": dt_item.get("repeat_type", "daily"),
+                        "repeat_label": dt_item.get("repeat_label", "每天"),
                         "remind": dt_item.get("remind", False),
-                        "module_enabled": daily_mod_on,
-                        "effective_remind": bool(dt_item.get("remind", False)) and daily_mod_on,
+                        "base_remind": dt_item.get("base_remind", dt_item.get("remind", False)),
+                        "module_enabled": dt_item.get("module_enabled", daily_mod_on),
+                        "bypass_module_off": dt_item.get("bypass_module_off", False),
+                        "effective_remind": dt_item.get("effective_remind", False),
                         "advance_min": dt_item.get("advance_min", 15),
+                        "base_advance_min": dt_item.get("base_advance_min", dt_item.get("advance_min", 15)),
+                        "is_day_override": dt_item.get("is_day_override", False),
+                        "day_override_has_remind": dt_item.get("day_override_has_remind", False),
+                        "day_override_has_advance": dt_item.get("day_override_has_advance", False),
+                        "day_override_has_time": dt_item.get("day_override_has_time", False),
                         "done": dt_item.get("done_today", False),
                         "streak": dt_item.get("streak", 0),
                         "status": dt_item.get("status", "upcoming"),
@@ -625,6 +641,60 @@ class ScheduleManager:
             annotated_active + annotated_cancelled + timed_daily_items,
             key=lambda x: (x.get("start_time") or "00:00", 0 if x["kind"] == "course" else 1),
         )
+
+        # 自动分流「活跃时间轴」与「今日已完成清单」（已结束固定课程 + 已完成单次日程 + 今日已打卡周期任务 + 今日已完成备忘）
+        active_timeline: List[Dict[str, Any]] = []
+        completed_items: List[Dict[str, Any]] = []
+        for item in full_timeline:
+            kind = item.get("kind")
+            if item.get("status") == "cancelled":
+                active_timeline.append(item)
+            elif kind == "course" and item.get("status") == "ended":
+                completed_items.append(dict(item))
+            elif kind == "custom_event" and item.get("done"):
+                completed_items.append(dict(item))
+            elif kind == "daily_task" and item.get("done"):
+                # 统一从 daily_tasks 收集（同时涵盖定时与弹性任务）
+                continue
+            else:
+                active_timeline.append(item)
+
+        for dt_item in daily_tasks:
+            if dt_item.get("done_today"):
+                completed_items.append(
+                    {
+                        "kind": "daily_task",
+                        "id": dt_item["id"],
+                        "title": dt_item["title"],
+                        "start_time": dt_item.get("time", ""),
+                        "end_time": "",
+                        "note": dt_item.get("note", ""),
+                        "description": dt_item.get("description", ""),
+                        "repeat_label": dt_item.get("repeat_label", "每天"),
+                        "streak": dt_item.get("streak", 0),
+                        "done": True,
+                        "status": "done",
+                        "status_label": "今日已打卡",
+                    }
+                )
+
+        for m in all_memos:
+            if m.done and str(m.completed_at or "").startswith(target_d_str):
+                completed_items.append(
+                    {
+                        "kind": "memo",
+                        "id": m.id,
+                        "title": m.content,
+                        "start_time": str(m.completed_at)[11:16] if len(str(m.completed_at)) >= 16 else "",
+                        "end_time": "",
+                        "done": True,
+                        "status": "done",
+                        "status_label": "已完成备忘",
+                    }
+                )
+
+        completed_items.sort(key=lambda x: (x.get("start_time") or "99:99", str(x.get("kind", ""))))
+
         alarm_on_count = (
             0
             if is_muted_day
@@ -653,6 +723,8 @@ class ScheduleManager:
             "upcoming_schedules": upcoming_schedules,
             "daily_tasks": daily_tasks,
             "timeline": full_timeline,
+            "active_timeline": active_timeline,
+            "completed_items": completed_items,
             "memos": unfinished_memos,
             "stats": {
                 "course_count": len(today_courses),
@@ -661,6 +733,7 @@ class ScheduleManager:
                 "unfinished_memo_count": len(unfinished_memos),
                 "daily_done_count": daily_done_count,
                 "daily_total_count": len(daily_tasks),
+                "completed_count": len(completed_items),
             },
         }
         if target_d == now_dt.date():
@@ -805,16 +878,19 @@ class ScheduleManager:
 
         daily_tasks = self.list_daily_tasks()
         lines.append("")
-        lines.append("🔁 每日任务 / 习惯打卡：")
+        lines.append("🔁 周期任务与习惯打卡：")
         if not daily_tasks:
-            lines.append("  （暂无每日任务）")
+            lines.append("  （暂无周期任务）")
         else:
             for idx, dt_item in enumerate(daily_tasks, start=1):
                 t_str = dt_item["time"] or "弹性"
                 mode_tag = f"🔔必达(提前{dt_item['advance_min']}分)" if (dt_item["remind"] and dt_item["time"]) else "🌿弹性关心"
                 done_tag = "✅今日已完成" if dt_item["done_today"] else "⬜今日未完"
+                rep_tag = dt_item.get("repeat_label", "每天")
+                sched_tag = "" if dt_item.get("scheduled_today", True) else "｜今日休息"
+                desc_txt = f"｜要求:{dt_item['description'][:60]}" if dt_item.get("description") else ""
                 lines.append(
-                    f"  {idx}. [{t_str}] {dt_item['title']}｜{done_tag}｜连续{dt_item['streak']}天｜{mode_tag}｜ID:{dt_item['id']}"
+                    f"  {idx}. [{t_str}·{rep_tag}] {dt_item['title']}｜{done_tag}｜连续{dt_item['streak']}天｜{mode_tag}{sched_tag}{desc_txt}｜ID:{dt_item['id']}"
                 )
 
         return "\n".join(lines)
@@ -1009,9 +1085,10 @@ class ScheduleManager:
         event_id: str,
         enable_remind: Optional[bool] = None,
         advance_min: Optional[int] = None,
+        time_str: Optional[str] = None,
         profile_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """仅针对指定日期临时开关某条单次日程的提醒（支持在日程总开关关闭时单独开启仅今日必响）。"""
+        """仅针对指定日期临时开关/修改某条单次日程的提醒与今日时间（支持在日程总开关关闭时单独开启仅今日必响）。"""
         target_d = self.resolve_date_str(date_str)
         target_d_str = target_d.strftime("%Y-%m-%d")
         pid = self.storage.resolve_profile_id(profile_id)
@@ -1022,6 +1099,9 @@ class ScheduleManager:
 
         sched_mod_on = bool(self.storage.get_runtime_settings().get("enable_schedule_reminders", True))
         new_adv = min(180, _coerce_int(advance_min, 30, minimum=0)) if advance_min is not None else None
+        norm_time: Optional[str] = None
+        if time_str is not None:
+            norm_time = _normalize_hhmm(time_str) if str(time_str).strip() else ""
         if enable_remind is not None:
             want_remind = _coerce_bool(enable_remind, True)
             if not sched_mod_on:
@@ -1032,12 +1112,14 @@ class ScheduleManager:
                         remind=True,
                         advance_min=new_adv,
                         bypass_module=True,
+                        time_str=norm_time,
                     )
                 return self.storage.set_day_course_override(
                     date_str=target_d_str,
                     course_id=matched.id,
                     advance_min=new_adv,
                     clear_remind=True,
+                    time_str=norm_time,
                 )
             return self.storage.set_day_course_override(
                 date_str=target_d_str,
@@ -1045,11 +1127,68 @@ class ScheduleManager:
                 remind=want_remind,
                 advance_min=new_adv,
                 bypass_module=False,
+                time_str=norm_time,
             )
         return self.storage.set_day_course_override(
             date_str=target_d_str,
             course_id=matched.id,
             advance_min=new_adv,
+            time_str=norm_time,
+        )
+
+    def toggle_day_daily_task_remind(
+        self,
+        date_str: str,
+        task_id: str,
+        enable_remind: Optional[bool] = None,
+        advance_min: Optional[int] = None,
+        time_str: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """仅针对指定日期临时修改周期任务的今日时间/提前分钟/提醒开关（不影响任务模板）。"""
+        target_d = self.resolve_date_str(date_str)
+        target_d_str = target_d.strftime("%Y-%m-%d")
+        tasks = self.storage.load_daily_tasks()
+        matched = next((t for t in tasks if t.id == str(task_id).strip()), None)
+        if matched is None:
+            raise ValueError(f"未找到周期任务 ID '{task_id}'")
+
+        daily_mod_on = bool(self.storage.get_runtime_settings().get("enable_daily_task_reminders", True))
+        new_adv = min(180, _coerce_int(advance_min, 15, minimum=0)) if advance_min is not None else None
+        norm_time: Optional[str] = None
+        if time_str is not None:
+            norm_time = _normalize_hhmm(time_str) if str(time_str).strip() else ""
+        if enable_remind is not None:
+            want_remind = _coerce_bool(enable_remind, False)
+            if not daily_mod_on:
+                if want_remind:
+                    return self.storage.set_day_course_override(
+                        date_str=target_d_str,
+                        course_id=matched.id,
+                        remind=True,
+                        advance_min=new_adv,
+                        bypass_module=True,
+                        time_str=norm_time,
+                    )
+                return self.storage.set_day_course_override(
+                    date_str=target_d_str,
+                    course_id=matched.id,
+                    advance_min=new_adv,
+                    clear_remind=True,
+                    time_str=norm_time,
+                )
+            return self.storage.set_day_course_override(
+                date_str=target_d_str,
+                course_id=matched.id,
+                remind=want_remind,
+                advance_min=new_adv,
+                bypass_module=False,
+                time_str=norm_time,
+            )
+        return self.storage.set_day_course_override(
+            date_str=target_d_str,
+            course_id=matched.id,
+            advance_min=new_adv,
+            time_str=norm_time,
         )
 
     def batch_update_courses_remind(
@@ -1188,7 +1327,11 @@ class ScheduleManager:
         return cnt
 
     def delete_schedule(
-        self, target: str, date_str: Optional[str] = None, profile_id: Optional[str] = None
+        self,
+        target: str,
+        date_str: Optional[str] = None,
+        profile_id: Optional[str] = None,
+        move_to_trash: bool = True,
     ) -> List[ScheduleEvent]:
         pid = self.storage.resolve_profile_id(profile_id)
         events = self.storage.load_events(profile_id=pid)
@@ -1210,8 +1353,49 @@ class ScheduleManager:
                 remaining.append(e)
 
         if removed:
+            if move_to_trash:
+                for e in removed:
+                    t_str = f" {e.start_time}" if e.start_time else ""
+                    kind = "cancel_course" if e.type == "cancel_course" else "schedule"
+                    self.storage.add_trash_item(
+                        kind=kind,
+                        title=e.title,
+                        summary=f"{e.date}{t_str}".strip(),
+                        payload=e.to_dict(),
+                        profile_id=pid,
+                    )
             self.storage.save_events(remaining, profile_id=pid)
         return removed
+
+    def archive_completed_schedules_to_trash(
+        self, profile_id: Optional[str] = None, today_date: Optional[date] = None
+    ) -> int:
+        """将已完成的单次日程及历史（昨天及更早）停课记录移入回收站，绝不误删今天或未来的停课标记。"""
+        pid = self.storage.resolve_profile_id(profile_id)
+        today_str = (today_date or date.today()).strftime("%Y-%m-%d")
+        events = self.storage.load_events(profile_id=pid)
+        remaining: List[ScheduleEvent] = []
+        archived: List[ScheduleEvent] = []
+        for e in events:
+            if e.type == "custom_event" and e.done:
+                archived.append(e)
+            elif e.type == "cancel_course" and e.date and e.date < today_str:
+                archived.append(e)
+            else:
+                remaining.append(e)
+        if archived:
+            for e in archived:
+                t_str = f" {e.start_time}" if e.start_time else ""
+                kind = "cancel_course" if e.type == "cancel_course" else "schedule"
+                self.storage.add_trash_item(
+                    kind=kind,
+                    title=e.title,
+                    summary=f"{e.date}{t_str}".strip(),
+                    payload=e.to_dict(),
+                    profile_id=pid,
+                )
+            self.storage.save_events(remaining, profile_id=pid)
+        return len(archived)
 
     def cancel_course(
         self,
@@ -1271,7 +1455,76 @@ class ScheduleManager:
         self.storage.upsert_event(evt.to_dict(), profile_id=pid)
         return True, f"已成功在 {target_date_str} 标记课程停课：《{course_display}》。"
 
-    # ------------------ 每日任务 / 习惯打卡管理 ------------------
+    # ------------------ 周期任务 / 习惯打卡管理 ------------------
+
+    @staticmethod
+    def _parse_ymd_safe(raw: str) -> Optional[date]:
+        s = str(raw or "").strip()
+        if not s:
+            return None
+        try:
+            return datetime.strptime(s[:10], "%Y-%m-%d").date()
+        except Exception:
+            return None
+
+    @staticmethod
+    def describe_task_repeat(task: DailyTask) -> str:
+        rt = str(getattr(task, "repeat_type", "daily") or "daily").strip().lower()
+        if rt == "interval":
+            days = max(1, int(getattr(task, "interval_days", 1) or 1))
+            return "每天" if days <= 1 else f"每隔{days}天"
+        if rt == "weekdays":
+            wds = sorted({int(d) for d in (getattr(task, "repeat_weekdays", []) or []) if 1 <= int(d) <= 7})
+            if not wds or len(wds) == 7:
+                return "每天"
+            if wds == [1, 2, 3, 4, 5]:
+                return "工作日"
+            if wds == [6, 7]:
+                return "周末"
+            short_names = [WEEKDAY_CN[d].replace("周", "") for d in wds]
+            return "周" + "/".join(short_names)
+        return "每天"
+
+    @classmethod
+    def is_task_scheduled_on(cls, task: DailyTask, target_d: date) -> bool:
+        sd = cls._parse_ymd_safe(getattr(task, "start_date", ""))
+        ed = cls._parse_ymd_safe(getattr(task, "end_date", ""))
+        if sd is not None and target_d < sd:
+            return False
+        if ed is not None and target_d > ed:
+            return False
+
+        rt = str(getattr(task, "repeat_type", "daily") or "daily").strip().lower()
+        if rt == "interval":
+            step = max(1, int(getattr(task, "interval_days", 1) or 1))
+            anchor = sd or cls._parse_ymd_safe(getattr(task, "created_at", "")) or target_d
+            delta = (target_d - anchor).days
+            return delta >= 0 and (delta % step == 0)
+        if rt == "weekdays":
+            wds = {int(d) for d in (getattr(task, "repeat_weekdays", []) or []) if 1 <= int(d) <= 7}
+            if not wds:
+                return True
+            return (target_d.weekday() + 1) in wds
+        return True
+
+    @classmethod
+    def _calc_task_streak(cls, task: DailyTask, ref_date: date) -> int:
+        done_set = set(getattr(task, "completed_dates", []) or [])
+        streak = 0
+        skipped_today_pending = False
+        for offset in range(0, 366):
+            cursor = ref_date - timedelta(days=offset)
+            if not cls.is_task_scheduled_on(task, cursor):
+                continue
+            d_str = cursor.strftime("%Y-%m-%d")
+            if d_str in done_set:
+                streak += 1
+            elif offset == 0 and not skipped_today_pending:
+                skipped_today_pending = True
+                continue
+            else:
+                break
+        return streak
 
     @staticmethod
     def _calc_streak(completed_dates: List[str], ref_date: date) -> int:
@@ -1308,26 +1561,82 @@ class ScheduleManager:
         target_date: Optional[date] = None,
         now_dt: Optional[datetime] = None,
         include_disabled: bool = False,
+        scheduled_only: bool = False,
     ) -> List[Dict[str, Any]]:
         cur_dt = now_dt or datetime.now()
         ref_d = target_date or cur_dt.date()
         ref_str = ref_d.strftime("%Y-%m-%d")
         tasks = self.storage.load_daily_tasks()
+        day_overrides = self.storage.get_day_course_overrides(ref_str)
+        daily_mod_on = bool(self.storage.get_runtime_settings().get("enable_daily_task_reminders", True))
+
         result: List[Dict[str, Any]] = []
         for t in tasks:
             if not include_disabled and not t.enabled:
                 continue
+            scheduled_today = self.is_task_scheduled_on(t, ref_d)
+            if scheduled_only and not scheduled_today:
+                continue
+
             done_today = ref_str in (t.completed_dates or [])
-            streak = self._calc_streak(t.completed_dates, ref_d)
+            streak = self._calc_task_streak(t, ref_d)
             d = t.to_dict()
+
+            ov = day_overrides.get(t.id)
+            eff_time = t.time
+            eff_remind = bool(t.remind)
+            eff_adv = t.advance_min
+            bypass = False
+            is_override = False
+            has_rem_ov = False
+            has_adv_ov = False
+            has_time_ov = False
+
+            if isinstance(ov, dict) and ov:
+                is_override = True
+                if "remind" in ov:
+                    eff_remind = bool(ov["remind"])
+                    has_rem_ov = True
+                if ov.get("advance_min") is not None:
+                    eff_adv = int(ov["advance_min"])
+                    has_adv_ov = True
+                if ov.get("time"):
+                    eff_time = str(ov["time"]).strip()
+                    has_time_ov = True
+                bypass = bool(ov.get("bypass_module")) and bool(ov.get("remind", False))
+
+            bypass_off = (not daily_mod_on) and bypass
+            effective_remind = bool(eff_time) and (True if bypass_off else (eff_remind and daily_mod_on))
+
+            d["base_time"] = t.time
+            d["base_remind"] = bool(t.remind)
+            d["base_advance_min"] = t.advance_min
+            d["time"] = eff_time
+            d["remind"] = eff_remind
+            d["advance_min"] = eff_adv
+            d["module_enabled"] = daily_mod_on
+            d["bypass_module_off"] = bypass_off
+            d["effective_remind"] = effective_remind
+            d["is_day_override"] = is_override
+            d["day_override_has_remind"] = has_rem_ov
+            d["day_override_has_advance"] = has_adv_ov
+            d["day_override_has_time"] = has_time_ov
+
+            ck_done_indices = list((t.checklist_done_dates or {}).get(ref_str, []))
+            d["checklist_done_indices"] = ck_done_indices
+            d["checklist_total"] = len(t.checklist or [])
+            d["checklist_done_count"] = len(ck_done_indices)
+            d["scheduled_today"] = scheduled_today
+            d["repeat_label"] = self.describe_task_repeat(t)
             d["done_today"] = done_today
             d["streak"] = streak
-            d["mode_label"] = "准点必达" if (t.remind and t.time) else "弹性关心"
-            if t.time:
+            d["mode_label"] = "准点必达" if (eff_remind and eff_time) else "弹性关心"
+
+            if eff_time:
                 annotated = self._annotate_item_phase(
                     {
                         "kind": "daily_task",
-                        "start_time": t.time,
+                        "start_time": eff_time,
                         "end_time": "",
                         "done": done_today,
                     },
@@ -1338,7 +1647,7 @@ class ScheduleManager:
                 d["status_label"] = annotated["status_label"]
             else:
                 d["status"] = "done" if done_today else "all_day"
-                d["status_label"] = "今日已打卡" if done_today else "弹性任务"
+                d["status_label"] = "今日已打卡" if done_today else ("弹性任务" if scheduled_today else "今日休息")
             result.append(d)
         return result
 
@@ -1349,17 +1658,37 @@ class ScheduleManager:
         remind: bool = False,
         advance_min: int = 15,
         note: str = "",
+        description: str = "",
+        checklist: Optional[Any] = None,
+        repeat_type: str = "daily",
+        interval_days: int = 1,
+        repeat_weekdays: Optional[Any] = None,
+        start_date: str = "",
+        end_date: str = "",
     ) -> DailyTask:
         clean = str(title or "").strip()
         if not clean:
-            raise ValueError("每日任务标题不能为空")
+            raise ValueError("周期任务标题不能为空")
         norm_time = _normalize_hhmm(time_str) if time_str else ""
+        rt = str(repeat_type or "daily").strip().lower()
+        if rt not in ("daily", "interval", "weekdays"):
+            rt = "daily"
+        sd = str(start_date or "").strip()
+        if rt == "interval" and not sd:
+            sd = date.today().strftime("%Y-%m-%d")
         task = DailyTask(
             title=clean,
             time=norm_time,
             remind=_coerce_bool(remind, False),
-            advance_min=_coerce_int(advance_min, 15, minimum=0),
+            advance_min=min(180, _coerce_int(advance_min, 15, minimum=0)),
             note=str(note or "").strip(),
+            description=str(description or "").strip(),
+            checklist=checklist if checklist is not None else [],
+            repeat_type=rt,
+            interval_days=_coerce_int(interval_days, 1, minimum=1),
+            repeat_weekdays=repeat_weekdays if repeat_weekdays is not None else [],
+            start_date=sd,
+            end_date=str(end_date or "").strip(),
             enabled=True,
         )
         return self.storage.upsert_daily_task(task.to_dict())
@@ -1373,11 +1702,18 @@ class ScheduleManager:
         advance_min: Optional[int] = None,
         note: Optional[str] = None,
         enabled: Optional[bool] = None,
+        description: Optional[str] = None,
+        checklist: Optional[Any] = None,
+        repeat_type: Optional[str] = None,
+        interval_days: Optional[int] = None,
+        repeat_weekdays: Optional[Any] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
     ) -> DailyTask:
         tasks = self.storage.load_daily_tasks()
         matched = self._find_daily_task(target, tasks)
         if matched is None:
-            raise ValueError(f"未找到匹配 '{target}' 的每日任务")
+            raise ValueError(f"未找到匹配 '{target}' 的周期任务")
         if title is not None and str(title).strip():
             matched.title = str(title).strip()
         if time_str is not None:
@@ -1385,11 +1721,44 @@ class ScheduleManager:
         if remind is not None:
             matched.remind = _coerce_bool(remind, matched.remind)
         if advance_min is not None:
-            matched.advance_min = _coerce_int(advance_min, matched.advance_min, minimum=0)
+            matched.advance_min = min(180, _coerce_int(advance_min, matched.advance_min, minimum=0))
         if note is not None:
             matched.note = str(note).strip()
         if enabled is not None:
             matched.enabled = _coerce_bool(enabled, matched.enabled)
+        if description is not None:
+            matched.description = str(description).strip()
+        if checklist is not None:
+            raw_ck = checklist.splitlines() if isinstance(checklist, str) else list(checklist)
+            matched.checklist = [str(item).strip() for item in raw_ck if str(item).strip()]
+            max_idx = len(matched.checklist)
+            matched.checklist_done_dates = {
+                dk: sorted({int(i) for i in idxs if 0 <= int(i) < max_idx})
+                for dk, idxs in (matched.checklist_done_dates or {}).items()
+                if idxs
+            }
+        if repeat_type is not None:
+            rt = str(repeat_type).strip().lower()
+            if rt in ("daily", "interval", "weekdays"):
+                matched.repeat_type = rt
+        if interval_days is not None:
+            matched.interval_days = min(365, _coerce_int(interval_days, 1, minimum=1))
+        if repeat_weekdays is not None:
+            raw_wds = (
+                [x.strip() for x in repeat_weekdays.replace("，", ",").split(",") if x.strip()]
+                if isinstance(repeat_weekdays, str)
+                else list(repeat_weekdays)
+            )
+            matched.repeat_weekdays = sorted(
+                {int(w) for w in raw_wds if str(w).lstrip("-").isdigit() and 1 <= int(w) <= 7}
+            )
+        if start_date is not None:
+            matched.start_date = str(start_date).strip()
+        if end_date is not None:
+            matched.end_date = str(end_date).strip()
+        if matched.repeat_type == "interval" and not matched.start_date:
+            matched.start_date = date.today().strftime("%Y-%m-%d")
+
         self.storage.save_daily_tasks(tasks)
         return matched
 
@@ -1399,7 +1768,7 @@ class ScheduleManager:
         tasks = self.storage.load_daily_tasks()
         matched = self._find_daily_task(target, tasks)
         if matched is None:
-            raise ValueError(f"未找到匹配 '{target}' 的每日任务")
+            raise ValueError(f"未找到匹配 '{target}' 的周期任务")
         target_d = self.resolve_date_str(date_str).strftime("%Y-%m-%d")
         dates = set(matched.completed_dates or [])
         if _coerce_bool(done, True):
@@ -1410,11 +1779,57 @@ class ScheduleManager:
         self.storage.save_daily_tasks(tasks)
         return matched
 
-    def delete_daily_task(self, target: str) -> List[DailyTask]:
+    def toggle_daily_task_checklist_item(
+        self, target: str, index: int, checked: bool = True, date_str: str = "today"
+    ) -> DailyTask:
+        """勾选或取消勾选周期任务在指定日期的子步骤；全部勾选自动打卡，取消勾选自动撤回当日完成态。"""
+        tasks = self.storage.load_daily_tasks()
+        matched = self._find_daily_task(target, tasks)
+        if matched is None:
+            raise ValueError(f"未找到匹配 '{target}' 的周期任务")
+        idx = int(index)
+        if idx < 0 or idx >= len(matched.checklist):
+            raise ValueError(f"子步骤序号 {idx} 超出范围（共 {len(matched.checklist)} 项）")
+
+        target_d = self.resolve_date_str(date_str).strftime("%Y-%m-%d")
+        ck_map = dict(matched.checklist_done_dates or {})
+        done_idxs = set(ck_map.get(target_d, []))
+        if _coerce_bool(checked, True):
+            done_idxs.add(idx)
+        else:
+            done_idxs.discard(idx)
+
+        if done_idxs:
+            ck_map[target_d] = sorted(done_idxs)
+        else:
+            ck_map.pop(target_d, None)
+        matched.checklist_done_dates = ck_map
+
+        dates = set(matched.completed_dates or [])
+        if matched.checklist and len(done_idxs) == len(matched.checklist):
+            dates.add(target_d)
+        elif not _coerce_bool(checked, True):
+            dates.discard(target_d)
+        matched.completed_dates = sorted(dates)[-60:]
+
+        self.storage.save_daily_tasks(tasks)
+        return matched
+
+    def delete_daily_task(self, target: str, move_to_trash: bool = True) -> List[DailyTask]:
         tasks = self.storage.load_daily_tasks()
         matched = self._find_daily_task(target, tasks)
         if matched is None:
             return []
+        if move_to_trash:
+            t_str = matched.time or "弹性"
+            rep = self.describe_task_repeat(matched)
+            self.storage.add_trash_item(
+                kind="daily_task",
+                title=matched.title,
+                summary=f"{rep} · {t_str}",
+                payload=matched.to_dict(),
+                profile_id="",
+            )
         self.storage.delete_daily_task_by_id(matched.id)
         return [matched]
 
@@ -1445,7 +1860,7 @@ class ScheduleManager:
         self.storage.save_memos(memos)
         return matched
 
-    def delete_memo(self, target: str) -> List[MemoItem]:
+    def delete_memo(self, target: str, move_to_trash: bool = True) -> List[MemoItem]:
         memos = self.storage.load_memos()
         key = str(target or "").strip()
         if not key:
@@ -1458,12 +1873,66 @@ class ScheduleManager:
             else:
                 remaining.append(m)
         if removed:
+            if move_to_trash:
+                for m in removed:
+                    self.storage.add_trash_item(
+                        kind="memo",
+                        title=m.content[:80],
+                        summary=f"备忘录 · {m.created_at[:10]}" if m.created_at else "备忘录",
+                        payload=m.to_dict(),
+                        profile_id="",
+                    )
             self.storage.save_memos(remaining)
         return removed
 
     def list_memos(self, include_done: bool = False) -> List[MemoItem]:
         memos = self.storage.load_memos()
         return memos if include_done else [m for m in memos if not m.done]
+
+    # ------------------ 回收站查看与恢复 ------------------
+
+    def list_trash(self, now_ts: Optional[float] = None) -> List[Dict[str, Any]]:
+        cur_ts = float(now_ts if now_ts is not None else _time.time())
+        rt = self.storage.get_runtime_settings()
+        ret_days = max(1, min(90, _coerce_int(rt.get("trash_retention_days"), 7, minimum=1)))
+        self.storage.purge_expired_trash(retention_days=ret_days, now_ts=cur_ts)
+        kind_labels = {
+            "schedule": "📌 单次日程",
+            "cancel_course": "🚫 停课标记",
+            "daily_task": "🔁 周期任务",
+            "memo": "📝 备忘录",
+        }
+        items = self.storage.load_trash()
+        enriched: List[Dict[str, Any]] = []
+        for item in items:
+            d = dict(item)
+            del_ts = float(d.get("deleted_ts", cur_ts) or cur_ts)
+            expire_ts = del_ts + ret_days * 86400.0
+            rem_sec = expire_ts - cur_ts
+            d["kind_label"] = kind_labels.get(d.get("kind", ""), "🗑️ 已移除")
+            d["retention_days"] = ret_days
+            d["remaining_days"] = max(1, int(math.ceil(rem_sec / 86400.0))) if rem_sec > 0 else 1
+            enriched.append(d)
+        return enriched
+
+    def restore_trash_item(self, trash_id: str) -> Dict[str, Any]:
+        entry = self.storage.pop_trash_item(trash_id)
+        if entry is None:
+            raise ValueError(f"回收站中未找到记录 '{trash_id}'")
+        kind = str(entry.get("kind", "")).strip()
+        payload = dict(entry.get("payload") or {})
+        raw_pid = str(entry.get("profile_id") or "").strip()
+        if kind in ("schedule", "cancel_course"):
+            existing_pids = {p["id"] for p in self.storage.list_profiles()}
+            target_pid = raw_pid if raw_pid in existing_pids else self.storage.get_active_profile_id()
+            self.storage.upsert_event(payload, profile_id=target_pid)
+        elif kind == "daily_task":
+            self.storage.upsert_daily_task(payload)
+        elif kind == "memo":
+            self.storage.upsert_memo(payload)
+        else:
+            raise ValueError(f"不支持恢复的回收站类型：{kind}")
+        return entry
 
     # ------------------ 自定义免打扰时段解析与保存 ------------------
 
@@ -1535,7 +2004,8 @@ class ScheduleManager:
                 f"- 免打扰同时静音闹钟 (mute_hard_reminders_in_quiet): {cur.get('mute_hard_reminders_in_quiet')}\n"
                 f"- 上课/日程期间暂停主动搭话 (pause_jev_during_busy): {cur.get('pause_jev_during_busy')}\n"
                 f"- 潜意识判断模型哨兵 (enable_jev_sentinel): {cur.get('enable_jev_sentinel')}\n"
-                f"- 主动关心冷却小时 (chat_cooldown_hours): {cur.get('chat_cooldown_hours')}"
+                f"- 主动关心冷却小时 (chat_cooldown_hours): {cur.get('chat_cooldown_hours')}\n"
+                f"- 回收站自动清除天数 (trash_retention_days): {cur.get('trash_retention_days', 7)}"
             )
 
         bool_keys = {
@@ -1562,6 +2032,8 @@ class ScheduleManager:
                 clean_updates[k] = _coerce_bool(raw_v, bool(cur.get(k, False)))
             elif k in int_keys:
                 clean_updates[k] = min(180, _coerce_int(raw_v, int(cur.get(k, 30)), minimum=0))
+            elif k == "trash_retention_days":
+                clean_updates[k] = min(90, _coerce_int(raw_v, int(cur.get(k, 7)), minimum=1))
             elif k == "chat_cooldown_hours":
                 try:
                     clean_updates[k] = round(max(0.1, min(72.0, float(raw_v))), 2)
@@ -1637,16 +2109,18 @@ class ScheduleManager:
                 lines.append(f"{idx}. {m.content}（ID: {m.id}）")
             return "\n".join(lines)
 
-        if raw_q in ("daily", "daily_tasks", "每日任务", "每日", "打卡"):
+        if raw_q in ("daily", "daily_tasks", "每日任务", "周期任务", "每日", "打卡"):
             tasks = self.list_daily_tasks()
             if not tasks:
-                return "【每日任务】当前尚未添加任何每日任务。"
-            lines = [f"【今日每日任务打卡（共 {len(tasks)} 项）】"]
+                return "【周期任务】当前尚未添加任何周期任务。"
+            lines = [f"【今日周期任务打卡（共 {len(tasks)} 项）】"]
             for idx, t in enumerate(tasks, start=1):
-                done_tag = "✅" if t["done_today"] else "⬜"
+                done_tag = "✅" if t["done_today"] else ("⏸今日休息" if not t.get("scheduled_today", True) else "⬜")
                 t_str = t["time"] or "弹性"
-                mode = f"🔔必达(提前{t['advance_min']}分)" if (t["remind"] and t["time"]) else "🌿弹性关心"
-                lines.append(f"{idx}. {done_tag} [{t_str}] {t['title']}｜连续{t['streak']}天｜{mode}（ID:{t['id']}）")
+                mode = f"🔔必达(提前{t['advance_min']}分)" if t.get("effective_remind") else "🌿弹性关心"
+                rep = t.get("repeat_label", "每天")
+                desc_part = f"｜要求：{t['description'][:60]}" if t.get("description") else ""
+                lines.append(f"{idx}. {done_tag} [{t_str}·{rep}] {t['title']}｜连续{t['streak']}天｜{mode}{desc_part}（ID:{t['id']}）")
             return "\n".join(lines)
 
         pid = self.storage.resolve_profile_id(profile_name) if profile_name else self.storage.get_active_profile_id()
@@ -1839,15 +2313,31 @@ class ScheduleManager:
             return f"已删除备忘录：{'、'.join(m.content for m in removed)}"
 
         if act == "add_daily_task":
+            extra: Dict[str, Any] = {}
+            if str(settings_json or "").strip():
+                try:
+                    loaded = json.loads(str(settings_json).strip())
+                    if isinstance(loaded, dict):
+                        extra = loaded
+                except Exception:
+                    pass
             task = self.add_daily_task(
                 title=target,
                 time_str=start_time,
                 remind=False if enable_remind is None else enable_remind,
                 advance_min=15 if advance_min is None else advance_min,
                 note=note,
+                description=str(extra.get("description") or ""),
+                checklist=extra.get("checklist"),
+                repeat_type=str(extra.get("repeat_type") or "daily"),
+                interval_days=extra.get("interval_days", 1),
+                repeat_weekdays=extra.get("repeat_weekdays"),
+                start_date=str(extra.get("start_date") or ""),
+                end_date=str(extra.get("end_date") or ""),
             )
+            rep = self.describe_task_repeat(task)
             mode = f"🔔准点必达({task.time} 提前{task.advance_min}分)" if (task.remind and task.time) else "🌿弹性关心(由判断模型择机督促)"
-            return f"已添加每日任务《{task.title}》：{mode}（ID:{task.id}）。"
+            return f"已添加周期任务《{task.title}》({rep})：{mode}（ID:{task.id}）。"
 
         if act == "complete_daily_task":
             task = self.complete_daily_task(
@@ -1855,24 +2345,40 @@ class ScheduleManager:
                 done=True if enable_remind is None else enable_remind,
                 date_str=date_str or "today",
             )
-            return f"已打卡完成今日每日任务《{task.title}》（ID:{task.id}）。"
+            return f"已打卡完成周期任务《{task.title}》（ID:{task.id}）。"
 
         if act == "update_daily_task":
+            extra = {}
+            if str(settings_json or "").strip():
+                try:
+                    loaded = json.loads(str(settings_json).strip())
+                    if isinstance(loaded, dict):
+                        extra = loaded
+                except Exception:
+                    pass
             task = self.update_daily_task(
                 target=target,
                 time_str=start_time if start_time else None,
                 remind=enable_remind,
                 advance_min=advance_min,
                 note=note or None,
+                description=extra.get("description") if "description" in extra else None,
+                checklist=extra.get("checklist") if "checklist" in extra else None,
+                repeat_type=extra.get("repeat_type") if "repeat_type" in extra else None,
+                interval_days=extra.get("interval_days") if "interval_days" in extra else None,
+                repeat_weekdays=extra.get("repeat_weekdays") if "repeat_weekdays" in extra else None,
+                start_date=extra.get("start_date") if "start_date" in extra else None,
+                end_date=extra.get("end_date") if "end_date" in extra else None,
             )
+            rep = self.describe_task_repeat(task)
             mode = f"🔔准点必达({task.time})" if (task.remind and task.time) else "🌿弹性关心"
-            return f"已更新每日任务《{task.title}》：{mode}。"
+            return f"已更新周期任务《{task.title}》({rep})：{mode}。"
 
         if act == "delete_daily_task":
             removed = self.delete_daily_task(target=target)
             if not removed:
-                return f"未找到匹配 '{target}' 的每日任务。"
-            return f"已删除每日任务：{'、'.join(t.title for t in removed)}。"
+                return f"未找到匹配 '{target}' 的周期任务。"
+            return f"已将周期任务移入回收站：{'、'.join(t.title for t in removed)}。"
 
         if act == "update_quiet_hours":
             saved = self.update_quiet_hours(quiet_hours or target)

@@ -93,7 +93,7 @@
             <div class="card-header">
               <div>
                 <h2>🕒 今日时间轴</h2>
-                <span class="muted-subtip">在这里关掉课程仅影响今天，不影响下周课表</span>
+                <span class="muted-subtip">在这里开关或调整课程、日程、任务均仅影响今天，不影响长期模板</span>
               </div>
               <button type="button" class="btn btn-outline btn-xs" id="toggleMuteDayBtn" title="一键关闭或恢复今天的全部提醒闹钟，不影响明天和课表">
                 🔕 今日全部静音
@@ -103,12 +103,19 @@
               🔕 已一键静音当天的全部闹钟提醒（不影响明天与课表长期设置，点击右上角可随时恢复）。
             </div>
             <div id="todayTimelineContainer" class="events-list"></div>
+            <div id="todayCompletedSection" class="completed-section" style="display: none;">
+              <button type="button" class="completed-section-toggle" id="todayCompletedToggleBtn">
+                <span>✅ 今日已完成清单 (<span id="todayCompletedCount">0</span>)</span>
+                <span class="completed-chevron" id="todayCompletedChevron">▸</span>
+              </button>
+              <div id="todayCompletedList" class="events-list completed-list" style="display: none;"></div>
+            </div>
           </div>
 
           <div class="today-side-stack">
             <div class="card">
               <div class="card-header">
-                <h2>🔁 每日打卡</h2>
+                <h2>🔁 今日周期任务</h2>
                 <span class="muted-subtip">🔔必达 · 🌿弹性</span>
               </div>
               <form id="todayDailyTaskForm" class="memo-add-row">
@@ -147,10 +154,13 @@
             📌 单次日程与停课
           </button>
           <button type="button" class="subtab-btn evt-subtab-btn" data-subtab="sub-daily-tasks">
-            🔁 每日任务与习惯 <span class="tab-counter" id="dailyTasksCounter">0</span>
+            🔁 周期任务与习惯 <span class="tab-counter" id="dailyTasksCounter">0</span>
           </button>
           <button type="button" class="subtab-btn evt-subtab-btn" data-subtab="sub-memos">
             📝 随手备忘录 <span class="tab-counter" id="memosCounter">0</span>
+          </button>
+          <button type="button" class="subtab-btn evt-subtab-btn" data-subtab="sub-trash">
+            🗑️ 回收站 <span class="tab-counter" id="trashCounter">0</span>
           </button>
         </div>
 
@@ -182,6 +192,7 @@
                 </div>
                 <button type="button" class="btn btn-outline btn-xs" id="toggleEventSortBtn">⇅ 倒序</button>
                 <button type="button" class="btn btn-ghost btn-xs" id="refreshEventsBtn">↻ 刷新</button>
+                <button type="button" class="btn btn-outline btn-xs" id="archiveCompletedEventsBtn" title="将已完成单次日程和历史停课记录移入回收站">🧹 清理已完成</button>
                 <button type="button" class="btn btn-primary btn-sm" id="toggleQuickEventFormBtn">＋ 新增日程 / 停课</button>
               </div>
             </div>
@@ -245,17 +256,20 @@
         </div>
       </div>
 
-      <!-- 子页 2B：每日任务与习惯 -->
+      <!-- 子页 2B：周期任务与习惯 -->
       <div id="sub-daily-tasks" class="evt-subpanel">
         <div class="events-layout">
           <div class="card">
             <div class="card-header events-list-header">
-              <h2>🔁 每日任务与习惯管理</h2>
-              <span class="muted-subtip">设时间 + 开启「准点必达」→ 本地闹钟必提醒；否则交由判断模型空闲关心</span>
+              <div>
+                <h2>🔁 周期任务与习惯管理</h2>
+                <span class="muted-subtip">支持每天 / 隔 N 天 / 指定星期，与详细任务要求、子步骤清单</span>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" id="openAddDailyTaskModalBtn">＋ 新建详细周期任务</button>
             </div>
             <form id="tabDailyTaskForm" class="event-form-grid" style="margin-bottom: 14px;">
               <div class="form-group">
-                <label for="dtTitle">任务名称 *</label>
+                <label for="dtTitle">快速添加（任务名称 *）</label>
                 <input type="text" id="dtTitle" class="form-input" placeholder="如：睡前吃维生素 / 每天背单词" required />
               </div>
               <div class="form-group">
@@ -271,11 +285,11 @@
                 </div>
               </div>
               <div class="form-group">
-                <label for="dtNote">备注</label>
-                <input type="text" id="dtNote" class="form-input" placeholder="可选" />
+                <label for="dtNote">简短备注</label>
+                <input type="text" id="dtNote" class="form-input" placeholder="可选（点卡片右侧 ✏️ 编辑 可设周期与详细要求）" />
               </div>
               <div class="form-group form-actions-inline">
-                <button type="submit" class="btn btn-primary">＋ 添加每日任务</button>
+                <button type="submit" class="btn btn-outline">＋ 快速添加</button>
               </div>
             </form>
             <div id="tabDailyTasksList" class="events-list"></div>
@@ -296,6 +310,33 @@
               <button type="submit" class="btn btn-primary btn-sm">＋ 添加备忘</button>
             </form>
             <div id="tabMemosList" class="events-list"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 子页 2D：🗑️ 回收站 -->
+      <div id="sub-trash" class="evt-subpanel">
+        <div class="events-layout">
+          <div class="card">
+            <div class="card-header events-list-header">
+              <div>
+                <h2>🗑️ 回收站</h2>
+                <span class="muted-subtip">已删除的日程、周期任务、备忘将先暂存于此，到期自动彻底清除（也可随时恢复）</span>
+              </div>
+              <div class="trash-header-controls">
+                <label class="adv-custom-wrap" for="trashRetentionSelect">
+                  <span>自动保留</span>
+                  <select id="trashRetentionSelect" class="form-select" style="width: auto; padding: 4px 8px;">
+                    <option value="3">3 天</option>
+                    <option value="7" selected>7 天</option>
+                    <option value="14">14 天</option>
+                    <option value="30">30 天</option>
+                  </select>
+                </label>
+                <button type="button" class="btn btn-danger btn-xs" id="emptyTrashBtn">🔥 清空回收站</button>
+              </div>
+            </div>
+            <div id="trashListContainer" class="events-list"></div>
           </div>
         </div>
       </div>
@@ -1109,6 +1150,96 @@
         <button type="button" class="btn btn-outline btn-sm" id="batchCourseResetDefaultBtn" style="margin-right: auto;">↺ 全部恢复跟随全局默认</button>
         <button type="button" class="btn btn-ghost" data-close="batchCourseRemindModal">关闭</button>
       </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 7：新建 / 编辑周期任务与详细要求 -->
+  <div class="modal-backdrop" id="dailyTaskModal" style="display: none;">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h3 id="dailyTaskModalTitle">＋ 新建周期任务</h3>
+        <button type="button" class="modal-close" data-close="dailyTaskModal">✕</button>
+      </div>
+      <form id="dailyTaskModalForm" class="modal-body">
+        <input type="hidden" id="dtModalId" />
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="dtModalTitle">任务名称 *</label>
+            <input type="text" id="dtModalTitle" class="form-input" placeholder="如：物理实验复盘与收尾 / 背英语单词" required />
+          </div>
+          <div class="form-group">
+            <label for="dtModalRepeatType">重复周期 *</label>
+            <select id="dtModalRepeatType" class="form-select">
+              <option value="daily">每天</option>
+              <option value="interval">自定义隔几天</option>
+              <option value="weekdays">指定星期（周一~周日多选）</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-group" id="dtModalIntervalGroup" style="display: none;">
+          <label for="dtModalIntervalDays">间隔天数（1=每天，2=每隔一天，3=每3天一次）</label>
+          <input type="number" id="dtModalIntervalDays" class="form-input" min="1" max="365" value="2" style="max-width: 160px;" />
+        </div>
+
+        <div class="form-group" id="dtModalWeekdaysGroup" style="display: none;">
+          <label>选择执行星期</label>
+          <div class="weekday-pills-row" id="dtModalWeekdayPills">
+            <button type="button" class="week-pill dt-wd-pill" data-day="1">周一</button>
+            <button type="button" class="week-pill dt-wd-pill" data-day="2">周二</button>
+            <button type="button" class="week-pill dt-wd-pill" data-day="3">周三</button>
+            <button type="button" class="week-pill dt-wd-pill" data-day="4">周四</button>
+            <button type="button" class="week-pill dt-wd-pill" data-day="5">周五</button>
+            <button type="button" class="week-pill dt-wd-pill" data-day="6">周六</button>
+            <button type="button" class="week-pill dt-wd-pill" data-day="7">周日</button>
+          </div>
+        </div>
+
+        <div class="form-row-3">
+          <div class="form-group">
+            <label for="dtModalStartDate">开始日期（间隔周期以此日为第1天）</label>
+            <input type="date" id="dtModalStartDate" class="form-input" />
+          </div>
+          <div class="form-group">
+            <label for="dtModalEndDate">结束日期（留空长期有效）</label>
+            <input type="date" id="dtModalEndDate" class="form-input" />
+          </div>
+          <div class="form-group">
+            <label for="dtModalTime">固定执行时间（留空为全天弹性）</label>
+            <input type="time" id="dtModalTime" class="form-input" />
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="dtModalAdvance">提醒模式与提前分钟</label>
+            <div class="inline-remind-inputs">
+              <label class="toggle-label"><input type="checkbox" id="dtModalRemind" /> <span>开启准点必达闹钟</span></label>
+              <input type="number" id="dtModalAdvance" class="form-input adv-min-input-md" min="0" max="180" value="15" list="advMinPresets" />
+              <span class="muted-subtip">分</span>
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="dtModalNote">简短提示 / 语气标签</label>
+            <input type="text" id="dtModalNote" class="form-input" placeholder="如：第一句语气轻，第二句硬一点" />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="dtModalDescription">详细任务要求 / 验收标准（AI 主动提醒时会读取并督促执行）</label>
+          <textarea id="dtModalDescription" class="form-textarea" rows="4" placeholder="支持多行详细要求，例如：&#10;1. 整理今天做的物理实验记录与数据误差分析&#10;2. 检查电源线、工具是否断电归位&#10;3. 写完至少 200 字今日心得并打卡"></textarea>
+        </div>
+
+        <div class="form-group">
+          <label for="dtModalChecklist">可选子步骤清单（每行一条；当日勾选完所有子项会自动完成任务）</label>
+          <textarea id="dtModalChecklist" class="form-textarea" rows="3" placeholder="每行写一条小步骤，不需要子步骤可留空&#10;例如：&#10;背诵 30 个新单词&#10;复习昨日错题本"></textarea>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="dailyTaskModal">取消</button>
+          <button type="submit" class="btn btn-primary">💾 保存周期任务</button>
+        </div>
+      </form>
     </div>
   </div>
 

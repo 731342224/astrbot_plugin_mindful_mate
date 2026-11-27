@@ -49,6 +49,7 @@ DEFAULT_RUNTIME_SETTINGS: Dict[str, Any] = {
     "jev_model": "",
     "jev_check_interval_min": 45,
     "chat_cooldown_hours": 3.0,
+    "trash_retention_days": 7,
 }
 
 COURSE_PALETTE = [
@@ -329,7 +330,7 @@ class MemoItem:
 
 @dataclass
 class DailyTask:
-    """每日重复任务 / 习惯打卡模型 (daily_tasks.json)"""
+    """周期重复任务 / 习惯打卡模型 (daily_tasks.json)"""
 
     id: str = ""
     title: str = ""
@@ -337,6 +338,14 @@ class DailyTask:
     remind: bool = False  # True=准点必达闹钟（不经判断模型），False=弹性关心（交由判断模型）
     advance_min: int = 15
     note: str = ""
+    description: str = ""
+    checklist: List[str] = field(default_factory=list)
+    checklist_done_dates: Dict[str, List[int]] = field(default_factory=dict)
+    repeat_type: str = "daily"  # daily | interval | weekdays
+    interval_days: int = 1
+    repeat_weekdays: List[int] = field(default_factory=list)
+    start_date: str = ""
+    end_date: str = ""
     enabled: bool = True
     completed_dates: List[str] = field(default_factory=list)
     created_at: str = ""
@@ -347,8 +356,55 @@ class DailyTask:
         self.title = str(self.title or "").strip()
         self.time = str(self.time or "").strip()
         self.remind = _coerce_bool(self.remind, False)
-        self.advance_min = _coerce_int(self.advance_min, 15, minimum=0)
+        self.advance_min = min(180, _coerce_int(self.advance_min, 15, minimum=0))
         self.note = str(self.note or "").strip()
+        self.description = str(self.description or "").strip()
+
+        raw_checklist = self.checklist
+        if isinstance(raw_checklist, str):
+            raw_checklist = raw_checklist.splitlines()
+        if isinstance(raw_checklist, list):
+            self.checklist = [str(item).strip() for item in raw_checklist if str(item).strip()]
+        else:
+            self.checklist = []
+
+        max_idx = len(self.checklist)
+        clean_ck_dates: Dict[str, List[int]] = {}
+        if isinstance(self.checklist_done_dates, dict):
+            for d_key in sorted(self.checklist_done_dates.keys())[-60:]:
+                d_str = str(d_key or "").strip()
+                raw_idxs = self.checklist_done_dates.get(d_key)
+                if not d_str or not isinstance(raw_idxs, list):
+                    continue
+                valid_idxs = sorted(
+                    {
+                        int(i)
+                        for i in raw_idxs
+                        if str(i).lstrip("-").isdigit() and 0 <= int(i) < max_idx
+                    }
+                )
+                if valid_idxs:
+                    clean_ck_dates[d_str] = valid_idxs
+        self.checklist_done_dates = clean_ck_dates
+
+        rt = str(self.repeat_type or "daily").strip().lower()
+        if rt not in ("daily", "interval", "weekdays"):
+            rt = "daily"
+        self.repeat_type = rt
+        self.interval_days = min(365, _coerce_int(self.interval_days, 1, minimum=1))
+
+        raw_wds = self.repeat_weekdays
+        if isinstance(raw_wds, str):
+            raw_wds = [x.strip() for x in raw_wds.replace("，", ",").split(",") if x.strip()]
+        if isinstance(raw_wds, list):
+            self.repeat_weekdays = sorted(
+                {int(w) for w in raw_wds if str(w).lstrip("-").isdigit() and 1 <= int(w) <= 7}
+            )
+        else:
+            self.repeat_weekdays = []
+
+        self.start_date = str(self.start_date or "").strip()
+        self.end_date = str(self.end_date or "").strip()
         self.enabled = _coerce_bool(self.enabled, True)
         if isinstance(self.completed_dates, list):
             clean_dates = sorted({str(d).strip() for d in self.completed_dates if str(d).strip()})
@@ -363,13 +419,23 @@ class DailyTask:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "DailyTask":
+        raw_ck_dates = data.get("checklist_done_dates")
+        ck_dates = dict(raw_ck_dates) if isinstance(raw_ck_dates, dict) else {}
         return cls(
             id=str(data.get("id", "")).strip() or f"daily_{_short_uuid()}",
             title=str(data.get("title", "")).strip(),
             time=str(data.get("time", "")).strip(),
             remind=_coerce_bool(data.get("remind"), False),
-            advance_min=_coerce_int(data.get("advance_min"), 15, minimum=0),
+            advance_min=min(180, _coerce_int(data.get("advance_min"), 15, minimum=0)),
             note=str(data.get("note", "")).strip(),
+            description=str(data.get("description", "")).strip(),
+            checklist=list(data.get("checklist") or []) if not isinstance(data.get("checklist"), str) else str(data.get("checklist")),
+            checklist_done_dates=ck_dates,
+            repeat_type=str(data.get("repeat_type", "daily") or "daily").strip(),
+            interval_days=_coerce_int(data.get("interval_days"), 1, minimum=1),
+            repeat_weekdays=data.get("repeat_weekdays") if data.get("repeat_weekdays") is not None else [],
+            start_date=str(data.get("start_date", "") or "").strip(),
+            end_date=str(data.get("end_date", "") or "").strip(),
             enabled=_coerce_bool(data.get("enabled"), True),
             completed_dates=list(data.get("completed_dates") or []),
             created_at=str(data.get("created_at", "")).strip(),
@@ -404,6 +470,7 @@ class ScheduleStorage:
         self.events_file = self.data_dir / "events.json"
         self.memos_file = self.data_dir / "memos.json"
         self.daily_tasks_file = self.data_dir / "daily_tasks.json"
+        self.trash_file = self.data_dir / "trash.json"
         self.state_file = self.data_dir / "state.json"
         self.settings_file = self.data_dir / "settings.json"
 
@@ -446,6 +513,8 @@ class ScheduleStorage:
                 self._atomic_write_json(self.memos_file, [])
             if not self.daily_tasks_file.exists():
                 self._atomic_write_json(self.daily_tasks_file, [])
+            if not self.trash_file.exists():
+                self._atomic_write_json(self.trash_file, [])
             if not self.state_file.exists():
                 self._atomic_write_json(self.state_file, self._default_state())
             if not self.profiles_file.exists():
@@ -1022,7 +1091,21 @@ class ScheduleStorage:
             existing = next((t for t in tasks if incoming_id and t.id == incoming_id), None)
             merged = dict(task_data)
             if existing is not None:
-                for key in ("remind", "advance_min", "enabled", "completed_dates", "created_at"):
+                for key in (
+                    "remind",
+                    "advance_min",
+                    "enabled",
+                    "completed_dates",
+                    "created_at",
+                    "description",
+                    "checklist",
+                    "checklist_done_dates",
+                    "repeat_type",
+                    "interval_days",
+                    "repeat_weekdays",
+                    "start_date",
+                    "end_date",
+                ):
                     if key not in merged or merged[key] is None:
                         merged[key] = getattr(existing, key)
             task = DailyTask.from_dict(merged)
@@ -1045,6 +1128,107 @@ class ScheduleStorage:
                 return False
             self.save_daily_tasks(new_tasks)
             return True
+
+    # ------------------ Trash (trash.json) ------------------
+
+    def load_trash(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            raw = self._read_json(self.trash_file, [])
+            if not isinstance(raw, list):
+                return []
+            items = [dict(item) for item in raw if isinstance(item, dict) and item.get("trash_id")]
+            items.sort(key=lambda x: float(x.get("deleted_ts", 0.0) or 0.0), reverse=True)
+            return items
+
+    def save_trash(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        with self._lock:
+            clean = [dict(item) for item in items if isinstance(item, dict) and item.get("trash_id")]
+            clean.sort(key=lambda x: float(x.get("deleted_ts", 0.0) or 0.0), reverse=True)
+            self._atomic_write_json(self.trash_file, clean)
+            return clean
+
+    def add_trash_item(
+        self,
+        kind: str,
+        title: str,
+        summary: str,
+        payload: Dict[str, Any],
+        profile_id: str = "",
+        deleted_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        ts = float(deleted_ts if deleted_ts is not None else time.time())
+        entry: Dict[str, Any] = {
+            "trash_id": f"trash_{_short_uuid()}",
+            "kind": str(kind or "").strip(),
+            "profile_id": str(profile_id or "").strip(),
+            "title": str(title or "").strip() or "未命名项目",
+            "summary": str(summary or "").strip(),
+            "deleted_at": datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S"),
+            "deleted_ts": ts,
+            "payload": dict(payload) if isinstance(payload, dict) else {},
+        }
+        with self._lock:
+            items = self.load_trash()
+            items.insert(0, entry)
+            self.save_trash(items)
+            return entry
+
+    def pop_trash_item(self, trash_id: str) -> Optional[Dict[str, Any]]:
+        key = str(trash_id or "").strip()
+        if not key:
+            return None
+        with self._lock:
+            items = self.load_trash()
+            matched = next((x for x in items if x.get("trash_id") == key), None)
+            if matched is None:
+                return None
+            remaining = [x for x in items if x.get("trash_id") != key]
+            self.save_trash(remaining)
+            return matched
+
+    def delete_trash_item(self, trash_id: str) -> bool:
+        key = str(trash_id or "").strip()
+        if not key:
+            return False
+        with self._lock:
+            items = self.load_trash()
+            remaining = [x for x in items if x.get("trash_id") != key]
+            if len(remaining) == len(items):
+                return False
+            self.save_trash(remaining)
+            return True
+
+    def empty_trash(self) -> int:
+        with self._lock:
+            items = self.load_trash()
+            cnt = len(items)
+            if cnt > 0:
+                self.save_trash([])
+            return cnt
+
+    def purge_expired_trash(
+        self, retention_days: Optional[int] = None, now_ts: Optional[float] = None
+    ) -> int:
+        cur_ts = float(now_ts if now_ts is not None else time.time())
+        with self._lock:
+            if retention_days is None:
+                retention_days = self.get_runtime_settings().get("trash_retention_days", 7)
+            days = max(1, min(90, _coerce_int(retention_days, 7, minimum=1)))
+            max_age_sec = days * 86400.0
+            items = self.load_trash()
+            if not items:
+                return 0
+            kept: List[Dict[str, Any]] = []
+            purged = 0
+            for item in items:
+                del_ts = float(item.get("deleted_ts", 0.0) or 0.0)
+                if del_ts > 0 and (cur_ts - del_ts) >= max_age_sec:
+                    purged += 1
+                else:
+                    kept.append(item)
+            if purged > 0:
+                self.save_trash(kept)
+            return purged
 
     # ------------------ 状态、会话绑定与防重锁 (state.json) ------------------
 
@@ -1119,6 +1303,7 @@ class ScheduleStorage:
             "jev_model": str(_val("jev_model")).strip(),
             "jev_check_interval_min": _coerce_int(_val("jev_check_interval_min"), 45, minimum=1),
             "chat_cooldown_hours": cd_val,
+            "trash_retention_days": min(90, _coerce_int(_val("trash_retention_days"), 7, minimum=1)),
         }
 
     def _purge_legacy_settings_overrides(self) -> None:
@@ -1318,6 +1503,8 @@ class ScheduleStorage:
         advance_min: Optional[int] = None,
         bypass_module: Optional[bool] = None,
         clear_remind: bool = False,
+        time_str: Optional[str] = None,
+        clear_time: bool = False,
     ) -> Dict[str, Any]:
         d_key = str(date_str or "").strip()
         c_key = str(course_id or "").strip()
@@ -1341,6 +1528,14 @@ class ScheduleStorage:
                         entry.pop("bypass_module", None)
             if advance_min is not None:
                 entry["advance_min"] = min(180, _coerce_int(advance_min, 30, minimum=0))
+            if clear_time:
+                entry.pop("time", None)
+            elif time_str is not None:
+                clean_t = str(time_str or "").strip()
+                if clean_t:
+                    entry["time"] = clean_t
+                else:
+                    entry.pop("time", None)
             if entry:
                 day_ov[c_key] = entry
                 all_ov[d_key] = day_ov
