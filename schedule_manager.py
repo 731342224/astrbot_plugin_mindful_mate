@@ -1,0 +1,2208 @@
+"""独立课表、日程与备忘录核心业务层：仅依赖 storage.py，不依赖任何后台协程或 Web 服务。"""
+
+import json
+import re
+import uuid
+from datetime import date, datetime, time, timedelta
+from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    from dateutil import parser as date_parser
+    from dateutil import rrule
+except ImportError:
+    date_parser = None
+    rrule = None
+
+try:
+    from icalendar import Calendar
+except ImportError:
+    Calendar = None
+
+from .storage import (
+    COURSE_PALETTE,
+    Course,
+    DailyTask,
+    MemoItem,
+    ScheduleEvent,
+    ScheduleStorage,
+    SemesterConfig,
+    _coerce_bool,
+    _coerce_int,
+)
+
+WEEKDAY_CN = {
+    1: "周一",
+    2: "周二",
+    3: "周三",
+    4: "周四",
+    5: "周五",
+    6: "周六",
+    7: "周日",
+}
+
+CN_WEEKDAY_MAP = {
+    "一": 1,
+    "二": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "日": 7,
+    "天": 7,
+    "1": 1,
+    "2": 2,
+    "3": 3,
+    "4": 4,
+    "5": 5,
+    "6": 6,
+    "7": 7,
+}
+
+
+def _time_to_minutes(t_str: str) -> Optional[int]:
+    m = re.match(r"^\s*(\d{1,2})[:：](\d{1,2})\s*$", str(t_str or ""))
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    return hh * 60 + mm
+
+
+def _normalize_hhmm(t_str: str) -> str:
+    mins = _time_to_minutes(t_str)
+    if mins is None:
+        return ""
+    return f"{mins // 60:02d}:{mins % 60:02d}"
+
+
+def _parse_weeks_expr(weeks_val: Any, total_weeks: int = 20) -> List[int]:
+    if isinstance(weeks_val, list):
+        parsed = sorted({int(w) for w in weeks_val if str(w).isdigit() and int(w) >= 1})
+        return parsed or list(range(1, min(17, total_weeks + 1)))
+    text = str(weeks_val or "").strip()
+    if not text:
+        return list(range(1, min(17, total_weeks + 1)))
+    result: List[int] = []
+    is_odd = "单" in text
+    is_even = "双" in text
+    clean = re.sub(r"[第周单双()（）\s]", "", text)
+    for part in re.split(r"[,，、;；]+", clean):
+        if not part:
+            continue
+        if "-" in part or "~" in part:
+            seg = re.split(r"[-~至到]", part)
+            if len(seg) == 2 and seg[0].isdigit() and seg[1].isdigit():
+                a, b = int(seg[0]), int(seg[1])
+                if a > b:
+                    a, b = b, a
+                for w in range(max(1, a), min(b, max(total_weeks, b)) + 1):
+                    if is_odd and w % 2 == 0:
+                        continue
+                    if is_even and w % 2 == 1:
+                        continue
+                    result.append(w)
+        elif part.isdigit():
+            w = int(part)
+            if w >= 1:
+                result.append(w)
+    return sorted(set(result)) or list(range(1, min(17, total_weeks + 1)))
+
+
+def _match_periods(
+    start_min: int, end_min: int, period_times: Dict[str, Dict[str, str]]
+) -> Tuple[int, int]:
+    if not period_times:
+        return 1, 2
+    if end_min <= start_min:
+        end_min = start_min + 45
+
+    sorted_periods: List[Tuple[int, int, int]] = []
+    for p_str, p_val in period_times.items():
+        if not str(p_str).isdigit() or not isinstance(p_val, dict):
+            continue
+        p_num = int(p_str)
+        p_start = _time_to_minutes(p_val.get("start", "08:00"))
+        p_end = _time_to_minutes(p_val.get("end", "08:45"))
+        if p_start is not None and p_end is not None:
+            sorted_periods.append((p_num, p_start, p_end))
+
+    if not sorted_periods:
+        return 1, 2
+    sorted_periods.sort(key=lambda x: x[0])
+
+    best_start_p = min(sorted_periods, key=lambda x: abs(start_min - x[1]))[0]
+    candidates = [x for x in sorted_periods if x[0] >= best_start_p] or sorted_periods
+    best_end_p = min(candidates, key=lambda x: abs(end_min - x[2]))[0]
+    return best_start_p, max(best_start_p, best_end_p)
+
+
+def _extract_teacher_and_location(summary: str, location: str, description: str) -> Tuple[str, str, str]:
+    course_name = (summary or "").strip()
+    loc = (location or "").strip()
+    desc = (description or "").strip()
+    teacher = ""
+
+    if not loc and "@" in course_name:
+        parts = course_name.split("@", 1)
+        course_name = parts[0].strip()
+        loc = parts[1].strip()
+
+    if loc and " " in loc and not teacher:
+        loc_parts = [p.strip() for p in loc.split() if p.strip()]
+        if len(loc_parts) == 2:
+            p0, p1 = loc_parts[0], loc_parts[1]
+            p0_is_room = bool(re.search(r"(\d|楼|室|馆|区|场|教|院|堂|实验室|中心)", p0))
+            p1_is_room = bool(re.search(r"(\d|楼|室|馆|区|场|教|院|堂|实验室|中心)", p1))
+            if p0_is_room and not p1_is_room:
+                loc, teacher = p0, p1
+            elif p1_is_room and not p0_is_room:
+                loc, teacher = p1, p0
+            elif len(p1) <= 6 and not re.search(r"\d", p1):
+                loc, teacher = p0, p1
+
+    if desc:
+        teacher_match = re.search(r"(?:教师|老师|任课教师|Teacher)[：:\s]+([^\n\r|，,;；]+)", desc, re.IGNORECASE)
+        if teacher_match:
+            teacher = teacher_match.group(1).strip()
+
+        if not loc:
+            loc_match = re.search(r"(?:教室|地点|位置|Location)[：:\s]+([^\n\r|]+)", desc, re.IGNORECASE)
+            if loc_match:
+                loc = loc_match.group(1).strip()
+
+        if not teacher:
+            lines = [line.strip() for line in re.split(r"[\n\r|]+", desc) if line.strip()]
+            for item in lines:
+                if re.search(r"(第.+节|第.+周|\d+-\d+周|周[一二三四五六日天]|节次|教学周|\d{1,2}:\d{2})", item):
+                    continue
+                if loc and (item == loc or item in loc):
+                    continue
+                if 2 <= len(item) <= 12 and not re.search(r"\d{2,}", item):
+                    teacher = item
+                    break
+
+    return course_name or "未命名课程", teacher, loc
+
+
+def _to_naive_local_datetime(dt_val: Any) -> Optional[datetime]:
+    if hasattr(dt_val, "dt"):
+        dt_val = dt_val.dt
+    if isinstance(dt_val, datetime):
+        if dt_val.tzinfo is not None:
+            dt_val = dt_val.astimezone().replace(tzinfo=None)
+        return dt_val
+    if isinstance(dt_val, date):
+        return datetime.combine(dt_val, time(8, 0))
+    return None
+
+
+def _expand_vevent_dates(component: Any, max_end_date: date) -> List[Tuple[datetime, datetime]]:
+    dtstart_raw = component.get("DTSTART")
+    if not dtstart_raw:
+        return []
+    start_dt = _to_naive_local_datetime(dtstart_raw)
+    if not start_dt:
+        return []
+
+    dtend_raw = component.get("DTEND")
+    end_dt = _to_naive_local_datetime(dtend_raw) if dtend_raw else None
+    if not end_dt or end_dt <= start_dt:
+        duration_raw = component.get("DURATION")
+        if duration_raw and hasattr(duration_raw, "dt") and isinstance(duration_raw.dt, timedelta):
+            end_dt = start_dt + duration_raw.dt
+        else:
+            end_dt = start_dt + timedelta(minutes=90)
+
+    duration = end_dt - start_dt
+
+    exdates_set = set()
+    exdate_prop = component.get("EXDATE")
+    if exdate_prop:
+        if not isinstance(exdate_prop, list):
+            exdate_prop = [exdate_prop]
+        for ex_item in exdate_prop:
+            dts = getattr(ex_item, "dts", [ex_item])
+            for d in dts:
+                ex_dt = _to_naive_local_datetime(d)
+                if ex_dt:
+                    exdates_set.add(ex_dt.date())
+
+    rrule_prop = component.get("RRULE")
+    if not rrule_prop or rrule is None:
+        return [] if start_dt.date() in exdates_set else [(start_dt, end_dt)]
+
+    try:
+        rrule_str = rrule_prop.to_ical().decode("utf-8")
+        if "UNTIL=" in rrule_str:
+            rrule_str = re.sub(r"UNTIL=([0-9TZ]+)", lambda m: f"UNTIL={m.group(1).rstrip('Z')}", rrule_str)
+        rule = rrule.rrulestr(rrule_str, dtstart=start_dt, ignoretz=True)
+        limit_dt = datetime.combine(max_end_date, time(23, 59, 59))
+        occurrences = []
+        for occ_start in rule:
+            if occ_start > limit_dt:
+                break
+            if occ_start.date() in exdates_set:
+                continue
+            occurrences.append((occ_start, occ_start + duration))
+            if len(occurrences) >= 200:
+                break
+        return occurrences if occurrences else [(start_dt, end_dt)]
+    except Exception:
+        return [(start_dt, end_dt)]
+
+
+def _escape_ics_text(val: str) -> str:
+    return (
+        str(val or "")
+        .replace("\\", "\\\\")
+        .replace(";", "\\;")
+        .replace(",", "\\,")
+        .replace("\r\n", "\\n")
+        .replace("\n", "\\n")
+    )
+
+
+def _parse_hhmm(val: str, default_h: int = 8, default_m: int = 0) -> time:
+    try:
+        parts = str(val or "").strip().split(":")
+        return time(int(parts[0]), int(parts[1]))
+    except Exception:
+        return time(default_h, default_m)
+
+
+class ScheduleManager:
+    """独立课表、单次日程与随手备忘录核心业务模块。"""
+
+    def __init__(self, storage: ScheduleStorage):
+        self.storage = storage
+
+    # ------------------ 日期与基础推算 ------------------
+
+    @staticmethod
+    def parse_weekday(val: Any) -> int:
+        if isinstance(val, int) and 1 <= val <= 7:
+            return val
+        raw = str(val or "").strip()
+        for prefix in ("星期", "礼拜", "周"):
+            if raw.startswith(prefix):
+                raw = raw[len(prefix):].strip()
+        if raw in CN_WEEKDAY_MAP:
+            return CN_WEEKDAY_MAP[raw]
+        raise ValueError(f"无法识别星期参数 '{val}'，请使用 1~7 或 周一~周日。")
+
+    @staticmethod
+    def resolve_date_str(date_str: str, base_date: Optional[date] = None) -> date:
+        today = base_date or date.today()
+        raw = (date_str or "today").strip().lower()
+
+        if raw in ("", "today", "今天", "今日", "now"):
+            return today
+        if raw in ("tomorrow", "明天", "明日"):
+            return today + timedelta(days=1)
+        if raw in ("day_after_tomorrow", "后天", "后日"):
+            return today + timedelta(days=2)
+        if raw in ("yesterday", "昨天", "昨日"):
+            return today - timedelta(days=1)
+
+        for prefix, week_offset in (("下周", 7), ("下星期", 7), ("本周", 0), ("这周", 0), ("周", 0), ("星期", 0)):
+            if raw.startswith(prefix) and len(raw) > len(prefix):
+                tail = raw[len(prefix):].strip()
+                if tail in CN_WEEKDAY_MAP:
+                    target_wd = CN_WEEKDAY_MAP[tail]
+                    current_monday = today - timedelta(days=today.weekday())
+                    return current_monday + timedelta(days=week_offset + (target_wd - 1))
+
+        for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"):
+            try:
+                return datetime.strptime(raw, fmt).date()
+            except ValueError:
+                continue
+
+        if re.match(r"^\d{1,2}[-/]\d{1,2}$", raw):
+            sep = "-" if "-" in raw else "/"
+            mm, dd = map(int, raw.split(sep))
+            return date(today.year, mm, dd)
+
+        if date_parser is not None:
+            try:
+                return date_parser.parse(raw).date()
+            except Exception:
+                pass
+
+        raise ValueError(f"无法解析日期 '{date_str}'，请使用 today/tomorrow/YYYY-MM-DD 格式。")
+
+    @staticmethod
+    def calculate_teaching_week(target_date: date, config: SemesterConfig) -> int:
+        try:
+            start_dt = datetime.strptime(config.start_date, "%Y-%m-%d").date()
+        except Exception:
+            start_dt = target_date - timedelta(days=target_date.weekday())
+        return (target_date - start_dt).days // 7 + 1
+
+    def get_current_teaching_week(self, base_date: Optional[date] = None) -> int:
+        config = self.storage.load_config()
+        return self.calculate_teaching_week(base_date or date.today(), config)
+
+    @staticmethod
+    def get_course_time_range(course: Course, config: SemesterConfig) -> Tuple[str, str]:
+        p_times = config.period_times or {}
+        start_info = p_times.get(str(course.start_period), {})
+        end_info = p_times.get(str(course.end_period), {})
+        start_time = course.start_time or start_info.get("start", "08:00")
+        end_time = course.end_time or end_info.get("end", "09:40")
+        return start_time, end_time
+
+    @staticmethod
+    def describe_weeks_list(weeks: List[int]) -> str:
+        if not weeks:
+            return "无周次"
+        sorted_w = sorted({int(w) for w in weeks if int(w) >= 1})
+        if not sorted_w:
+            return "无周次"
+        if len(sorted_w) == 1:
+            return f"第{sorted_w[0]}周"
+
+        min_w, max_w = sorted_w[0], sorted_w[-1]
+        is_all_odd = all(w % 2 == 1 for w in sorted_w)
+        is_all_even = all(w % 2 == 0 for w in sorted_w)
+        expected_half = (max_w - min_w) // 2 + 1
+
+        if is_all_odd and len(sorted_w) == expected_half and len(sorted_w) >= 3:
+            return f"{min_w}-{max_w}单周"
+        if is_all_even and len(sorted_w) == expected_half and len(sorted_w) >= 3:
+            return f"{min_w}-{max_w}双周"
+
+        ranges = []
+        start = prev = sorted_w[0]
+        for w in sorted_w[1:]:
+            if w == prev + 1:
+                prev = w
+            else:
+                ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+                start = prev = w
+        ranges.append(f"{start}" if start == prev else f"{start}-{prev}")
+        return f"{','.join(ranges)}周"
+
+    # ------------------ 日程聚合与状态总览 ------------------
+
+    def get_day_schedule_items(
+        self, target_date: date, profile_id: Optional[str] = None
+    ) -> Tuple[SemesterConfig, int, List[Dict[str, Any]], List[Dict[str, Any]]]:
+        pid = self.storage.resolve_profile_id(profile_id)
+        config = self.storage.load_config(profile_id=pid)
+        courses = self.storage.load_courses(profile_id=pid)
+        events = self.storage.load_events(profile_id=pid)
+
+        week_num = self.calculate_teaching_week(target_date, config)
+        day_of_week = target_date.weekday() + 1
+        target_date_str = target_date.strftime("%Y-%m-%d")
+
+        day_events = [e for e in events if e.date == target_date_str]
+        cancel_events = [e for e in day_events if e.type == "cancel_course"]
+        custom_events = [e for e in day_events if e.type == "custom_event"]
+
+        cancelled_course_ids = {e.target_course_id for e in cancel_events if e.target_course_id}
+        cancelled_course_titles = {e.title.strip().lower() for e in cancel_events if e.title.strip()}
+
+        active_items: List[Dict[str, Any]] = []
+        cancelled_items: List[Dict[str, Any]] = []
+
+        rt_settings = self.storage.get_runtime_settings()
+        def_course_adv = rt_settings.get("default_course_advance_min", 30)
+        def_sched_adv = rt_settings.get("default_schedule_advance_min", 30)
+
+        if 1 <= week_num <= config.total_weeks:
+            for course in courses:
+                if course.day_of_week != day_of_week or week_num not in course.weeks:
+                    continue
+                start_time, end_time = self.get_course_time_range(course, config)
+                is_cancelled = (
+                    course.id in cancelled_course_ids
+                    or course.name.strip().lower() in cancelled_course_titles
+                )
+                item_dict = {
+                    "kind": "course",
+                    "id": course.id,
+                    "title": course.name,
+                    "teacher": course.teacher,
+                    "location": course.location,
+                    "start_period": course.start_period,
+                    "end_period": course.end_period,
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "remind": course.remind,
+                    "advance_min": self.storage.effective_course_advance(course, def_course_adv),
+                    "custom_advance": bool(course.custom_advance),
+                }
+                if is_cancelled:
+                    cancelled_items.append(item_dict)
+                else:
+                    active_items.append(item_dict)
+
+        for evt in custom_events:
+            active_items.append(
+                {
+                    "kind": "custom_event",
+                    "id": evt.id,
+                    "title": evt.title,
+                    "location": evt.location,
+                    "start_time": evt.start_time or "00:00",
+                    "end_time": evt.end_time or "",
+                    "note": evt.note,
+                    "remind": evt.remind,
+                    "advance_min": self.storage.effective_event_advance(evt, def_sched_adv),
+                    "custom_advance": bool(evt.custom_advance),
+                    "done": evt.done,
+                }
+            )
+
+        active_items.sort(key=lambda x: (x.get("start_time") or "00:00", 0 if x["kind"] == "course" else 1))
+        return config, week_num, active_items, cancelled_items
+
+    @staticmethod
+    def _annotate_item_phase(
+        item: Dict[str, Any], target_date: date, now_dt: datetime, is_cancelled: bool = False
+    ) -> Dict[str, Any]:
+        enriched = dict(item)
+        if is_cancelled:
+            enriched["status"] = "cancelled"
+            enriched["status_label"] = "已停课"
+            enriched["minutes_to_start"] = None
+            enriched["minutes_since_end"] = None
+            return enriched
+
+        if enriched.get("done"):
+            enriched["status"] = "done"
+            enriched["status_label"] = "已完成"
+            enriched["minutes_to_start"] = None
+            enriched["minutes_since_end"] = None
+            return enriched
+
+        today_d = now_dt.date()
+        start_str = str(enriched.get("start_time") or "").strip()
+        end_str = str(enriched.get("end_time") or "").strip()
+        s_min = _time_to_minutes(start_str)
+        e_min = _time_to_minutes(end_str)
+
+        if enriched.get("kind") == "custom_event" and (not start_str or start_str == "00:00"):
+            enriched["status"] = "all_day"
+            enriched["status_label"] = "全天待办"
+            enriched["minutes_to_start"] = None
+            enriched["minutes_since_end"] = None
+            return enriched
+
+        if target_date > today_d:
+            enriched["status"] = "upcoming"
+            enriched["status_label"] = "未开始"
+            enriched["minutes_to_start"] = None
+            enriched["minutes_since_end"] = None
+            return enriched
+        if target_date < today_d:
+            enriched["status"] = "ended"
+            enriched["status_label"] = "已结束"
+            enriched["minutes_to_start"] = None
+            enriched["minutes_since_end"] = None
+            return enriched
+
+        cur_min = now_dt.hour * 60 + now_dt.minute
+        if s_min is None:
+            enriched["status"] = "all_day"
+            enriched["status_label"] = "全天"
+            enriched["minutes_to_start"] = None
+            enriched["minutes_since_end"] = None
+            return enriched
+
+        eff_end = e_min if (e_min is not None and e_min > s_min) else (s_min + 30)
+        if cur_min < s_min:
+            diff = s_min - cur_min
+            enriched["status"] = "upcoming"
+            enriched["status_label"] = f"距开始 {diff} 分钟" if diff <= 120 else "未开始"
+            enriched["minutes_to_start"] = diff
+            enriched["minutes_since_end"] = None
+        elif s_min <= cur_min < eff_end:
+            left = eff_end - cur_min
+            enriched["status"] = "ongoing"
+            enriched["status_label"] = f"进行中（剩{left}分）"
+            enriched["minutes_to_start"] = 0
+            enriched["minutes_since_end"] = None
+        else:
+            since_end = cur_min - eff_end
+            enriched["status"] = "ended"
+            enriched["status_label"] = f"刚结束 {since_end} 分钟" if since_end <= 90 else "已结束"
+            enriched["minutes_to_start"] = None
+            enriched["minutes_since_end"] = since_end
+        return enriched
+
+    def get_day_overview(
+        self,
+        date_str: str = "today",
+        base_dt: Optional[datetime] = None,
+        profile_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """获取指定日期的完整时间轴、课程、日程、备忘与 AI 实时视角看板。"""
+        now_dt = base_dt or datetime.now()
+        target_d = self.resolve_date_str(date_str, base_date=now_dt.date())
+        target_d_str = target_d.strftime("%Y-%m-%d")
+        pid = self.storage.resolve_profile_id(profile_id)
+        config, week_num, active_items, cancelled_items = self.get_day_schedule_items(target_d, profile_id=pid)
+
+        day_overrides = self.storage.get_day_course_overrides(target_d_str)
+        is_muted_day = self.storage.is_date_muted(target_d_str)
+        rt_settings = self.storage.get_runtime_settings()
+        course_mod_on = bool(rt_settings.get("enable_course_reminders", True))
+        sched_mod_on = bool(rt_settings.get("enable_schedule_reminders", True))
+        daily_mod_on = bool(rt_settings.get("enable_daily_task_reminders", True))
+        for item in active_items:
+            kind = item.get("kind")
+            if kind in ("course", "custom_event"):
+                mod_on = course_mod_on if kind == "course" else sched_mod_on
+                item["base_remind"] = bool(item.get("remind", True))
+                item["base_advance_min"] = int(item["advance_min"]) if item.get("advance_min") is not None else 30
+                ov = day_overrides.get(str(item.get("id", "")))
+                if isinstance(ov, dict) and ov:
+                    if "remind" in ov:
+                        item["remind"] = bool(ov["remind"])
+                    if ov.get("advance_min") is not None:
+                        item["advance_min"] = int(ov["advance_min"])
+                    item["is_day_override"] = True
+                    item["day_override_has_remind"] = "remind" in ov
+                    item["day_override_has_advance"] = ov.get("advance_min") is not None
+                    bypass = bool(ov.get("bypass_module")) and bool(ov.get("remind", False))
+                else:
+                    item["is_day_override"] = False
+                    item["day_override_has_remind"] = False
+                    item["day_override_has_advance"] = False
+                    bypass = False
+                item["module_enabled"] = mod_on
+                item["bypass_module_off"] = (not mod_on) and bypass
+                item["effective_remind"] = True if item["bypass_module_off"] else (bool(item.get("remind", True)) and mod_on)
+
+        annotated_active = [self._annotate_item_phase(item, target_d, now_dt, is_cancelled=False) for item in active_items]
+        annotated_cancelled = [self._annotate_item_phase(item, target_d, now_dt, is_cancelled=True) for item in cancelled_items]
+
+        today_courses = [item for item in annotated_active if item["kind"] == "course"]
+        today_schedules = [item for item in annotated_active if item["kind"] == "custom_event"]
+        pending_schedules = [item for item in today_schedules if not item.get("done")]
+
+        timeline = sorted(
+            annotated_active + annotated_cancelled,
+            key=lambda x: (x.get("start_time") or "00:00", 0 if x["kind"] == "course" else 1),
+        )
+
+        all_events = self.storage.load_events(profile_id=pid)
+        upcoming_schedules = [
+            e.to_dict()
+            for e in all_events
+            if e.type == "custom_event" and not e.done and e.date >= now_dt.date().strftime("%Y-%m-%d")
+        ]
+        unfinished_memos = [m.to_dict() for m in self.storage.load_memos() if not m.done]
+        daily_tasks = self.list_daily_tasks(target_date=target_d, now_dt=now_dt)
+
+        timed_daily_items = []
+        for dt_item in daily_tasks:
+            if dt_item.get("time"):
+                timed_daily_items.append(
+                    {
+                        "kind": "daily_task",
+                        "id": dt_item["id"],
+                        "title": dt_item["title"],
+                        "start_time": dt_item["time"],
+                        "end_time": "",
+                        "note": dt_item.get("note", ""),
+                        "remind": dt_item.get("remind", False),
+                        "module_enabled": daily_mod_on,
+                        "effective_remind": bool(dt_item.get("remind", False)) and daily_mod_on,
+                        "advance_min": dt_item.get("advance_min", 15),
+                        "done": dt_item.get("done_today", False),
+                        "streak": dt_item.get("streak", 0),
+                        "status": dt_item.get("status", "upcoming"),
+                        "status_label": dt_item.get("status_label", ""),
+                    }
+                )
+
+        full_timeline = sorted(
+            annotated_active + annotated_cancelled + timed_daily_items,
+            key=lambda x: (x.get("start_time") or "00:00", 0 if x["kind"] == "course" else 1),
+        )
+        alarm_on_count = (
+            0
+            if is_muted_day
+            else sum(
+                1
+                for item in (annotated_active + timed_daily_items)
+                if item.get("effective_remind", item.get("remind", False)) and not item.get("done")
+            )
+        )
+        daily_done_count = sum(1 for t in daily_tasks if t.get("done_today"))
+
+        result = {
+            "date": target_d_str,
+            "is_today": target_d == now_dt.date(),
+            "is_muted_day": is_muted_day,
+            "weekday": WEEKDAY_CN.get(target_d.weekday() + 1, ""),
+            "day_of_week": target_d.weekday() + 1,
+            "week_num": week_num,
+            "total_weeks": config.total_weeks,
+            "semester_name": config.semester_name,
+            "active_profile_id": pid,
+            "courses": today_courses,
+            "cancelled_courses": annotated_cancelled,
+            "today_schedules": today_schedules,
+            "pending_schedules": pending_schedules,
+            "upcoming_schedules": upcoming_schedules,
+            "daily_tasks": daily_tasks,
+            "timeline": full_timeline,
+            "memos": unfinished_memos,
+            "stats": {
+                "course_count": len(today_courses),
+                "schedule_count": len(today_schedules),
+                "alarm_on_count": alarm_on_count,
+                "unfinished_memo_count": len(unfinished_memos),
+                "daily_done_count": daily_done_count,
+                "daily_total_count": len(daily_tasks),
+            },
+        }
+        if target_d == now_dt.date():
+            result["context_banner"] = self._format_banner_from_overview(now_dt, result)
+        return result
+
+    def get_today_overview(
+        self, base_dt: Optional[datetime] = None, profile_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """获取今日星期、日期、排序后的今日课程、今日待触发日程以及未完成备忘录。"""
+        return self.get_day_overview(date_str="today", base_dt=base_dt, profile_id=profile_id)
+
+    def get_ongoing_busy_item(
+        self, now: Optional[datetime] = None, profile_id: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        """返回此刻正在进行中的固定课程或单次日程（用于智能暂停 Jev 软性闲聊）。"""
+        now_dt = now or datetime.now()
+        ov = self.get_today_overview(base_dt=now_dt, profile_id=profile_id)
+        for item in ov.get("timeline", []):
+            if item.get("status") == "ongoing":
+                return item
+        return None
+
+    @staticmethod
+    def _format_banner_from_overview(now_dt: datetime, ov: Dict[str, Any]) -> str:
+        now_hhmm = now_dt.strftime("%H:%M")
+        if 1 <= ov["week_num"] <= ov["total_weeks"]:
+            week_tag = f"第{ov['week_num']}周"
+        elif ov["week_num"] < 1:
+            week_tag = "未开学"
+        else:
+            week_tag = "假期"
+
+        course_parts = []
+        for c in ov["courses"][:4]:
+            flag = "" if c.get("remind", True) else "(静)"
+            phase = "(进行中)" if c.get("status") == "ongoing" else ""
+            course_parts.append(f"{c['start_time']} {c['title']}{phase}{flag}")
+        if len(ov["courses"]) > 4:
+            course_parts.append(f"等{len(ov['courses'])}门")
+        courses_str = "、".join(course_parts) if course_parts else "无课"
+
+        sched_parts = []
+        for s in ov["today_schedules"][:3]:
+            if s.get("done"):
+                continue
+            t = s.get("start_time")
+            t_str = f"{t} " if t and t != "00:00" else ""
+            phase = "(进行中)" if s.get("status") == "ongoing" else ""
+            sched_parts.append(f"{t_str}{s['title']}{phase}")
+        if len(ov["pending_schedules"]) > 3:
+            sched_parts.append(f"等{len(ov['pending_schedules'])}项")
+        sched_str = "、".join(sched_parts) if sched_parts else "无"
+
+        memos = ov["memos"]
+        if memos:
+            memo_preview = "；".join(m["content"][:14] for m in memos[:2])
+            if len(memos) > 2:
+                memo_preview += f"等{len(memos)}条"
+            memo_str = f"{len(memos)}条({memo_preview})"
+        else:
+            memo_str = "0"
+
+        daily_tasks = ov.get("daily_tasks", [])
+        daily_part = ""
+        if daily_tasks:
+            done_cnt = sum(1 for t in daily_tasks if t.get("done_today"))
+            pending_titles = [t["title"][:10] for t in daily_tasks if not t.get("done_today")][:2]
+            pend_txt = f"(待:{','.join(pending_titles)})" if pending_titles else "(全完)"
+            daily_part = f" | 每日: {done_cnt}/{len(daily_tasks)}{pend_txt}"
+
+        banner = (
+            f"[实时状态看板 | {ov['date']} {ov['weekday']} {now_hhmm} {week_tag}"
+            f" | 今日课: {courses_str}"
+            f" | 日程: {sched_str}"
+            f"{daily_part}"
+            f" | 备忘: {memo_str}]"
+        )
+        return banner[:280] + "…]" if len(banner) > 280 else banner
+
+    def build_context_banner(
+        self, base_dt: Optional[datetime] = None, profile_id: Optional[str] = None
+    ) -> str:
+        """生成约 80~100 tokens 的紧凑单行状态摘要 `[实时状态看板 | ...]`，供日常聊天无感注入。"""
+        now_dt = base_dt or datetime.now()
+        ov = self.get_today_overview(base_dt=now_dt, profile_id=profile_id)
+        return ov.get("context_banner") or self._format_banner_from_overview(now_dt, ov)
+
+    def format_all_list(self, profile_id: Optional[str] = None) -> str:
+        """生成结构化的全周课表（含单课提醒开关与提前分钟数）、待办日程与备忘录文本清单。"""
+        pid = self.storage.resolve_profile_id(profile_id)
+        config = self.storage.load_config(profile_id=pid)
+        courses = self.storage.load_courses(profile_id=pid)
+        events = [e for e in self.storage.load_events(profile_id=pid) if e.type == "custom_event" and not e.done]
+        memos = [m for m in self.storage.load_memos() if not m.done]
+        profiles = self.storage.list_profiles()
+        prof_name = next((p["name"] for p in profiles if p["id"] == pid), config.semester_name)
+        cur_week = self.calculate_teaching_week(date.today(), config)
+        cur_parity = "单周" if cur_week % 2 == 1 else "双周"
+
+        lines = [f"【{prof_name}（{config.semester_name}）｜当前第 {cur_week} 教学周（{cur_parity}）】", ""]
+        lines.append("📚 固定课表：")
+        if not courses:
+            lines.append("  （暂无固定课程）")
+        else:
+            for idx, c in enumerate(courses, start=1):
+                wd = WEEKDAY_CN.get(c.day_of_week, f"周{c.day_of_week}")
+                p_text = (
+                    f"第{c.start_period}节"
+                    if c.start_period == c.end_period
+                    else f"第{c.start_period}-{c.end_period}节"
+                )
+                start_t, end_t = self.get_course_time_range(c, config)
+                w_text = self.describe_weeks_list(c.weeks)
+                rem_tag = f"🔔开(提前{c.advance_min}分)" if c.remind else "🔕关"
+                week_tag = "本周有课" if cur_week in c.weeks else "本周无课"
+                line = f"  {idx}. [{wd} {p_text} {start_t}-{end_t}] {c.name}｜{w_text}({week_tag})｜{rem_tag}｜ID:{c.id}"
+                if c.location:
+                    line += f"｜地点:{c.location}"
+                if c.teacher:
+                    line += f"｜教师:{c.teacher}"
+                lines.append(line)
+
+        lines.append("")
+        lines.append("📌 待办单次日程：")
+        if not events:
+            lines.append("  （暂无待办日程）")
+        else:
+            for idx, e in enumerate(events, start=1):
+                t_part = f"{e.start_time}-{e.end_time}" if e.start_time and e.end_time else (e.start_time or "全天")
+                rem_tag = f"🔔开(提前{e.advance_min}分)" if e.remind else "🔕关"
+                loc_part = f"｜地点:{e.location}" if e.location else ""
+                lines.append(f"  {idx}. [{e.date} {t_part}] {e.title}｜{rem_tag}{loc_part}｜ID:{e.id}")
+
+        lines.append("")
+        lines.append("📝 未完成备忘录：")
+        if not memos:
+            lines.append("  （暂无未完成备忘）")
+        else:
+            for idx, m in enumerate(memos, start=1):
+                lines.append(f"  {idx}. {m.content}｜ID:{m.id}")
+
+        daily_tasks = self.list_daily_tasks()
+        lines.append("")
+        lines.append("🔁 每日任务 / 习惯打卡：")
+        if not daily_tasks:
+            lines.append("  （暂无每日任务）")
+        else:
+            for idx, dt_item in enumerate(daily_tasks, start=1):
+                t_str = dt_item["time"] or "弹性"
+                mode_tag = f"🔔必达(提前{dt_item['advance_min']}分)" if (dt_item["remind"] and dt_item["time"]) else "🌿弹性关心"
+                done_tag = "✅今日已完成" if dt_item["done_today"] else "⬜今日未完"
+                lines.append(
+                    f"  {idx}. [{t_str}] {dt_item['title']}｜{done_tag}｜连续{dt_item['streak']}天｜{mode_tag}｜ID:{dt_item['id']}"
+                )
+
+        return "\n".join(lines)
+
+    # ------------------ 课程 CRUD 与独立提醒开关 ------------------
+
+    @staticmethod
+    def _is_subsequence(needle: str, haystack: str) -> bool:
+        it = iter(haystack)
+        return all(ch in it for ch in needle)
+
+    def _find_courses(self, target: str, profile_id: Optional[str] = None) -> List[Course]:
+        pid = self.storage.resolve_profile_id(profile_id)
+        courses = self.storage.load_courses(profile_id=pid)
+        key = str(target or "").strip()
+        if not key:
+            return []
+        exact_id = [c for c in courses if c.id == key]
+        if exact_id:
+            return exact_id
+        lowered = key.lower()
+        exact_name = [c for c in courses if c.name.strip().lower() == lowered]
+        if exact_name:
+            return exact_name
+        substr_matched = [
+            c
+            for c in courses
+            if lowered in c.name.lower() or c.name.lower() in lowered
+        ]
+        if substr_matched:
+            return substr_matched
+        # 支持课程简称子序列匹配（如 "高数" -> "高等数学"、"计网" -> "计算机网络"）
+        if len(lowered) >= 2:
+            return [c for c in courses if self._is_subsequence(lowered, c.name.lower())]
+        return []
+
+    def add_course(
+        self,
+        name: str,
+        day_of_week: Any = 1,
+        start_period: Optional[int] = None,
+        end_period: Optional[int] = None,
+        start_time: str = "",
+        end_time: str = "",
+        weeks: Any = None,
+        location: str = "",
+        teacher: str = "",
+        remind: bool = True,
+        advance_min: int = 30,
+        profile_id: Optional[str] = None,
+    ) -> Course:
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            raise ValueError("课程名称不能为空")
+        pid = self.storage.resolve_profile_id(profile_id)
+        config = self.storage.load_config(profile_id=pid)
+        wd = self.parse_weekday(day_of_week)
+
+        norm_start_t = _normalize_hhmm(start_time) if start_time else ""
+        norm_end_t = _normalize_hhmm(end_time) if end_time else ""
+        if start_period is None:
+            if norm_start_t:
+                s_min = _time_to_minutes(norm_start_t) or 8 * 60
+                e_min = _time_to_minutes(norm_end_t) or (s_min + 90)
+                start_period, end_period = _match_periods(s_min, e_min, config.period_times)
+            else:
+                start_period, end_period = 1, 2
+        else:
+            start_period = _coerce_int(start_period, 1, minimum=1)
+            end_period = _coerce_int(end_period, start_period, minimum=start_period)
+
+        weeks_list = _parse_weeks_expr(weeks, total_weeks=config.total_weeks)
+        def_adv = self.storage.get_runtime_settings().get("default_course_advance_min", 30)
+        eff_adv = min(180, _coerce_int(advance_min, def_adv, minimum=0)) if advance_min is not None else def_adv
+        course_payload = {
+            "id": f"course_{uuid.uuid4().hex[:8]}",
+            "name": clean_name,
+            "teacher": str(teacher or "").strip(),
+            "location": str(location or "").strip(),
+            "day_of_week": wd,
+            "start_period": start_period,
+            "end_period": end_period,
+            "start_time": norm_start_t,
+            "end_time": norm_end_t,
+            "weeks": weeks_list,
+            "remind": _coerce_bool(remind, True),
+            "advance_min": eff_adv,
+            "custom_advance": (eff_adv != def_adv) if advance_min is not None else False,
+        }
+        return self.storage.upsert_course(course_payload, profile_id=pid)
+
+    def delete_course(self, target: str, profile_id: Optional[str] = None) -> List[Course]:
+        pid = self.storage.resolve_profile_id(profile_id)
+        matched = self._find_courses(target, profile_id=pid)
+        if not matched:
+            return []
+        self.storage.delete_courses_by_ids([c.id for c in matched], profile_id=pid)
+        return matched
+
+    def toggle_course_remind(
+        self,
+        target_name: str,
+        enable_remind: Optional[bool] = None,
+        advance_min: Optional[int] = None,
+        reset_advance: bool = False,
+        profile_id: Optional[str] = None,
+    ) -> List[Course]:
+        """按课程 ID 或名称模糊匹配，切换单门课的提醒开关、自定义提前分钟或重置跟随全局默认。"""
+        pid = self.storage.resolve_profile_id(profile_id)
+        courses = self.storage.load_courses(profile_id=pid)
+        matched = self._find_courses(target_name, profile_id=pid)
+        if not matched:
+            raise ValueError(f"未在课表中找到匹配 '{target_name}' 的课程")
+
+        def_adv = self.storage.get_runtime_settings().get("default_course_advance_min", 30)
+        matched_ids = {c.id for c in matched}
+        updated_list: List[Course] = []
+        for c in courses:
+            if c.id in matched_ids:
+                if enable_remind is not None:
+                    c.remind = _coerce_bool(enable_remind, c.remind)
+                elif advance_min is None and not reset_advance:
+                    c.remind = not c.remind
+                if reset_advance:
+                    c.custom_advance = False
+                    c.advance_min = def_adv
+                elif advance_min is not None:
+                    c.advance_min = min(180, _coerce_int(advance_min, def_adv, minimum=0))
+                    c.custom_advance = True
+                updated_list.append(c)
+        self.storage.save_courses(courses, profile_id=pid)
+        return updated_list
+
+    def toggle_day_course_remind(
+        self,
+        date_str: str,
+        course_id: str,
+        enable_remind: Optional[bool] = None,
+        advance_min: Optional[int] = None,
+        profile_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """仅针对指定日期临时开关/修改某节课的提醒设置（总开关关闭时单开会自动标记仅今日穿透，不改写 courses.json）。"""
+        target_d = self.resolve_date_str(date_str)
+        target_d_str = target_d.strftime("%Y-%m-%d")
+        pid = self.storage.resolve_profile_id(profile_id)
+        courses = self.storage.load_courses(profile_id=pid)
+        matched = next((c for c in courses if c.id == str(course_id).strip()), None)
+        if matched is None:
+            raise ValueError(f"未找到课程 ID '{course_id}'")
+
+        course_mod_on = bool(self.storage.get_runtime_settings().get("enable_course_reminders", True))
+        new_adv = min(180, _coerce_int(advance_min, 30, minimum=0)) if advance_min is not None else None
+        if enable_remind is not None:
+            want_remind = _coerce_bool(enable_remind, True)
+            if not course_mod_on:
+                if want_remind:
+                    return self.storage.set_day_course_override(
+                        date_str=target_d_str,
+                        course_id=matched.id,
+                        remind=True,
+                        advance_min=new_adv,
+                        bypass_module=True,
+                    )
+                return self.storage.set_day_course_override(
+                    date_str=target_d_str,
+                    course_id=matched.id,
+                    advance_min=new_adv,
+                    clear_remind=True,
+                )
+            return self.storage.set_day_course_override(
+                date_str=target_d_str,
+                course_id=matched.id,
+                remind=want_remind,
+                advance_min=new_adv,
+                bypass_module=False,
+            )
+        return self.storage.set_day_course_override(
+            date_str=target_d_str,
+            course_id=matched.id,
+            advance_min=new_adv,
+        )
+
+    def clear_day_course_override(self, date_str: str, course_id: str) -> bool:
+        """撤回指定日期某节课或日程的全部今日临时覆盖，使其恢复跟随课表/日程及全局默认。"""
+        target_d = self.resolve_date_str(date_str)
+        target_d_str = target_d.strftime("%Y-%m-%d")
+        return self.storage.clear_day_course_override(target_d_str, str(course_id or "").strip())
+
+    def toggle_day_schedule_remind(
+        self,
+        date_str: str,
+        event_id: str,
+        enable_remind: Optional[bool] = None,
+        advance_min: Optional[int] = None,
+        profile_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """仅针对指定日期临时开关某条单次日程的提醒（支持在日程总开关关闭时单独开启仅今日必响）。"""
+        target_d = self.resolve_date_str(date_str)
+        target_d_str = target_d.strftime("%Y-%m-%d")
+        pid = self.storage.resolve_profile_id(profile_id)
+        events = self.storage.load_events(profile_id=pid)
+        matched = next((e for e in events if e.id == str(event_id).strip()), None)
+        if matched is None:
+            raise ValueError(f"未找到日程 ID '{event_id}'")
+
+        sched_mod_on = bool(self.storage.get_runtime_settings().get("enable_schedule_reminders", True))
+        new_adv = min(180, _coerce_int(advance_min, 30, minimum=0)) if advance_min is not None else None
+        if enable_remind is not None:
+            want_remind = _coerce_bool(enable_remind, True)
+            if not sched_mod_on:
+                if want_remind:
+                    return self.storage.set_day_course_override(
+                        date_str=target_d_str,
+                        course_id=matched.id,
+                        remind=True,
+                        advance_min=new_adv,
+                        bypass_module=True,
+                    )
+                return self.storage.set_day_course_override(
+                    date_str=target_d_str,
+                    course_id=matched.id,
+                    advance_min=new_adv,
+                    clear_remind=True,
+                )
+            return self.storage.set_day_course_override(
+                date_str=target_d_str,
+                course_id=matched.id,
+                remind=want_remind,
+                advance_min=new_adv,
+                bypass_module=False,
+            )
+        return self.storage.set_day_course_override(
+            date_str=target_d_str,
+            course_id=matched.id,
+            advance_min=new_adv,
+        )
+
+    def batch_update_courses_remind(
+        self,
+        enable_remind: Optional[bool] = None,
+        advance_min: Optional[int] = None,
+        reset_advance: bool = False,
+        clear_day_advance_overrides: bool = True,
+        profile_id: Optional[str] = None,
+    ) -> int:
+        """批量修改当前课表全部课程的提醒开关、提前分钟或全部重置跟随全局默认。"""
+        pid = self.storage.resolve_profile_id(profile_id)
+        courses = self.storage.load_courses(profile_id=pid)
+        def_adv = self.storage.get_runtime_settings().get("default_course_advance_min", 30)
+        for c in courses:
+            if enable_remind is not None:
+                c.remind = _coerce_bool(enable_remind, c.remind)
+            if reset_advance:
+                c.custom_advance = False
+                c.advance_min = def_adv
+            elif advance_min is not None:
+                c.advance_min = min(180, _coerce_int(advance_min, def_adv, minimum=0))
+                c.custom_advance = True
+        self.storage.save_courses(courses, profile_id=pid)
+        if reset_advance and clear_day_advance_overrides:
+            today_str = self.resolve_date_str("today").strftime("%Y-%m-%d")
+            self.storage.clear_day_course_advance_overrides(from_date_str=today_str)
+        return len(courses)
+
+    # ------------------ 单次日程与停课管理 ------------------
+
+    def add_schedule(
+        self,
+        title: str,
+        date_str: str = "today",
+        start_time: str = "",
+        end_time: str = "",
+        location: str = "",
+        note: str = "",
+        remind: bool = True,
+        advance_min: Optional[int] = None,
+        profile_id: Optional[str] = None,
+    ) -> ScheduleEvent:
+        clean_title = str(title or "").strip()
+        if not clean_title:
+            raise ValueError("日程标题不能为空")
+        pid = self.storage.resolve_profile_id(profile_id)
+        target_date = self.resolve_date_str(date_str)
+        def_adv = self.storage.get_runtime_settings().get("default_schedule_advance_min", 30)
+        eff_adv = min(180, _coerce_int(advance_min, def_adv, minimum=0)) if advance_min is not None else def_adv
+        evt = ScheduleEvent(
+            date=target_date.strftime("%Y-%m-%d"),
+            type="custom_event",
+            target_course_id=None,
+            title=clean_title,
+            start_time=_normalize_hhmm(start_time) if start_time else "",
+            end_time=_normalize_hhmm(end_time) if end_time else "",
+            location=str(location or "").strip(),
+            note=str(note or "").strip(),
+            remind=_coerce_bool(remind, True),
+            advance_min=eff_adv,
+            done=False,
+            custom_advance=(eff_adv != def_adv) if advance_min is not None else False,
+        )
+        return self.storage.upsert_event(evt.to_dict(), profile_id=pid)
+
+    def update_schedule(
+        self,
+        target: str,
+        date_str: Optional[str] = None,
+        title: Optional[str] = None,
+        start_time: Optional[str] = None,
+        end_time: Optional[str] = None,
+        location: Optional[str] = None,
+        note: Optional[str] = None,
+        remind: Optional[bool] = None,
+        advance_min: Optional[int] = None,
+        done: Optional[bool] = None,
+        reset_advance: bool = False,
+        profile_id: Optional[str] = None,
+    ) -> ScheduleEvent:
+        pid = self.storage.resolve_profile_id(profile_id)
+        events = self.storage.load_events(profile_id=pid)
+        key = str(target or "").strip()
+        if not key:
+            raise ValueError("请指定要更新的日程 ID 或标题")
+
+        matched = next((e for e in events if e.id == key), None)
+        if matched is None:
+            matched = next(
+                (e for e in events if key.lower() in e.title.lower() or e.title.lower() in key.lower()),
+                None,
+            )
+        if matched is None:
+            raise ValueError(f"未找到匹配 '{target}' 的日程")
+
+        def_adv = self.storage.get_runtime_settings().get("default_schedule_advance_min", 30)
+        if date_str:
+            matched.date = self.resolve_date_str(date_str).strftime("%Y-%m-%d")
+        if title is not None and str(title).strip():
+            matched.title = str(title).strip()
+        if start_time is not None:
+            matched.start_time = _normalize_hhmm(start_time) if start_time else ""
+        if end_time is not None:
+            matched.end_time = _normalize_hhmm(end_time) if end_time else ""
+        if location is not None:
+            matched.location = str(location).strip()
+        if note is not None:
+            matched.note = str(note).strip()
+        if remind is not None:
+            matched.remind = _coerce_bool(remind, matched.remind)
+        if reset_advance:
+            matched.custom_advance = False
+            matched.advance_min = def_adv
+        elif advance_min is not None:
+            matched.advance_min = min(180, _coerce_int(advance_min, def_adv, minimum=0))
+            matched.custom_advance = True
+        if done is not None:
+            matched.done = _coerce_bool(done, matched.done)
+
+        self.storage.save_events(events, profile_id=pid)
+        return matched
+
+    def batch_reset_schedules_advance(self, profile_id: Optional[str] = None) -> int:
+        """把当前课表下全部单次日程重置回跟随全局默认提前分钟。"""
+        pid = self.storage.resolve_profile_id(profile_id)
+        events = self.storage.load_events(profile_id=pid)
+        def_adv = self.storage.get_runtime_settings().get("default_schedule_advance_min", 30)
+        cnt = 0
+        for e in events:
+            if e.type == "custom_event":
+                e.custom_advance = False
+                e.advance_min = def_adv
+                cnt += 1
+        self.storage.save_events(events, profile_id=pid)
+        return cnt
+
+    def delete_schedule(
+        self, target: str, date_str: Optional[str] = None, profile_id: Optional[str] = None
+    ) -> List[ScheduleEvent]:
+        pid = self.storage.resolve_profile_id(profile_id)
+        events = self.storage.load_events(profile_id=pid)
+        key = str(target or "").strip()
+        if not key:
+            raise ValueError("请指定要删除的日程 ID 或标题")
+
+        target_date_str = self.resolve_date_str(date_str).strftime("%Y-%m-%d") if date_str else ""
+        remaining: List[ScheduleEvent] = []
+        removed: List[ScheduleEvent] = []
+        for e in events:
+            if e.id == key:
+                removed.append(e)
+                continue
+            date_ok = (not target_date_str) or (e.date == target_date_str)
+            if date_ok and (key.lower() in e.title.lower() or e.title.lower() in key.lower()):
+                removed.append(e)
+            else:
+                remaining.append(e)
+
+        if removed:
+            self.storage.save_events(remaining, profile_id=pid)
+        return removed
+
+    def cancel_course(
+        self,
+        title: str,
+        date_str: str = "today",
+        note: str = "临时停课",
+        profile_id: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        clean_title = str(title or "").strip()
+        if not clean_title:
+            raise ValueError("请提供要标记停课的课程名称")
+        pid = self.storage.resolve_profile_id(profile_id)
+        target_date = self.resolve_date_str(date_str)
+        target_date_str = target_date.strftime("%Y-%m-%d")
+        config = self.storage.load_config(profile_id=pid)
+        courses = self.storage.load_courses(profile_id=pid)
+        week_num = self.calculate_teaching_week(target_date, config)
+        day_of_week = target_date.weekday() + 1
+
+        day_courses = [c for c in courses if c.day_of_week == day_of_week and week_num in c.weeks]
+        if not day_courses:
+            day_courses = [c for c in courses if c.day_of_week == day_of_week]
+
+        matched_course = next(
+            (c for c in day_courses if clean_title.lower() in c.name.lower() or c.name.lower() in clean_title.lower()),
+            None,
+        )
+        if matched_course is None:
+            matched_course = next(
+                (c for c in courses if clean_title.lower() in c.name.lower() or c.name.lower() in clean_title.lower()),
+                None,
+            )
+
+        target_course_id = matched_course.id if matched_course else None
+        course_display = matched_course.name if matched_course else clean_title
+
+        for ex in self.storage.load_events(profile_id=pid):
+            if (
+                ex.date == target_date_str
+                and ex.type == "cancel_course"
+                and (
+                    (target_course_id and ex.target_course_id == target_course_id)
+                    or ex.title.lower() == course_display.lower()
+                )
+            ):
+                return False, f"{target_date_str} 的《{course_display}》已存在停课记录，无需重复标记。"
+
+        evt = ScheduleEvent(
+            date=target_date_str,
+            type="cancel_course",
+            target_course_id=target_course_id,
+            title=course_display,
+            location=matched_course.location if matched_course else "",
+            note=(note or "临时停课").strip(),
+            remind=False,
+        )
+        self.storage.upsert_event(evt.to_dict(), profile_id=pid)
+        return True, f"已成功在 {target_date_str} 标记课程停课：《{course_display}》。"
+
+    # ------------------ 每日任务 / 习惯打卡管理 ------------------
+
+    @staticmethod
+    def _calc_streak(completed_dates: List[str], ref_date: date) -> int:
+        done_set = set(completed_dates or [])
+        streak = 0
+        cursor = ref_date
+        if cursor.strftime("%Y-%m-%d") not in done_set:
+            cursor = ref_date - timedelta(days=1)
+        while cursor.strftime("%Y-%m-%d") in done_set:
+            streak += 1
+            cursor = cursor - timedelta(days=1)
+        return streak
+
+    def _find_daily_task(self, target: str, tasks: List[DailyTask]) -> Optional[DailyTask]:
+        key = str(target or "").strip()
+        if not key:
+            return None
+        exact_id = next((t for t in tasks if t.id == key), None)
+        if exact_id:
+            return exact_id
+        lowered = key.lower()
+        exact_title = next((t for t in tasks if t.title.strip().lower() == lowered), None)
+        if exact_title:
+            return exact_title
+        substr = next((t for t in tasks if lowered in t.title.lower() or t.title.lower() in lowered), None)
+        if substr:
+            return substr
+        if len(lowered) >= 2:
+            return next((t for t in tasks if self._is_subsequence(lowered, t.title.lower())), None)
+        return None
+
+    def list_daily_tasks(
+        self,
+        target_date: Optional[date] = None,
+        now_dt: Optional[datetime] = None,
+        include_disabled: bool = False,
+    ) -> List[Dict[str, Any]]:
+        cur_dt = now_dt or datetime.now()
+        ref_d = target_date or cur_dt.date()
+        ref_str = ref_d.strftime("%Y-%m-%d")
+        tasks = self.storage.load_daily_tasks()
+        result: List[Dict[str, Any]] = []
+        for t in tasks:
+            if not include_disabled and not t.enabled:
+                continue
+            done_today = ref_str in (t.completed_dates or [])
+            streak = self._calc_streak(t.completed_dates, ref_d)
+            d = t.to_dict()
+            d["done_today"] = done_today
+            d["streak"] = streak
+            d["mode_label"] = "准点必达" if (t.remind and t.time) else "弹性关心"
+            if t.time:
+                annotated = self._annotate_item_phase(
+                    {
+                        "kind": "daily_task",
+                        "start_time": t.time,
+                        "end_time": "",
+                        "done": done_today,
+                    },
+                    ref_d,
+                    cur_dt,
+                )
+                d["status"] = annotated["status"]
+                d["status_label"] = annotated["status_label"]
+            else:
+                d["status"] = "done" if done_today else "all_day"
+                d["status_label"] = "今日已打卡" if done_today else "弹性任务"
+            result.append(d)
+        return result
+
+    def add_daily_task(
+        self,
+        title: str,
+        time_str: str = "",
+        remind: bool = False,
+        advance_min: int = 15,
+        note: str = "",
+    ) -> DailyTask:
+        clean = str(title or "").strip()
+        if not clean:
+            raise ValueError("每日任务标题不能为空")
+        norm_time = _normalize_hhmm(time_str) if time_str else ""
+        task = DailyTask(
+            title=clean,
+            time=norm_time,
+            remind=_coerce_bool(remind, False),
+            advance_min=_coerce_int(advance_min, 15, minimum=0),
+            note=str(note or "").strip(),
+            enabled=True,
+        )
+        return self.storage.upsert_daily_task(task.to_dict())
+
+    def update_daily_task(
+        self,
+        target: str,
+        title: Optional[str] = None,
+        time_str: Optional[str] = None,
+        remind: Optional[bool] = None,
+        advance_min: Optional[int] = None,
+        note: Optional[str] = None,
+        enabled: Optional[bool] = None,
+    ) -> DailyTask:
+        tasks = self.storage.load_daily_tasks()
+        matched = self._find_daily_task(target, tasks)
+        if matched is None:
+            raise ValueError(f"未找到匹配 '{target}' 的每日任务")
+        if title is not None and str(title).strip():
+            matched.title = str(title).strip()
+        if time_str is not None:
+            matched.time = _normalize_hhmm(time_str) if str(time_str).strip() else ""
+        if remind is not None:
+            matched.remind = _coerce_bool(remind, matched.remind)
+        if advance_min is not None:
+            matched.advance_min = _coerce_int(advance_min, matched.advance_min, minimum=0)
+        if note is not None:
+            matched.note = str(note).strip()
+        if enabled is not None:
+            matched.enabled = _coerce_bool(enabled, matched.enabled)
+        self.storage.save_daily_tasks(tasks)
+        return matched
+
+    def complete_daily_task(
+        self, target: str, done: bool = True, date_str: str = "today"
+    ) -> DailyTask:
+        tasks = self.storage.load_daily_tasks()
+        matched = self._find_daily_task(target, tasks)
+        if matched is None:
+            raise ValueError(f"未找到匹配 '{target}' 的每日任务")
+        target_d = self.resolve_date_str(date_str).strftime("%Y-%m-%d")
+        dates = set(matched.completed_dates or [])
+        if _coerce_bool(done, True):
+            dates.add(target_d)
+        else:
+            dates.discard(target_d)
+        matched.completed_dates = sorted(dates)[-60:]
+        self.storage.save_daily_tasks(tasks)
+        return matched
+
+    def delete_daily_task(self, target: str) -> List[DailyTask]:
+        tasks = self.storage.load_daily_tasks()
+        matched = self._find_daily_task(target, tasks)
+        if matched is None:
+            return []
+        self.storage.delete_daily_task_by_id(matched.id)
+        return [matched]
+
+    # ------------------ 随手备忘录管理 ------------------
+
+    def add_memo(self, content: str) -> MemoItem:
+        clean = str(content or "").strip()
+        if not clean:
+            raise ValueError("备忘内容不能为空")
+        memo = MemoItem(content=clean, done=False)
+        return self.storage.upsert_memo(memo.to_dict())
+
+    def complete_memo(self, target: str, done: bool = True) -> MemoItem:
+        memos = self.storage.load_memos()
+        key = str(target or "").strip()
+        if not key:
+            raise ValueError("请指定要操作的备忘 ID 或关键词")
+        matched = next((m for m in memos if m.id == key), None)
+        if matched is None:
+            matched = next(
+                (m for m in memos if key.lower() in m.content.lower() or m.content.lower() in key.lower()),
+                None,
+            )
+        if matched is None:
+            raise ValueError(f"未找到匹配 '{target}' 的备忘录")
+        matched.done = _coerce_bool(done, True)
+        matched.completed_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S") if matched.done else ""
+        self.storage.save_memos(memos)
+        return matched
+
+    def delete_memo(self, target: str) -> List[MemoItem]:
+        memos = self.storage.load_memos()
+        key = str(target or "").strip()
+        if not key:
+            raise ValueError("请指定要删除的备忘 ID 或关键词")
+        remaining: List[MemoItem] = []
+        removed: List[MemoItem] = []
+        for m in memos:
+            if m.id == key or key.lower() in m.content.lower() or m.content.lower() in key.lower():
+                removed.append(m)
+            else:
+                remaining.append(m)
+        if removed:
+            self.storage.save_memos(remaining)
+        return removed
+
+    def list_memos(self, include_done: bool = False) -> List[MemoItem]:
+        memos = self.storage.load_memos()
+        return memos if include_done else [m for m in memos if not m.done]
+
+    # ------------------ 自定义免打扰时段解析与保存 ------------------
+
+    @staticmethod
+    def parse_quiet_hours(quiet_hours_str: str) -> List[Tuple[int, int]]:
+        raw = str(quiet_hours_str or "").strip()
+        if not raw:
+            return []
+        segments = [seg.strip() for seg in re.split(r"[,，;；]+", raw) if seg.strip()]
+        ranges: List[Tuple[int, int]] = []
+        for seg in segments:
+            m = re.match(r"^(\d{1,2}[:：]\d{2})\s*[-~至到]\s*(\d{1,2}[:：]\d{2})$", seg)
+            if not m:
+                raise ValueError(f"免打扰时间段格式无效：'{seg}'，请使用如 '00:30-08:00, 12:30-14:00'。")
+            s_min = _time_to_minutes(m.group(1))
+            e_min = _time_to_minutes(m.group(2))
+            if s_min is None or e_min is None:
+                raise ValueError(f"免打扰时间段超出 24 小时范围：'{seg}'")
+            ranges.append((s_min, e_min))
+        return ranges
+
+    @classmethod
+    def is_in_quiet_hours(cls, quiet_hours_str: str, now: Optional[datetime] = None) -> bool:
+        try:
+            ranges = cls.parse_quiet_hours(quiet_hours_str)
+        except ValueError:
+            return False
+        if not ranges:
+            return False
+        cur_dt = now or datetime.now()
+        cur_min = cur_dt.hour * 60 + cur_dt.minute
+        for s_min, e_min in ranges:
+            if s_min == e_min:
+                return True
+            if s_min < e_min:
+                if s_min <= cur_min < e_min:
+                    return True
+            else:
+                # 跨午夜，例如 23:30-08:00 或 00:30-08:00
+                if cur_min >= s_min or cur_min < e_min:
+                    return True
+        return False
+
+    def update_quiet_hours(self, quiet_hours_str: str) -> str:
+        clean = str(quiet_hours_str or "").strip()
+        if clean:
+            ranges = self.parse_quiet_hours(clean)
+            normalized = ", ".join(
+                f"{s // 60:02d}:{s % 60:02d}-{e // 60:02d}:{e % 60:02d}" for s, e in ranges
+            )
+        else:
+            normalized = ""
+        self.storage.update_runtime_settings({"quiet_hours": normalized})
+        return normalized
+
+    def update_runtime_preferences(self, updates: Optional[Dict[str, Any]] = None) -> str:
+        """查看或安全更新提醒/免打扰偏好（写入唯一配置真源 settings.json）。"""
+        cur = self.storage.get_runtime_settings()
+        if not updates:
+            return (
+                "当前提醒与陪伴设置（唯一配置真源 settings.json）：\n"
+                f"- 主动引擎总开关 (enable_proactive_reminder): {cur.get('enable_proactive_reminder')}\n"
+                f"- 固定课程准点闹钟 (enable_course_reminders): {cur.get('enable_course_reminders')}\n"
+                f"- 单次日程准点闹钟 (enable_schedule_reminders): {cur.get('enable_schedule_reminders')}\n"
+                f"- 每日任务必达闹钟 (enable_daily_task_reminders): {cur.get('enable_daily_task_reminders')}\n"
+                f"- 课程默认提前分钟 (default_course_advance_min): {cur.get('default_course_advance_min')}\n"
+                f"- 日程默认提前分钟 (default_schedule_advance_min): {cur.get('default_schedule_advance_min')}\n"
+                f"- 免打扰时段 (quiet_hours): {cur.get('quiet_hours') or '未设置（全天允许）'}\n"
+                f"- 免打扰同时静音闹钟 (mute_hard_reminders_in_quiet): {cur.get('mute_hard_reminders_in_quiet')}\n"
+                f"- 上课/日程期间暂停主动搭话 (pause_jev_during_busy): {cur.get('pause_jev_during_busy')}\n"
+                f"- 潜意识判断模型哨兵 (enable_jev_sentinel): {cur.get('enable_jev_sentinel')}\n"
+                f"- 主动关心冷却小时 (chat_cooldown_hours): {cur.get('chat_cooldown_hours')}"
+            )
+
+        bool_keys = {
+            "pause_jev_during_busy",
+            "mute_hard_reminders_in_quiet",
+            "enable_course_reminders",
+            "enable_schedule_reminders",
+            "enable_daily_task_reminders",
+            "enable_proactive_reminder",
+            "enable_jev_sentinel",
+            "enable_context_banner",
+        }
+        int_keys = {"default_course_advance_min", "default_schedule_advance_min"}
+        clean_updates: Dict[str, Any] = {}
+        ignored_keys: List[str] = []
+
+        for raw_k, raw_v in updates.items():
+            k = str(raw_k or "").strip()
+            if not k:
+                continue
+            if k == "quiet_hours":
+                clean_updates["quiet_hours"] = self.update_quiet_hours("" if raw_v is None else str(raw_v))
+            elif k in bool_keys:
+                clean_updates[k] = _coerce_bool(raw_v, bool(cur.get(k, False)))
+            elif k in int_keys:
+                clean_updates[k] = min(180, _coerce_int(raw_v, int(cur.get(k, 30)), minimum=0))
+            elif k == "chat_cooldown_hours":
+                try:
+                    clean_updates[k] = round(max(0.1, min(72.0, float(raw_v))), 2)
+                except (TypeError, ValueError):
+                    raise ValueError(f"chat_cooldown_hours 值无效：{raw_v}")
+            else:
+                ignored_keys.append(k)
+
+        if not clean_updates:
+            if ignored_keys:
+                raise ValueError(
+                    f"以下设置项不支持通过对话修改（涉及接口密钥或受限配置）：{', '.join(ignored_keys)}；请在侧边栏「⚙️ 设置」操作。"
+                )
+            return self.update_runtime_preferences(None)
+
+        saved = self.storage.update_runtime_settings(clean_updates)
+        changed_summary = "；".join(f"{k}={saved.get(k)}" for k in clean_updates)
+        note_extra = f"（已跳过受限字段：{', '.join(ignored_keys)}）" if ignored_keys else ""
+        return f"已更新设置并实时写入 settings.json（无需重载插件）：{changed_summary}{note_extra}"
+
+    # ------------------ 自然语言文本格式化与单一聚合 LLM 分发 ------------------
+
+    def format_week_schedule_summary(
+        self, week_num: Optional[int] = None, profile_id: Optional[str] = None
+    ) -> str:
+        pid = self.storage.resolve_profile_id(profile_id)
+        config = self.storage.load_config(profile_id=pid)
+        courses = self.storage.load_courses(profile_id=pid)
+        target_week = week_num if week_num is not None else self.calculate_teaching_week(date.today(), config)
+        parity = "单周" if target_week % 2 == 1 else "双周"
+
+        week_courses = [c for c in courses if target_week in c.weeks]
+        week_courses.sort(key=lambda c: (c.day_of_week, c.start_period, c.end_period))
+        lines = [f"【{config.semester_name}｜第 {target_week} 教学周（{parity}）周课表】"]
+        if not week_courses:
+            lines.append("本周暂无固定课程安排。")
+            return "\n".join(lines)
+        for idx, c in enumerate(week_courses, start=1):
+            wd = WEEKDAY_CN.get(c.day_of_week, f"周{c.day_of_week}")
+            p_text = (
+                f"第{c.start_period}节"
+                if c.start_period == c.end_period
+                else f"第{c.start_period}-{c.end_period}节"
+            )
+            start_t, end_t = self.get_course_time_range(c, config)
+            rem = "🔔" if c.remind else "🔕"
+            line = f"{idx}. [{wd} {p_text} ({start_t}-{end_t})] {c.name} {rem}"
+            if c.location:
+                line += f"｜地点：{c.location}"
+            if c.teacher:
+                line += f"｜教师：{c.teacher}"
+            lines.append(line)
+        return "\n".join(lines)
+
+    def format_schedule_query(
+        self, date_str: str = "today", base_date: Optional[date] = None, profile_name: str = ""
+    ) -> str:
+        raw_q = (date_str or "today").strip().lower()
+        if raw_q in ("profiles", "list_profiles", "课表列表", "所有课表", "全部课表"):
+            profiles = self.storage.list_profiles()
+            lines = [f"【已保存课表列表（共 {len(profiles)} 份）】"]
+            for idx, p in enumerate(profiles, start=1):
+                tag = " [当前使用]" if p.get("is_active") else ""
+                lines.append(f"{idx}. {p['name']}{tag}｜学期：{p['semester_name']}｜共 {p['course_count']} 门课")
+            return "\n".join(lines)
+
+        if raw_q in ("memos", "memo", "备忘", "备忘录"):
+            memos = self.list_memos(include_done=False)
+            if not memos:
+                return "【随手备忘录】当前没有未完成的备忘事项。"
+            lines = [f"【随手备忘录（未完成 {len(memos)} 条）】"]
+            for idx, m in enumerate(memos, start=1):
+                lines.append(f"{idx}. {m.content}（ID: {m.id}）")
+            return "\n".join(lines)
+
+        if raw_q in ("daily", "daily_tasks", "每日任务", "每日", "打卡"):
+            tasks = self.list_daily_tasks()
+            if not tasks:
+                return "【每日任务】当前尚未添加任何每日任务。"
+            lines = [f"【今日每日任务打卡（共 {len(tasks)} 项）】"]
+            for idx, t in enumerate(tasks, start=1):
+                done_tag = "✅" if t["done_today"] else "⬜"
+                t_str = t["time"] or "弹性"
+                mode = f"🔔必达(提前{t['advance_min']}分)" if (t["remind"] and t["time"]) else "🌿弹性关心"
+                lines.append(f"{idx}. {done_tag} [{t_str}] {t['title']}｜连续{t['streak']}天｜{mode}（ID:{t['id']}）")
+            return "\n".join(lines)
+
+        pid = self.storage.resolve_profile_id(profile_name) if profile_name else self.storage.get_active_profile_id()
+
+        if raw_q in ("all", "all_courses", "全部", "所有课程", "全部课程"):
+            return self.format_all_list(profile_id=pid)
+        if raw_q in ("this_week", "week", "本周", "这周", "本周课表", "这周课表"):
+            return self.format_week_schedule_summary(profile_id=pid)
+        if raw_q in ("next_week", "下周", "下周课表"):
+            cur_w = self.calculate_teaching_week(base_date or date.today(), self.storage.load_config(profile_id=pid))
+            return self.format_week_schedule_summary(week_num=cur_w + 1, profile_id=pid)
+
+        target_date = self.resolve_date_str(date_str, base_date=base_date)
+        config, week_num, active_items, cancelled_items = self.get_day_schedule_items(target_date, profile_id=pid)
+        date_fmt = target_date.strftime("%Y-%m-%d")
+        weekday_str = WEEKDAY_CN.get(target_date.weekday() + 1, "")
+        parity_str = "单周" if week_num % 2 == 1 else "双周"
+
+        if week_num < 1:
+            week_label = f"未开学（距第一周还有 {abs(week_num - 1)} 周）"
+        elif week_num > config.total_weeks:
+            week_label = f"已结课/假期（第 {week_num} 周，总 {config.total_weeks} 周）"
+        else:
+            week_label = f"第 {week_num} 教学周（{parity_str}）"
+
+        lines = [f"【{date_fmt}（{weekday_str}）｜{week_label}】"]
+        if not active_items:
+            lines.append("今日暂无课程或临时日程安排。")
+        else:
+            for idx, item in enumerate(active_items, start=1):
+                rem = "🔔" if item.get("remind", True) else "🔕"
+                if item["kind"] == "course":
+                    p_s, p_e = item["start_period"], item["end_period"]
+                    p_text = f"第{p_s}节" if p_s == p_e else f"第{p_s}-{p_e}节"
+                    line = f"{idx}. {item['start_time']}-{item['end_time']}（{p_text}）{item['title']} {rem}"
+                    if item.get("location"):
+                        line += f"｜地点：{item['location']}"
+                    if item.get("teacher"):
+                        line += f"｜教师：{item['teacher']}"
+                    lines.append(line)
+                else:
+                    st = item.get("start_time") or ""
+                    et = item.get("end_time") or ""
+                    time_part = f"{st}-{et} " if (st and et) else (f"{st} " if st and st != "00:00" else "")
+                    done_tag = "[已完成] " if item.get("done") else ""
+                    line = f"{idx}. [日程] {done_tag}{time_part}{item['title']} {rem}"
+                    if item.get("location"):
+                        line += f"｜地点：{item['location']}"
+                    if item.get("note"):
+                        line += f"｜备注：{item['note']}"
+                    lines.append(line)
+
+        if cancelled_items:
+            lines.append(f"（注：今日已停课：{'、'.join(c['title'] for c in cancelled_items)}）")
+        return "\n".join(lines)
+
+    def handle_llm_action(
+        self,
+        action: str = "list_all",
+        target: str = "",
+        date_str: str = "today",
+        day_of_week: str = "",
+        start_time: str = "",
+        end_time: str = "",
+        start_period: int = 0,
+        end_period: int = 0,
+        weeks: str = "",
+        location: str = "",
+        teacher: str = "",
+        note: str = "",
+        enable_remind: Optional[bool] = None,
+        advance_min: Optional[int] = None,
+        quiet_hours: str = "",
+        profile_name: str = "",
+        settings_json: str = "",
+    ) -> str:
+        """单一聚合工具动作分发器。"""
+        act = str(action or "list_all").strip().lower()
+
+        if act in ("list_all", "list", "query_all"):
+            if date_str and date_str.strip().lower() not in ("", "all"):
+                if date_str.strip().lower() in ("today", "tomorrow", "day_after_tomorrow", "this_week", "next_week", "profiles", "memos"):
+                    return self.format_schedule_query(date_str=date_str, profile_name=profile_name)
+                try:
+                    self.resolve_date_str(date_str)
+                    return self.format_schedule_query(date_str=date_str, profile_name=profile_name)
+                except ValueError:
+                    pass
+            pid = self.storage.resolve_profile_id(profile_name) if profile_name else None
+            return self.format_all_list(profile_id=pid)
+
+        if act == "query_day":
+            return self.format_schedule_query(date_str=date_str or "today", profile_name=profile_name)
+
+        if act == "toggle_course_remind":
+            if not str(target or "").strip():
+                raise ValueError("toggle_course_remind 需要提供课程名称或课程 ID（target）。")
+            updated = self.toggle_course_remind(
+                target_name=target,
+                enable_remind=enable_remind,
+                advance_min=advance_min,
+                profile_id=self.storage.resolve_profile_id(profile_name) if profile_name else None,
+            )
+            desc_list = [
+                f"《{c.name}》({'开启' if c.remind else '关闭'}, 提前 {c.advance_min} 分钟)"
+                for c in updated
+            ]
+            return "已更新课程提醒设置：" + "；".join(desc_list)
+
+        if act == "add_course":
+            wd = day_of_week or 1
+            sp = int(start_period) if start_period and int(start_period) > 0 else None
+            ep = int(end_period) if end_period and int(end_period) > 0 else sp
+            course = self.add_course(
+                name=target,
+                day_of_week=wd,
+                start_period=sp,
+                end_period=ep,
+                start_time=start_time,
+                end_time=end_time,
+                weeks=weeks or "1-16",
+                location=location,
+                teacher=teacher,
+                remind=True if enable_remind is None else enable_remind,
+                advance_min=30 if advance_min is None else advance_min,
+            )
+            st, et = self.get_course_time_range(course, self.storage.load_config())
+            return (
+                f"已添加课程《{course.name}》：{WEEKDAY_CN[course.day_of_week]} "
+                f"第{course.start_period}-{course.end_period}节 ({st}-{et})｜"
+                f"周次 {self.describe_weeks_list(course.weeks)}｜"
+                f"提醒：{'开启' if course.remind else '关闭'}（提前 {course.advance_min} 分钟）"
+            )
+
+        if act == "delete_course":
+            removed = self.delete_course(target)
+            if not removed:
+                return f"未找到名称或 ID 包含 '{target}' 的课程。"
+            return f"已删除课程：{'、'.join(c.name for c in removed)}。"
+
+        if act in ("add_schedule", "add_event"):
+            evt = self.add_schedule(
+                title=target,
+                date_str=date_str or "today",
+                start_time=start_time,
+                end_time=end_time,
+                location=location,
+                note=note,
+                remind=True if enable_remind is None else enable_remind,
+                advance_min=30 if advance_min is None else advance_min,
+            )
+            t_desc = f" {evt.start_time}" if evt.start_time else ""
+            return f"已添加单次日程：{evt.date}{t_desc} {evt.title}（ID:{evt.id}，提前 {evt.advance_min} 分钟提醒）。"
+
+        if act == "update_schedule":
+            evt = self.update_schedule(
+                target=target,
+                date_str=date_str if date_str and date_str != "today" else None,
+                start_time=start_time or None,
+                end_time=end_time or None,
+                location=location or None,
+                note=note or None,
+                remind=enable_remind,
+                advance_min=advance_min,
+            )
+            return f"已更新日程《{evt.title}》：{evt.date} {evt.start_time}｜提醒：{'开启' if evt.remind else '关闭'}。"
+
+        if act in ("delete_schedule", "delete_event"):
+            removed = self.delete_schedule(target=target, date_str=date_str if date_str else None)
+            if not removed:
+                return f"未找到匹配 '{target}' 的日程或停课记录。"
+            return f"已删除日程：{'、'.join(e.title for e in removed)}。"
+
+        if act == "cancel_course":
+            _, msg = self.cancel_course(title=target, date_str=date_str or "today", note=note or "临时停课")
+            return msg
+
+        if act == "add_memo":
+            memo = self.add_memo(content=target or note)
+            return f"已记入备忘录：{memo.content}（ID:{memo.id}）"
+
+        if act == "complete_memo":
+            memo = self.complete_memo(target=target, done=True)
+            return f"已将备忘标记为完成：{memo.content}"
+
+        if act == "delete_memo":
+            removed = self.delete_memo(target=target)
+            if not removed:
+                return f"未找到匹配 '{target}' 的备忘录。"
+            return f"已删除备忘录：{'、'.join(m.content for m in removed)}"
+
+        if act == "add_daily_task":
+            task = self.add_daily_task(
+                title=target,
+                time_str=start_time,
+                remind=False if enable_remind is None else enable_remind,
+                advance_min=15 if advance_min is None else advance_min,
+                note=note,
+            )
+            mode = f"🔔准点必达({task.time} 提前{task.advance_min}分)" if (task.remind and task.time) else "🌿弹性关心(由判断模型择机督促)"
+            return f"已添加每日任务《{task.title}》：{mode}（ID:{task.id}）。"
+
+        if act == "complete_daily_task":
+            task = self.complete_daily_task(
+                target=target,
+                done=True if enable_remind is None else enable_remind,
+                date_str=date_str or "today",
+            )
+            return f"已打卡完成今日每日任务《{task.title}》（ID:{task.id}）。"
+
+        if act == "update_daily_task":
+            task = self.update_daily_task(
+                target=target,
+                time_str=start_time if start_time else None,
+                remind=enable_remind,
+                advance_min=advance_min,
+                note=note or None,
+            )
+            mode = f"🔔准点必达({task.time})" if (task.remind and task.time) else "🌿弹性关心"
+            return f"已更新每日任务《{task.title}》：{mode}。"
+
+        if act == "delete_daily_task":
+            removed = self.delete_daily_task(target=target)
+            if not removed:
+                return f"未找到匹配 '{target}' 的每日任务。"
+            return f"已删除每日任务：{'、'.join(t.title for t in removed)}。"
+
+        if act == "update_quiet_hours":
+            saved = self.update_quiet_hours(quiet_hours or target)
+            return f"已更新免打扰时段为：{saved or '已清空（全天允许）'}"
+
+        if act in ("update_settings", "get_settings"):
+            raw_json = str(settings_json or "").strip()
+            if not raw_json and str(target or "").strip().startswith("{"):
+                raw_json = str(target).strip()
+            parsed: Dict[str, Any] = {}
+            if raw_json:
+                try:
+                    loaded = json.loads(raw_json)
+                except Exception as exc:
+                    raise ValueError(
+                        "settings_json 必须是合法的 JSON 对象字符串，"
+                        '例如 \'{"pause_jev_during_busy": false, "quiet_hours": "23:45-07:00"}\''
+                    ) from exc
+                if not isinstance(loaded, dict):
+                    raise ValueError("settings_json 必须是 JSON 对象（键值对），不能是数组或纯文本")
+                parsed = dict(loaded)
+            if str(quiet_hours or "").strip() and "quiet_hours" not in parsed:
+                parsed["quiet_hours"] = str(quiet_hours).strip()
+            if act == "get_settings" and not parsed:
+                return self.update_runtime_preferences(None)
+            return self.update_runtime_preferences(parsed or None)
+
+        if act == "switch_profile":
+            info = self.storage.switch_profile(target or profile_name)
+            return f"已切换当前课表为：《{info['name']}》"
+
+        if act == "create_profile":
+            name = (target or profile_name).strip()
+            if not name:
+                raise ValueError("新建课表名称不能为空")
+            info = self.storage.create_profile(name=name, semester_name=name, switch_to_new=True)
+            return f"已新建并切换到课表：《{info['name']}》"
+
+        raise ValueError(
+            f"不支持的操作 action='{action}'。可用值：list_all, query_day, toggle_course_remind, "
+            "add_course, delete_course, add_schedule, update_schedule, delete_schedule, cancel_course, "
+            "add_memo, complete_memo, delete_memo, add_daily_task, complete_daily_task, update_daily_task, "
+            "delete_daily_task, update_quiet_hours, update_settings, switch_profile, create_profile。"
+        )
+
+    # ------------------ 导入 / 导出工具（兼容原侧边栏 WebUI） ------------------
+
+    @staticmethod
+    def parse_json_content(content: str) -> Tuple[List[Course], Optional[Dict[str, Any]]]:
+        data = json.loads(content.strip())
+        extracted_config: Optional[Dict[str, Any]] = None
+
+        if isinstance(data, dict):
+            if "config" in data and isinstance(data["config"], dict):
+                extracted_config = data["config"]
+            raw_list = data.get("courses") or data.get("data") or data.get("schedule") or []
+        elif isinstance(data, list):
+            raw_list = data
+        else:
+            raise ValueError("JSON 课表格式无效：根节点必须是数组或包含 courses 字段的对象。")
+
+        if not isinstance(raw_list, list):
+            raise ValueError("JSON 课表 courses 字段必须是数组。")
+
+        courses: List[Course] = []
+        for idx, item in enumerate(raw_list):
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name") or item.get("course_name") or item.get("courseName") or item.get("title") or ""
+            if not str(name).strip():
+                continue
+            course_dict = {
+                "id": item.get("id") or f"course_{uuid.uuid4().hex[:8]}",
+                "name": name,
+                "teacher": item.get("teacher") or item.get("teacher_name") or item.get("instructor") or "",
+                "location": item.get("location") or item.get("room") or item.get("classroom") or item.get("place") or "",
+                "day_of_week": item.get("day_of_week") or item.get("dayOfWeek") or item.get("weekday") or item.get("day") or 1,
+                "start_period": item.get("start_period") or item.get("startPeriod") or item.get("start_section") or item.get("start_node") or 1,
+                "end_period": item.get("end_period") or item.get("endPeriod") or item.get("end_section") or item.get("end_node") or 1,
+                "start_time": item.get("start_time") or "",
+                "end_time": item.get("end_time") or "",
+                "weeks": item.get("weeks") or item.get("week_list") or list(range(1, 17)),
+                "color": item.get("color") or COURSE_PALETTE[idx % len(COURSE_PALETTE)],
+                "remind": item.get("remind", True),
+                "advance_min": item.get("advance_min", 30),
+            }
+            courses.append(Course.from_dict(course_dict))
+        return courses, extracted_config
+
+    @staticmethod
+    def parse_ics_content(content: str, config: SemesterConfig) -> List[Course]:
+        if Calendar is None:
+            raise RuntimeError("未安装 icalendar 依赖库，请先执行 pip install icalendar>=5.0.0")
+
+        cal = Calendar.from_ical(content)
+        try:
+            semester_start = datetime.strptime(config.start_date, "%Y-%m-%d").date()
+        except Exception:
+            today = date.today()
+            semester_start = today - timedelta(days=today.weekday())
+
+        semester_start_monday = semester_start - timedelta(days=semester_start.weekday())
+        max_end_date = semester_start_monday + timedelta(days=max(config.total_weeks, 30) * 7)
+
+        raw_occurrences: List[Dict[str, Any]] = []
+        earliest_dt: Optional[date] = None
+
+        for component in cal.walk():
+            if component.name != "VEVENT":
+                continue
+            summary = str(component.get("SUMMARY", "")).strip()
+            location = str(component.get("LOCATION", "")).strip()
+            description = str(component.get("DESCRIPTION", "")).strip()
+            course_name, teacher, loc = _extract_teacher_and_location(summary, location, description)
+
+            dtstart_raw = component.get("DTSTART")
+            first_dt = _to_naive_local_datetime(dtstart_raw) if dtstart_raw else None
+            if not first_dt:
+                continue
+
+            local_max_end = max(max_end_date, first_dt.date() + timedelta(days=30 * 7))
+            for occ_start, occ_end in _expand_vevent_dates(component, local_max_end):
+                occ_date = occ_start.date()
+                if earliest_dt is None or occ_date < earliest_dt:
+                    earliest_dt = occ_date
+                raw_occurrences.append(
+                    {
+                        "name": course_name,
+                        "teacher": teacher,
+                        "location": loc,
+                        "start_dt": occ_start,
+                        "end_dt": occ_end,
+                        "description": description,
+                    }
+                )
+
+        if not raw_occurrences:
+            return []
+
+        in_range_count = sum(
+            1
+            for occ in raw_occurrences
+            if 1 <= ((occ["start_dt"].date() - semester_start_monday).days // 7 + 1) <= config.total_weeks
+        )
+        ref_monday = (
+            earliest_dt - timedelta(days=earliest_dt.weekday())
+            if in_range_count == 0 and earliest_dt is not None
+            else semester_start_monday
+        )
+
+        grouped: Dict[Tuple[str, str, str, int, int, int], List[int]] = {}
+        for occ in raw_occurrences:
+            occ_date = occ["start_dt"].date()
+            day_of_week = occ_date.weekday() + 1
+            week_num = (occ_date - ref_monday).days // 7 + 1
+            if week_num < 1 or week_num > max(config.total_weeks, 30):
+                continue
+
+            s_min = occ["start_dt"].hour * 60 + occ["start_dt"].minute
+            e_min = occ["end_dt"].hour * 60 + occ["end_dt"].minute
+            start_p, end_p = _match_periods(s_min, e_min, config.period_times)
+
+            sec_match = re.search(r"第\s*(\d+)\s*[-~至到]\s*(\d+)\s*节", occ["description"])
+            if sec_match:
+                sp, ep = int(sec_match.group(1)), int(sec_match.group(2))
+                if 1 <= sp <= ep <= 20:
+                    start_p, end_p = sp, ep
+
+            key = (occ["name"], occ["teacher"], occ["location"], day_of_week, start_p, end_p)
+            grouped.setdefault(key, []).append(week_num)
+
+        courses: List[Course] = []
+        color_map: Dict[str, str] = {}
+        for (name, teacher, loc, day_of_week, start_p, end_p), weeks in grouped.items():
+            if name not in color_map:
+                color_map[name] = COURSE_PALETTE[len(color_map) % len(COURSE_PALETTE)]
+            courses.append(
+                Course(
+                    id=f"course_{uuid.uuid4().hex[:8]}",
+                    name=name,
+                    teacher=teacher,
+                    location=loc,
+                    day_of_week=day_of_week,
+                    start_period=start_p,
+                    end_period=end_p,
+                    weeks=sorted(set(weeks)),
+                    color=color_map[name],
+                    remind=True,
+                    advance_min=30,
+                )
+            )
+        courses.sort(key=lambda c: (c.day_of_week, c.start_period, c.end_period, c.name))
+        return courses
+
+    @staticmethod
+    def export_json_content(
+        config: SemesterConfig,
+        courses: List[Course],
+        events: Optional[List[Any]] = None,
+        courses_only: bool = False,
+    ) -> str:
+        course_dicts = [c.to_dict() if hasattr(c, "to_dict") else dict(c) for c in courses]
+        if courses_only:
+            return json.dumps(course_dicts, ensure_ascii=False, indent=2)
+        event_dicts = [e.to_dict() if hasattr(e, "to_dict") else dict(e) for e in (events or [])]
+        payload = {
+            "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "version": "2.0.0",
+            "config": config.to_dict(),
+            "courses": course_dicts,
+            "events": event_dicts,
+        }
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    @staticmethod
+    def export_ics_content(
+        config: SemesterConfig,
+        courses: List[Course],
+        events: Optional[List[Any]] = None,
+        include_events: bool = True,
+    ) -> str:
+        try:
+            start_dt = datetime.strptime(config.start_date, "%Y-%m-%d").date()
+        except Exception:
+            today = date.today()
+            start_dt = today - timedelta(days=today.weekday())
+        monday_start = start_dt - timedelta(days=start_dt.weekday())
+        now_utc_str = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+        p_times = config.period_times or {}
+
+        lines = [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//AstrBot//Schedule Plugin 2.0//CN",
+            "CALSCALE:GREGORIAN",
+            "METHOD:PUBLISH",
+            f"X-WR-CALNAME:{_escape_ics_text(config.semester_name)}",
+            "X-WR-TIMEZONE:Asia/Shanghai",
+        ]
+
+        cancelled_keys = set()
+        if events:
+            for e in events:
+                e_type = getattr(e, "type", "") or (e.get("type") if isinstance(e, dict) else "")
+                if e_type == "cancel_course":
+                    e_date = getattr(e, "date", "") or (e.get("date") if isinstance(e, dict) else "")
+                    e_cid = getattr(e, "target_course_id", "") or (e.get("target_course_id") if isinstance(e, dict) else "")
+                    e_title = getattr(e, "title", "") or (e.get("title") if isinstance(e, dict) else "")
+                    if e_date and e_cid:
+                        cancelled_keys.add((e_date, str(e_cid)))
+                    if e_date and e_title:
+                        cancelled_keys.add((e_date, str(e_title).strip().lower()))
+
+        for course in courses:
+            start_str = course.start_time or p_times.get(str(course.start_period), {}).get("start", "08:00")
+            end_str = course.end_time or p_times.get(str(course.end_period), {}).get("end", "09:40")
+            t_start = _parse_hhmm(start_str, 8, 0)
+            t_end = _parse_hhmm(end_str, 9, 40)
+            p_label = (
+                f"第{course.start_period}节"
+                if course.start_period == course.end_period
+                else f"第{course.start_period}-{course.end_period}节"
+            )
+
+            for w in sorted(set(course.weeks)):
+                if w < 1 or w > max(config.total_weeks, 30):
+                    continue
+                class_date = monday_start + timedelta(days=(w - 1) * 7 + (course.day_of_week - 1))
+                class_date_str = class_date.strftime("%Y-%m-%d")
+                if (class_date_str, course.id) in cancelled_keys or (
+                    class_date_str,
+                    course.name.strip().lower(),
+                ) in cancelled_keys:
+                    continue
+
+                dt_start = datetime.combine(class_date, t_start).strftime("%Y%m%dT%H%M%S")
+                dt_end = datetime.combine(class_date, t_end).strftime("%Y%m%dT%H%M%S")
+                uid = f"{course.id}_w{w}_{class_date.strftime('%Y%m%d')}@astrbot.schedule"
+                desc_parts = [f"教学周：第{w}周", f"节次：{p_label}"]
+                if course.teacher:
+                    desc_parts.append(f"教师：{course.teacher}")
+                if course.location:
+                    desc_parts.append(f"教室：{course.location}")
+
+                lines.extend(
+                    [
+                        "BEGIN:VEVENT",
+                        f"UID:{uid}",
+                        f"DTSTAMP:{now_utc_str}",
+                        f"DTSTART;TZID=Asia/Shanghai:{dt_start}",
+                        f"DTEND;TZID=Asia/Shanghai:{dt_end}",
+                        f"SUMMARY:{_escape_ics_text(course.name)}",
+                        f"LOCATION:{_escape_ics_text(course.location)}",
+                        f"DESCRIPTION:{'\\n'.join(_escape_ics_text(p) for p in desc_parts)}",
+                        "END:VEVENT",
+                    ]
+                )
+
+        if include_events and events:
+            for e in events:
+                e_dict = e.to_dict() if hasattr(e, "to_dict") else (e if isinstance(e, dict) else {})
+                if e_dict.get("type") != "custom_event":
+                    continue
+                e_date_str = str(e_dict.get("date", "")).strip()
+                if not e_date_str:
+                    continue
+                try:
+                    e_date = datetime.strptime(e_date_str, "%Y-%m-%d").date()
+                except Exception:
+                    continue
+                t_start = _parse_hhmm(e_dict.get("start_time") or "09:00", 9, 0)
+                t_end = _parse_hhmm(e_dict.get("end_time") or "10:00", 10, 0)
+                if t_end <= t_start:
+                    t_end = (datetime.combine(e_date, t_start) + timedelta(hours=1)).time()
+                dt_start = datetime.combine(e_date, t_start).strftime("%Y%m%dT%H%M%S")
+                dt_end = datetime.combine(e_date, t_end).strftime("%Y%m%dT%H%M%S")
+                uid = f"{e_dict.get('id', uuid.uuid4().hex[:8])}@astrbot.schedule"
+                lines.extend(
+                    [
+                        "BEGIN:VEVENT",
+                        f"UID:{uid}",
+                        f"DTSTAMP:{now_utc_str}",
+                        f"DTSTART;TZID=Asia/Shanghai:{dt_start}",
+                        f"DTEND;TZID=Asia/Shanghai:{dt_end}",
+                        f"SUMMARY:[日程] {_escape_ics_text(e_dict.get('title', '临时日程'))}",
+                        f"LOCATION:{_escape_ics_text(e_dict.get('location', ''))}",
+                        f"DESCRIPTION:{_escape_ics_text(e_dict.get('note', ''))}",
+                        "END:VEVENT",
+                    ]
+                )
+
+        lines.append("END:VCALENDAR")
+        return "\r\n".join(lines)

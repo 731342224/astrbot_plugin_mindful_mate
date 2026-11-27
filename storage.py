@@ -1,0 +1,1511 @@
+"""底层统一数据层：负责课程、日程、备忘录、多课表档案、会话绑定与防重状态的协程/线程安全读写与无损迁移。"""
+
+import asyncio
+import json
+import os
+import shutil
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field, asdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+DEFAULT_PERIOD_TIMES: Dict[str, Dict[str, str]] = {
+    "1": {"start": "08:00", "end": "08:45"},
+    "2": {"start": "08:55", "end": "09:40"},
+    "3": {"start": "10:00", "end": "10:45"},
+    "4": {"start": "10:55", "end": "11:40"},
+    "5": {"start": "14:00", "end": "14:45"},
+    "6": {"start": "14:55", "end": "15:40"},
+    "7": {"start": "16:00", "end": "16:45"},
+    "8": {"start": "16:55", "end": "17:40"},
+    "9": {"start": "19:00", "end": "19:45"},
+    "10": {"start": "19:55", "end": "20:40"},
+    "11": {"start": "20:50", "end": "21:35"},
+    "12": {"start": "21:45", "end": "22:30"},
+}
+
+DEFAULT_RUNTIME_SETTINGS: Dict[str, Any] = {
+    "enable_context_banner": True,
+    "enable_proactive_reminder": False,
+    "enable_course_reminders": True,
+    "enable_schedule_reminders": True,
+    "enable_daily_task_reminders": True,
+    "default_course_advance_min": 30,
+    "default_schedule_advance_min": 30,
+    "quiet_hours": "00:30-08:00",
+    "mute_hard_reminders_in_quiet": False,
+    "pause_jev_during_busy": True,
+    "enable_jev_sentinel": True,
+    "jev_provider_id": "",
+    "jev_protocol": "auto",
+    "jev_threshold": 0.65,
+    "jev_fallback_to_main_llm": False,
+    "jev_api_base": "",
+    "jev_api_key": "",
+    "jev_model": "",
+    "jev_check_interval_min": 45,
+    "chat_cooldown_hours": 3.0,
+}
+
+COURSE_PALETTE = [
+    "#4F46E5",
+    "#0EA5E9",
+    "#10B981",
+    "#F59E0B",
+    "#EC4899",
+    "#8B5CF6",
+    "#EF4444",
+    "#14B8A6",
+    "#F97316",
+    "#3B82F6",
+]
+
+
+def _short_uuid() -> str:
+    return uuid.uuid4().hex[:8]
+
+
+def mask_secret(secret: Any) -> str:
+    """对敏感密钥进行脱敏显示，绝不向前端或日志泄露完整明文。"""
+    text = str(secret or "").strip()
+    if not text:
+        return ""
+    if len(text) <= 8:
+        return "****"
+    return f"{text[:4]}****{text[-4:]}"
+
+
+def _coerce_bool(val: Any, default: bool = True) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    text = str(val).strip().lower()
+    if text in ("true", "1", "yes", "on", "y", "开", "开启", "是"):
+        return True
+    if text in ("false", "0", "no", "off", "n", "关", "关闭", "否"):
+        return False
+    return default
+
+
+def _coerce_int(val: Any, default: int, minimum: Optional[int] = None) -> int:
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        num = default
+    if minimum is not None:
+        num = max(minimum, num)
+    return num
+
+
+@dataclass
+class SemesterConfig:
+    """学期与作息配置模型 (config.json)"""
+
+    semester_name: str = "2026-2027第一学期"
+    start_date: str = "2026-09-07"
+    total_weeks: int = 20
+    enable_reminder: bool = False
+    remind_advance_minutes: int = 30
+    period_times: Dict[str, Dict[str, str]] = field(
+        default_factory=lambda: {k: dict(v) for k, v in DEFAULT_PERIOD_TIMES.items()}
+    )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "SemesterConfig":
+        raw_periods = data.get("period_times")
+        if isinstance(raw_periods, dict) and raw_periods:
+            period_times = {
+                str(k): {
+                    "start": str(v.get("start", "08:00")).strip(),
+                    "end": str(v.get("end", "08:45")).strip(),
+                }
+                for k, v in raw_periods.items()
+                if isinstance(v, dict)
+            }
+        else:
+            period_times = {k: dict(v) for k, v in DEFAULT_PERIOD_TIMES.items()}
+
+        return cls(
+            semester_name=str(data.get("semester_name") or "2026-2027第一学期").strip(),
+            start_date=str(data.get("start_date") or "2026-09-07").strip(),
+            total_weeks=_coerce_int(data.get("total_weeks"), 20, minimum=1),
+            enable_reminder=_coerce_bool(data.get("enable_reminder"), False),
+            remind_advance_minutes=_coerce_int(data.get("remind_advance_minutes"), 30, minimum=1),
+            period_times=period_times,
+        )
+
+
+@dataclass
+class Course:
+    """固定课程模型 (courses.json)"""
+
+    id: str = ""
+    name: str = ""
+    teacher: str = ""
+    location: str = ""
+    day_of_week: int = 1
+    start_period: int = 1
+    end_period: int = 2
+    start_time: str = ""
+    end_time: str = ""
+    weeks: List[int] = field(default_factory=lambda: list(range(1, 17)))
+    color: str = "#4F46E5"
+    remind: bool = True
+    advance_min: int = 30
+    custom_advance: bool = False
+
+    def __post_init__(self):
+        if not self.id:
+            self.id = f"course_{_short_uuid()}"
+        self.day_of_week = max(1, min(7, _coerce_int(self.day_of_week, 1)))
+        self.start_period = _coerce_int(self.start_period, 1, minimum=1)
+        self.end_period = max(self.start_period, _coerce_int(self.end_period, self.start_period, minimum=1))
+        self.start_time = str(self.start_time or "").strip()
+        self.end_time = str(self.end_time or "").strip()
+        if isinstance(self.weeks, list):
+            self.weeks = sorted({int(w) for w in self.weeks if str(w).lstrip("-").isdigit() and int(w) >= 1})
+        else:
+            self.weeks = list(range(1, 17))
+        if not self.color:
+            self.color = COURSE_PALETTE[abs(hash(self.name)) % len(COURSE_PALETTE)]
+        self.remind = _coerce_bool(self.remind, True)
+        self.advance_min = min(180, _coerce_int(self.advance_min, 30, minimum=0))
+        self.custom_advance = _coerce_bool(self.custom_advance, False)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Course":
+        weeks_raw = data.get("weeks", list(range(1, 17)))
+        if isinstance(weeks_raw, str):
+            weeks_list = [int(x.strip()) for x in weeks_raw.split(",") if x.strip().isdigit()]
+        elif isinstance(weeks_raw, list):
+            weeks_list = [int(w) for w in weeks_raw if str(w).isdigit()]
+        else:
+            weeks_list = list(range(1, 17))
+
+        name = str(data.get("name", "")).strip()
+        teacher = str(data.get("teacher", "")).strip()
+        location = str(data.get("location", "")).strip()
+
+        # 自动纠正旧版本导入造成的教室与教师字段错位
+        if location and " " in location:
+            loc_parts = [p.strip() for p in location.split() if p.strip()]
+            if len(loc_parts) == 2:
+                part_room, part_teacher = loc_parts[0], loc_parts[1]
+                if not teacher or teacher == part_room or teacher == location:
+                    location = part_room
+                    teacher = part_teacher
+        elif location and teacher and teacher == location:
+            teacher = ""
+
+        color = str(data.get("color", "")).strip() or COURSE_PALETTE[abs(hash(name)) % len(COURSE_PALETTE)]
+        start_p = _coerce_int(data.get("start_period"), 1, minimum=1)
+        end_p = max(start_p, _coerce_int(data.get("end_period"), start_p, minimum=1))
+
+        raw_id = str(data.get("id", "")).strip()
+        if not raw_id:
+            raw_id = f"course_{_short_uuid()}"
+
+        return cls(
+            id=raw_id,
+            name=name,
+            teacher=teacher,
+            location=location,
+            day_of_week=_coerce_int(data.get("day_of_week"), 1),
+            start_period=start_p,
+            end_period=end_p,
+            start_time=str(data.get("start_time", "")).strip(),
+            end_time=str(data.get("end_time", "")).strip(),
+            weeks=weeks_list,
+            color=color,
+            remind=_coerce_bool(data.get("remind"), True),
+            advance_min=min(180, _coerce_int(data.get("advance_min"), 30, minimum=0)),
+            custom_advance=_coerce_bool(data.get("custom_advance"), False),
+        )
+
+
+@dataclass
+class ScheduleEvent:
+    """单次日程与调课模型 (events.json)"""
+
+    id: str = ""
+    date: str = ""
+    type: str = "custom_event"
+    target_course_id: Optional[str] = None
+    title: str = ""
+    start_time: str = ""
+    end_time: str = ""
+    location: str = ""
+    note: str = ""
+    remind: bool = True
+    advance_min: int = 30
+    done: bool = False
+    custom_advance: bool = False
+
+    def __post_init__(self):
+        if not self.id:
+            self.id = f"evt_{_short_uuid()}"
+        if self.type not in ("cancel_course", "custom_event"):
+            self.type = "custom_event"
+        default_remind = False if self.type == "cancel_course" else True
+        self.remind = _coerce_bool(self.remind, default_remind)
+        self.advance_min = min(180, _coerce_int(self.advance_min, 30, minimum=0))
+        self.done = _coerce_bool(self.done, False)
+        self.custom_advance = _coerce_bool(self.custom_advance, False)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ScheduleEvent":
+        target_id = data.get("target_course_id")
+        if target_id is not None:
+            target_id = str(target_id).strip() or None
+        evt_type = str(data.get("type", "custom_event")).strip()
+        if evt_type not in ("cancel_course", "custom_event"):
+            evt_type = "custom_event"
+        default_remind = False if evt_type == "cancel_course" else True
+        return cls(
+            id=str(data.get("id", "")).strip() or f"evt_{_short_uuid()}",
+            date=str(data.get("date", "")).strip(),
+            type=evt_type,
+            target_course_id=target_id,
+            title=str(data.get("title", "")).strip(),
+            start_time=str(data.get("start_time", "")).strip(),
+            end_time=str(data.get("end_time", "")).strip(),
+            location=str(data.get("location", "")).strip(),
+            note=str(data.get("note", "")).strip(),
+            remind=_coerce_bool(data.get("remind"), default_remind),
+            advance_min=min(180, _coerce_int(data.get("advance_min"), 30, minimum=0)),
+            done=_coerce_bool(data.get("done"), False),
+            custom_advance=_coerce_bool(data.get("custom_advance"), False),
+        )
+
+
+@dataclass
+class MemoItem:
+    """无固定钟点的随手备忘录模型 (memos.json)"""
+
+    id: str = ""
+    content: str = ""
+    done: bool = False
+    created_at: str = ""
+    completed_at: str = ""
+
+    def __post_init__(self):
+        if not self.id:
+            self.id = f"memo_{_short_uuid()}"
+        self.content = str(self.content or "").strip()
+        self.done = _coerce_bool(self.done, False)
+        if not self.created_at:
+            self.created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self.completed_at = str(self.completed_at or "").strip()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "MemoItem":
+        return cls(
+            id=str(data.get("id", "")).strip() or f"memo_{_short_uuid()}",
+            content=str(data.get("content", "")).strip(),
+            done=_coerce_bool(data.get("done"), False),
+            created_at=str(data.get("created_at", "")).strip(),
+            completed_at=str(data.get("completed_at", "")).strip(),
+        )
+
+
+@dataclass
+class DailyTask:
+    """每日重复任务 / 习惯打卡模型 (daily_tasks.json)"""
+
+    id: str = ""
+    title: str = ""
+    time: str = ""  # 可选 HH:MM；留空则仅作弹性任务
+    remind: bool = False  # True=准点必达闹钟（不经判断模型），False=弹性关心（交由判断模型）
+    advance_min: int = 15
+    note: str = ""
+    enabled: bool = True
+    completed_dates: List[str] = field(default_factory=list)
+    created_at: str = ""
+
+    def __post_init__(self):
+        if not self.id:
+            self.id = f"daily_{_short_uuid()}"
+        self.title = str(self.title or "").strip()
+        self.time = str(self.time or "").strip()
+        self.remind = _coerce_bool(self.remind, False)
+        self.advance_min = _coerce_int(self.advance_min, 15, minimum=0)
+        self.note = str(self.note or "").strip()
+        self.enabled = _coerce_bool(self.enabled, True)
+        if isinstance(self.completed_dates, list):
+            clean_dates = sorted({str(d).strip() for d in self.completed_dates if str(d).strip()})
+            self.completed_dates = clean_dates[-60:]
+        else:
+            self.completed_dates = []
+        if not self.created_at:
+            self.created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "DailyTask":
+        return cls(
+            id=str(data.get("id", "")).strip() or f"daily_{_short_uuid()}",
+            title=str(data.get("title", "")).strip(),
+            time=str(data.get("time", "")).strip(),
+            remind=_coerce_bool(data.get("remind"), False),
+            advance_min=_coerce_int(data.get("advance_min"), 15, minimum=0),
+            note=str(data.get("note", "")).strip(),
+            enabled=_coerce_bool(data.get("enabled"), True),
+            completed_dates=list(data.get("completed_dates") or []),
+            created_at=str(data.get("created_at", "")).strip(),
+        )
+
+
+class ScheduleStorage:
+    """全局唯一数据持久化中枢：管理四库读写、旧数据无损迁移、运行时配置覆盖与会话/防重状态。"""
+
+    def __init__(self, data_dir: Optional[Path] = None):
+        if data_dir is None:
+            plugin_dir = Path(__file__).resolve().parent
+            if plugin_dir.parent.name == "plugins":
+                base_data_dir = plugin_dir.parent.parent / "plugin_data" / "astrbot_plugin_mindful_mate"
+            else:
+                base_data_dir = Path("data") / "plugin_data" / "astrbot_plugin_mindful_mate"
+            self.data_dir = base_data_dir
+        else:
+            self.data_dir = Path(data_dir)
+
+        self._lock = threading.RLock()
+        self._async_locks: Dict[int, asyncio.Lock] = {}
+        self._legacy_overrides_purged: bool = False
+
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.profiles_dir = self.data_dir / "profiles"
+        self.profiles_dir.mkdir(parents=True, exist_ok=True)
+
+        self.profiles_file = self.data_dir / "profiles.json"
+        self.config_file = self.data_dir / "config.json"
+        self.courses_file = self.data_dir / "courses.json"
+        self.events_file = self.data_dir / "events.json"
+        self.memos_file = self.data_dir / "memos.json"
+        self.daily_tasks_file = self.data_dir / "daily_tasks.json"
+        self.state_file = self.data_dir / "state.json"
+        self.settings_file = self.data_dir / "settings.json"
+
+        self._ensure_files_initialized()
+        self.migrate_legacy_data()
+
+    def async_lock(self) -> asyncio.Lock:
+        """返回绑定当前事件循环的协程锁，保障异步并发安全。"""
+        loop = asyncio.get_running_loop()
+        key = id(loop)
+        if key not in self._async_locks:
+            self._async_locks[key] = asyncio.Lock()
+        return self._async_locks[key]
+
+    @staticmethod
+    def _default_state() -> Dict[str, Any]:
+        return {
+            "active_umo": "",
+            "pinned_umo": "",
+            "last_chat_ts": 0.0,
+            "last_proactive_ts": 0.0,
+            "last_jev_check_ts": 0.0,
+            "sessions": {},
+            "jev_logs": [],
+            "triggered_date": "",
+            "triggered_keys": [],
+            "daily_course_overrides": {},
+            "muted_dates": [],
+        }
+
+    def _ensure_files_initialized(self) -> None:
+        with self._lock:
+            if not self.config_file.exists():
+                self._atomic_write_json(self.config_file, SemesterConfig().to_dict())
+            if not self.courses_file.exists():
+                self._atomic_write_json(self.courses_file, [])
+            if not self.events_file.exists():
+                self._atomic_write_json(self.events_file, [])
+            if not self.memos_file.exists():
+                self._atomic_write_json(self.memos_file, [])
+            if not self.daily_tasks_file.exists():
+                self._atomic_write_json(self.daily_tasks_file, [])
+            if not self.state_file.exists():
+                self._atomic_write_json(self.state_file, self._default_state())
+            if not self.profiles_file.exists():
+                cfg = self._read_json(self.config_file, {})
+                default_name = cfg.get("semester_name", "默认课表") if isinstance(cfg, dict) else "默认课表"
+                init_meta = {
+                    "active_profile_id": "default",
+                    "profiles": [{"id": "default", "name": default_name or "默认课表"}],
+                }
+                self._atomic_write_json(self.profiles_file, init_meta)
+
+    def _read_json(self, file_path: Path, default_value: Any) -> Any:
+        with self._lock:
+            if not file_path.exists():
+                return default_value
+            try:
+                content = file_path.read_text(encoding="utf-8").strip()
+                if not content:
+                    return default_value
+                return json.loads(content)
+            except Exception:
+                return default_value
+
+    def _atomic_write_json(self, file_path: Path, data: Any) -> None:
+        with self._lock:
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = file_path.with_suffix(".tmp")
+            temp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(temp_path, file_path)
+
+    # ------------------ 旧版数据自动无损迁移 ------------------
+
+    def migrate_legacy_data(self) -> Dict[str, int]:
+        """
+        扫描已有课表与日程文件：
+        0. 若当前数据目录为空且存在旧版 astrbot_plugin_schedule 数据目录，自动无损迁移原有课表/日程/档案。
+        1. 若存在旧格式 schedule.json 而 courses.json 为空，则无损导入其中课程与日程。
+        2. 为缺少 id / remind / advance_min / done 的旧版课程或日程自动补全默认值。
+        3. 补全 memos.json、daily_tasks.json 与 state.json 默认结构。
+        """
+        stats = {"courses_migrated": 0, "events_migrated": 0, "profiles_scanned": 0}
+        with self._lock:
+            old_plugin_data = self.data_dir.parent / "astrbot_plugin_schedule"
+            if (
+                self.data_dir.name == "astrbot_plugin_mindful_mate"
+                and old_plugin_data.exists()
+                and old_plugin_data.is_dir()
+                and not self._read_json(self.courses_file, [])
+                and not self._read_json(self.events_file, [])
+            ):
+                for fname in ("config.json", "courses.json", "events.json", "profiles.json", "memos.json", "daily_tasks.json"):
+                    src_f = old_plugin_data / fname
+                    dst_f = self.data_dir / fname
+                    if src_f.exists() and src_f.is_file():
+                        shutil.copy2(src_f, dst_f)
+                old_prof_dir = old_plugin_data / "profiles"
+                if old_prof_dir.exists() and old_prof_dir.is_dir():
+                    for sub in old_prof_dir.iterdir():
+                        if sub.is_dir():
+                            dst_sub = self.profiles_dir / sub.name
+                            if not dst_sub.exists():
+                                shutil.copytree(sub, dst_sub)
+
+            legacy_single = self.data_dir / "schedule.json"
+            if legacy_single.exists():
+                raw_legacy = self._read_json(legacy_single, None)
+                existing_courses = self._read_json(self.courses_file, [])
+                if isinstance(raw_legacy, dict) and not existing_courses:
+                    legacy_courses = raw_legacy.get("courses")
+                    if isinstance(legacy_courses, list) and legacy_courses:
+                        self._atomic_write_json(self.courses_file, legacy_courses)
+                    legacy_events = raw_legacy.get("schedules") or raw_legacy.get("events")
+                    if isinstance(legacy_events, list) and legacy_events:
+                        self._atomic_write_json(self.events_file, legacy_events)
+                    legacy_memos = raw_legacy.get("memos")
+                    if isinstance(legacy_memos, list) and legacy_memos and not self._read_json(self.memos_file, []):
+                        self._atomic_write_json(self.memos_file, legacy_memos)
+
+            meta = self._load_profiles_meta()
+            profile_ids = [
+                str(p["id"]) for p in meta.get("profiles", []) if isinstance(p, dict) and p.get("id")
+            ]
+            if "default" not in profile_ids:
+                profile_ids.insert(0, "default")
+
+            for pid in profile_ids:
+                stats["profiles_scanned"] += 1
+                _, crs_f, evt_f = self._get_profile_files(pid)
+
+                raw_courses = self._read_json(crs_f, [])
+                if isinstance(raw_courses, list):
+                    migrated_courses: List[Dict[str, Any]] = []
+                    course_changed = False
+                    for item in raw_courses:
+                        if not isinstance(item, dict):
+                            continue
+                        needs_fill = (
+                            not str(item.get("id", "")).strip()
+                            or "remind" not in item
+                            or "advance_min" not in item
+                        )
+                        course_obj = Course.from_dict(item)
+                        migrated_courses.append(course_obj.to_dict())
+                        if needs_fill:
+                            course_changed = True
+                            stats["courses_migrated"] += 1
+                    if course_changed:
+                        self._atomic_write_json(crs_f, migrated_courses)
+
+                raw_events = self._read_json(evt_f, [])
+                if isinstance(raw_events, list):
+                    migrated_events: List[Dict[str, Any]] = []
+                    event_changed = False
+                    for item in raw_events:
+                        if not isinstance(item, dict):
+                            continue
+                        needs_fill = (
+                            not str(item.get("id", "")).strip()
+                            or "remind" not in item
+                            or "advance_min" not in item
+                            or "done" not in item
+                        )
+                        evt_obj = ScheduleEvent.from_dict(item)
+                        migrated_events.append(evt_obj.to_dict())
+                        if needs_fill:
+                            event_changed = True
+                            stats["events_migrated"] += 1
+                    if event_changed:
+                        self._atomic_write_json(evt_f, migrated_events)
+
+            raw_memos = self._read_json(self.memos_file, [])
+            if not isinstance(raw_memos, list):
+                self._atomic_write_json(self.memos_file, [])
+
+            raw_state = self._read_json(self.state_file, {})
+            if not isinstance(raw_state, dict):
+                self._atomic_write_json(self.state_file, self._default_state())
+            else:
+                merged_state = self._default_state()
+                merged_state.update(raw_state)
+                if merged_state != raw_state:
+                    self._atomic_write_json(self.state_file, merged_state)
+
+        return stats
+
+    # ------------------ 多课表 Profile 管理 ------------------
+
+    def _load_profiles_meta(self) -> Dict[str, Any]:
+        with self._lock:
+            raw = self._read_json(self.profiles_file, {})
+            if not isinstance(raw, dict) or not isinstance(raw.get("profiles"), list) or not raw["profiles"]:
+                cfg = self._read_json(self.config_file, {})
+                default_name = cfg.get("semester_name", "默认课表") if isinstance(cfg, dict) else "默认课表"
+                raw = {
+                    "active_profile_id": "default",
+                    "profiles": [{"id": "default", "name": default_name or "默认课表"}],
+                }
+                self._atomic_write_json(self.profiles_file, raw)
+            return raw
+
+    def get_active_profile_id(self) -> str:
+        meta = self._load_profiles_meta()
+        active_id = str(meta.get("active_profile_id", "default")).strip() or "default"
+        valid_ids = {p.get("id") for p in meta.get("profiles", []) if isinstance(p, dict)}
+        if active_id not in valid_ids:
+            active_id = "default" if "default" in valid_ids else next(iter(valid_ids), "default")
+        return active_id
+
+    def list_profiles(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            meta = self._load_profiles_meta()
+            active_id = self.get_active_profile_id()
+            result = []
+            for p in meta.get("profiles", []):
+                if not isinstance(p, dict) or not p.get("id"):
+                    continue
+                pid = str(p["id"])
+                p_cfg = self.load_config(profile_id=pid)
+                p_courses = self.load_courses(profile_id=pid)
+                unique_names = {c.name.strip() for c in p_courses if c.name and c.name.strip()}
+                result.append(
+                    {
+                        "id": pid,
+                        "name": str(p.get("name") or p_cfg.semester_name or pid),
+                        "semester_name": p_cfg.semester_name,
+                        "course_count": len(unique_names),
+                        "slot_count": len(p_courses),
+                        "is_active": pid == active_id,
+                    }
+                )
+            return result
+
+    def resolve_profile_id(self, identifier: Optional[str] = None) -> str:
+        if not identifier or not str(identifier).strip():
+            return self.get_active_profile_id()
+        target = str(identifier).strip()
+        meta = self._load_profiles_meta()
+        profiles = meta.get("profiles", [])
+        for p in profiles:
+            if p.get("id") == target or str(p.get("name", "")).strip().lower() == target.lower():
+                return str(p["id"])
+        for p in profiles:
+            p_name = str(p.get("name", "")).strip().lower()
+            if target.lower() in p_name or p_name in target.lower():
+                return str(p["id"])
+        raise ValueError(f"未找到名为 '{identifier}' 的课表")
+
+    def _get_profile_files(self, profile_id: Optional[str] = None) -> Tuple[Path, Path, Path]:
+        pid = profile_id or self.get_active_profile_id()
+        if pid == "default":
+            return self.config_file, self.courses_file, self.events_file
+        p_dir = self.profiles_dir / pid
+        p_dir.mkdir(parents=True, exist_ok=True)
+        cfg_f = p_dir / "config.json"
+        crs_f = p_dir / "courses.json"
+        evt_f = p_dir / "events.json"
+        if not cfg_f.exists():
+            self._atomic_write_json(cfg_f, SemesterConfig().to_dict())
+        if not crs_f.exists():
+            self._atomic_write_json(crs_f, [])
+        if not evt_f.exists():
+            self._atomic_write_json(evt_f, [])
+        return cfg_f, crs_f, evt_f
+
+    def create_profile(
+        self,
+        name: str,
+        semester_name: str = "",
+        start_date: str = "2026-09-07",
+        total_weeks: int = 20,
+        copy_from_current: bool = False,
+        switch_to_new: bool = True,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            clean_name = (name or "").strip() or "新课表"
+            meta = self._load_profiles_meta()
+            new_id = f"schedule_{_short_uuid()}"
+
+            current_cfg = self.load_config()
+            new_cfg = SemesterConfig(
+                semester_name=(semester_name or clean_name).strip(),
+                start_date=start_date or current_cfg.start_date,
+                total_weeks=total_weeks or current_cfg.total_weeks,
+                enable_reminder=current_cfg.enable_reminder,
+                remind_advance_minutes=current_cfg.remind_advance_minutes,
+                period_times=dict(current_cfg.period_times),
+            )
+
+            cfg_f, crs_f, evt_f = self._get_profile_files(new_id)
+            self._atomic_write_json(cfg_f, new_cfg.to_dict())
+            if copy_from_current:
+                self._atomic_write_json(crs_f, [c.to_dict() for c in self.load_courses()])
+            else:
+                self._atomic_write_json(crs_f, [])
+            self._atomic_write_json(evt_f, [])
+
+            meta["profiles"].append({"id": new_id, "name": clean_name})
+            if switch_to_new:
+                meta["active_profile_id"] = new_id
+            self._atomic_write_json(self.profiles_file, meta)
+            return {"id": new_id, "name": clean_name}
+
+    def switch_profile(self, identifier: str) -> Dict[str, Any]:
+        with self._lock:
+            target_id = self.resolve_profile_id(identifier)
+            meta = self._load_profiles_meta()
+            meta["active_profile_id"] = target_id
+            self._atomic_write_json(self.profiles_file, meta)
+            self._get_profile_files(target_id)
+            return next(
+                (p for p in meta["profiles"] if p.get("id") == target_id),
+                {"id": target_id, "name": target_id},
+            )
+
+    def rename_profile(self, profile_id: str, new_name: str) -> Dict[str, Any]:
+        with self._lock:
+            clean_name = (new_name or "").strip()
+            if not clean_name:
+                raise ValueError("课表名称不能为空")
+            target_id = self.resolve_profile_id(profile_id)
+            meta = self._load_profiles_meta()
+            for p in meta["profiles"]:
+                if p.get("id") == target_id:
+                    p["name"] = clean_name
+                    self._atomic_write_json(self.profiles_file, meta)
+                    return p
+            raise ValueError("未找到目标课表")
+
+    def delete_profile(self, profile_id: str) -> bool:
+        with self._lock:
+            target_id = self.resolve_profile_id(profile_id)
+            meta = self._load_profiles_meta()
+            profiles = meta.get("profiles", [])
+            if len(profiles) <= 1:
+                raise ValueError("至少需要保留一份课表，无法删除最后一份课表")
+            new_profiles = [p for p in profiles if p.get("id") != target_id]
+            if len(new_profiles) == len(profiles):
+                return False
+            meta["profiles"] = new_profiles
+            if meta.get("active_profile_id") == target_id:
+                meta["active_profile_id"] = new_profiles[0]["id"]
+            self._atomic_write_json(self.profiles_file, meta)
+
+            if target_id != "default":
+                p_dir = self.profiles_dir / target_id
+                if p_dir.exists() and p_dir.is_dir():
+                    shutil.rmtree(p_dir, ignore_errors=True)
+            return True
+
+    # ------------------ Config (config.json) ------------------
+
+    def load_config(self, profile_id: Optional[str] = None) -> SemesterConfig:
+        cfg_f, _, _ = self._get_profile_files(profile_id)
+        raw = self._read_json(cfg_f, {})
+        if not isinstance(raw, dict):
+            raw = {}
+        return SemesterConfig.from_dict(raw)
+
+    def save_config(self, config: SemesterConfig, profile_id: Optional[str] = None) -> None:
+        cfg_f, _, _ = self._get_profile_files(profile_id)
+        self._atomic_write_json(cfg_f, config.to_dict())
+
+    def update_config(self, partial: Dict[str, Any], profile_id: Optional[str] = None) -> SemesterConfig:
+        with self._lock:
+            pid = profile_id or self.get_active_profile_id()
+            current = self.load_config(profile_id=pid).to_dict()
+            for key in ("semester_name", "start_date", "total_weeks", "enable_reminder", "remind_advance_minutes"):
+                if key in partial and partial[key] is not None:
+                    current[key] = partial[key]
+            if "period_times" in partial and isinstance(partial["period_times"], dict):
+                current["period_times"] = partial["period_times"]
+            updated = SemesterConfig.from_dict(current)
+            self.save_config(updated, profile_id=pid)
+            return updated
+
+    # ------------------ Courses (courses.json) ------------------
+
+    def load_courses(self, profile_id: Optional[str] = None) -> List[Course]:
+        _, crs_f, _ = self._get_profile_files(profile_id)
+        raw = self._read_json(crs_f, [])
+        if not isinstance(raw, list):
+            return []
+        courses: List[Course] = []
+        for item in raw:
+            if isinstance(item, dict):
+                try:
+                    courses.append(Course.from_dict(item))
+                except Exception:
+                    continue
+        courses.sort(key=lambda c: (c.day_of_week, c.start_period, c.end_period, c.name))
+        return courses
+
+    def save_courses(self, courses: List[Course], profile_id: Optional[str] = None) -> List[Course]:
+        _, crs_f, _ = self._get_profile_files(profile_id)
+        courses.sort(key=lambda c: (c.day_of_week, c.start_period, c.end_period, c.name))
+        self._atomic_write_json(crs_f, [c.to_dict() for c in courses])
+        return courses
+
+    def upsert_course(self, course_data: Dict[str, Any], profile_id: Optional[str] = None) -> Course:
+        with self._lock:
+            pid = profile_id or self.get_active_profile_id()
+            courses = self.load_courses(profile_id=pid)
+            incoming_id = str(course_data.get("id", "")).strip()
+            existing = next((c for c in courses if incoming_id and c.id == incoming_id), None)
+            merged_payload = dict(course_data)
+            if existing is not None:
+                # 保留前端未显式传递的提醒开关、提前分钟数等字段，防止编辑课程时被重置
+                for key in ("remind", "advance_min", "custom_advance", "start_time", "end_time", "color"):
+                    if key not in merged_payload or merged_payload[key] is None:
+                        merged_payload[key] = getattr(existing, key)
+            course = Course.from_dict(merged_payload)
+            replaced = False
+            for idx, cur in enumerate(courses):
+                if cur.id == course.id:
+                    courses[idx] = course
+                    replaced = True
+                    break
+            if not replaced:
+                courses.append(course)
+            self.save_courses(courses, profile_id=pid)
+            return course
+
+    def delete_course(self, course_id: str, profile_id: Optional[str] = None) -> bool:
+        with self._lock:
+            pid = profile_id or self.get_active_profile_id()
+            courses = self.load_courses(profile_id=pid)
+            new_courses = [c for c in courses if c.id != course_id]
+            if len(new_courses) == len(courses):
+                return False
+            self.save_courses(new_courses, profile_id=pid)
+            return True
+
+    def delete_courses_by_ids(self, course_ids: List[str], profile_id: Optional[str] = None) -> int:
+        with self._lock:
+            pid = profile_id or self.get_active_profile_id()
+            id_set = {str(cid).strip() for cid in course_ids if str(cid).strip()}
+            if not id_set:
+                return 0
+            courses = self.load_courses(profile_id=pid)
+            new_courses = [c for c in courses if c.id not in id_set]
+            removed = len(courses) - len(new_courses)
+            if removed > 0:
+                self.save_courses(new_courses, profile_id=pid)
+            return removed
+
+    def clear_all_courses(self, profile_id: Optional[str] = None) -> int:
+        with self._lock:
+            pid = profile_id or self.get_active_profile_id()
+            courses = self.load_courses(profile_id=pid)
+            count = len(courses)
+            self.save_courses([], profile_id=pid)
+            return count
+
+    def import_courses(
+        self, imported_courses: List[Course], mode: str = "overwrite", profile_id: Optional[str] = None
+    ) -> List[Course]:
+        with self._lock:
+            pid = profile_id or self.get_active_profile_id()
+            if mode == "overwrite":
+                self.save_courses(imported_courses, profile_id=pid)
+                return imported_courses
+
+            existing_courses = self.load_courses(profile_id=pid)
+            for inc in imported_courses:
+                matched = None
+                for ex in existing_courses:
+                    if (
+                        ex.name == inc.name
+                        and ex.day_of_week == inc.day_of_week
+                        and ex.start_period == inc.start_period
+                        and ex.end_period == inc.end_period
+                        and ex.location == inc.location
+                    ):
+                        matched = ex
+                        break
+                if matched:
+                    matched.weeks = sorted(set(matched.weeks) | set(inc.weeks))
+                    if inc.teacher and not matched.teacher:
+                        matched.teacher = inc.teacher
+                else:
+                    existing_courses.append(inc)
+            self.save_courses(existing_courses, profile_id=pid)
+            return existing_courses
+
+    # ------------------ Schedules / Events (events.json) ------------------
+
+    def load_events(self, profile_id: Optional[str] = None) -> List[ScheduleEvent]:
+        _, _, evt_f = self._get_profile_files(profile_id)
+        raw = self._read_json(evt_f, [])
+        if not isinstance(raw, list):
+            return []
+        events: List[ScheduleEvent] = []
+        for item in raw:
+            if isinstance(item, dict):
+                try:
+                    events.append(ScheduleEvent.from_dict(item))
+                except Exception:
+                    continue
+        events.sort(key=lambda e: (e.date, e.start_time or "00:00", e.id))
+        return events
+
+    def save_events(self, events: List[ScheduleEvent], profile_id: Optional[str] = None) -> List[ScheduleEvent]:
+        _, _, evt_f = self._get_profile_files(profile_id)
+        events.sort(key=lambda e: (e.date, e.start_time or "00:00", e.id))
+        self._atomic_write_json(evt_f, [e.to_dict() for e in events])
+        return events
+
+    def upsert_event(self, event_data: Dict[str, Any], profile_id: Optional[str] = None) -> ScheduleEvent:
+        with self._lock:
+            pid = profile_id or self.get_active_profile_id()
+            events = self.load_events(profile_id=pid)
+            incoming_id = str(event_data.get("id", "")).strip()
+            existing = next((e for e in events if incoming_id and e.id == incoming_id), None)
+            merged_payload = dict(event_data)
+            if existing is not None:
+                for key in ("remind", "advance_min", "custom_advance", "done"):
+                    if key not in merged_payload or merged_payload[key] is None:
+                        merged_payload[key] = getattr(existing, key)
+            evt = ScheduleEvent.from_dict(merged_payload)
+            replaced = False
+            for idx, cur in enumerate(events):
+                if cur.id == evt.id:
+                    events[idx] = evt
+                    replaced = True
+                    break
+            if not replaced:
+                events.append(evt)
+            self.save_events(events, profile_id=pid)
+            return evt
+
+    def delete_event_by_id(self, event_id: str, profile_id: Optional[str] = None) -> bool:
+        with self._lock:
+            pid = profile_id or self.get_active_profile_id()
+            events = self.load_events(profile_id=pid)
+            new_events = [e for e in events if e.id != event_id]
+            if len(new_events) == len(events):
+                return False
+            self.save_events(new_events, profile_id=pid)
+            return True
+
+    load_schedules = load_events
+    save_schedules = save_events
+    upsert_schedule = upsert_event
+    delete_schedule_by_id = delete_event_by_id
+
+    # ------------------ Memos (memos.json) ------------------
+
+    def load_memos(self) -> List[MemoItem]:
+        raw = self._read_json(self.memos_file, [])
+        if not isinstance(raw, list):
+            return []
+        memos: List[MemoItem] = []
+        for item in raw:
+            if isinstance(item, dict):
+                try:
+                    memos.append(MemoItem.from_dict(item))
+                except Exception:
+                    continue
+        return memos
+
+    def save_memos(self, memos: List[MemoItem]) -> List[MemoItem]:
+        self._atomic_write_json(self.memos_file, [m.to_dict() for m in memos])
+        return memos
+
+    def upsert_memo(self, memo_data: Dict[str, Any]) -> MemoItem:
+        with self._lock:
+            memos = self.load_memos()
+            memo = MemoItem.from_dict(memo_data)
+            replaced = False
+            for idx, existing in enumerate(memos):
+                if existing.id == memo.id:
+                    memos[idx] = memo
+                    replaced = True
+                    break
+            if not replaced:
+                memos.append(memo)
+            self.save_memos(memos)
+            return memo
+
+    def delete_memo_by_id(self, memo_id: str) -> bool:
+        with self._lock:
+            memos = self.load_memos()
+            new_memos = [m for m in memos if m.id != memo_id]
+            if len(new_memos) == len(memos):
+                return False
+            self.save_memos(new_memos)
+            return True
+
+    # ------------------ Daily Tasks (daily_tasks.json) ------------------
+
+    def load_daily_tasks(self) -> List[DailyTask]:
+        raw = self._read_json(self.daily_tasks_file, [])
+        if not isinstance(raw, list):
+            return []
+        tasks: List[DailyTask] = []
+        for item in raw:
+            if isinstance(item, dict):
+                try:
+                    tasks.append(DailyTask.from_dict(item))
+                except Exception:
+                    continue
+        tasks.sort(key=lambda t: (0 if t.time else 1, t.time or "99:99", t.created_at, t.id))
+        return tasks
+
+    def save_daily_tasks(self, tasks: List[DailyTask]) -> List[DailyTask]:
+        tasks.sort(key=lambda t: (0 if t.time else 1, t.time or "99:99", t.created_at, t.id))
+        self._atomic_write_json(self.daily_tasks_file, [t.to_dict() for t in tasks])
+        return tasks
+
+    def upsert_daily_task(self, task_data: Dict[str, Any]) -> DailyTask:
+        with self._lock:
+            tasks = self.load_daily_tasks()
+            incoming_id = str(task_data.get("id", "")).strip()
+            existing = next((t for t in tasks if incoming_id and t.id == incoming_id), None)
+            merged = dict(task_data)
+            if existing is not None:
+                for key in ("remind", "advance_min", "enabled", "completed_dates", "created_at"):
+                    if key not in merged or merged[key] is None:
+                        merged[key] = getattr(existing, key)
+            task = DailyTask.from_dict(merged)
+            replaced = False
+            for idx, cur in enumerate(tasks):
+                if cur.id == task.id:
+                    tasks[idx] = task
+                    replaced = True
+                    break
+            if not replaced:
+                tasks.append(task)
+            self.save_daily_tasks(tasks)
+            return task
+
+    def delete_daily_task_by_id(self, task_id: str) -> bool:
+        with self._lock:
+            tasks = self.load_daily_tasks()
+            new_tasks = [t for t in tasks if t.id != task_id]
+            if len(new_tasks) == len(tasks):
+                return False
+            self.save_daily_tasks(new_tasks)
+            return True
+
+    # ------------------ 状态、会话绑定与防重锁 (state.json) ------------------
+
+    def load_state(self) -> Dict[str, Any]:
+        with self._lock:
+            raw = self._read_json(self.state_file, {})
+            state = self._default_state()
+            if isinstance(raw, dict):
+                state.update(raw)
+            if not isinstance(state.get("sessions"), dict):
+                state["sessions"] = {}
+            if not isinstance(state.get("jev_logs"), list):
+                state["jev_logs"] = []
+            if not isinstance(state.get("triggered_keys"), list):
+                state["triggered_keys"] = []
+            state.pop("settings_overrides", None)
+            if not isinstance(state.get("daily_course_overrides"), dict):
+                state["daily_course_overrides"] = {}
+            if not isinstance(state.get("muted_dates"), list):
+                state["muted_dates"] = []
+            return state
+
+    def save_state(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            merged = self._default_state()
+            merged.update(state)
+            merged.pop("settings_overrides", None)
+            self._atomic_write_json(self.state_file, merged)
+            return merged
+
+    @staticmethod
+    def _normalize_runtime_settings(raw: Dict[str, Any]) -> Dict[str, Any]:
+        src = raw if isinstance(raw, dict) else {}
+
+        def _val(key: str) -> Any:
+            return src[key] if key in src and src[key] is not None else DEFAULT_RUNTIME_SETTINGS[key]
+
+        raw_thr = _val("jev_threshold")
+        try:
+            thr_val = max(0.05, min(0.99, float(raw_thr)))
+        except (TypeError, ValueError):
+            thr_val = float(DEFAULT_RUNTIME_SETTINGS["jev_threshold"])
+
+        proto = str(_val("jev_protocol")).strip().lower()
+        if proto not in ("auto", "systemone", "openai_chat"):
+            proto = "auto"
+
+        raw_cd = _val("chat_cooldown_hours")
+        try:
+            cd_val = max(0.0, min(72.0, float(raw_cd)))
+        except (TypeError, ValueError):
+            cd_val = float(DEFAULT_RUNTIME_SETTINGS["chat_cooldown_hours"])
+
+        return {
+            "enable_context_banner": _coerce_bool(_val("enable_context_banner"), True),
+            "enable_proactive_reminder": _coerce_bool(_val("enable_proactive_reminder"), False),
+            "enable_course_reminders": _coerce_bool(_val("enable_course_reminders"), True),
+            "enable_schedule_reminders": _coerce_bool(_val("enable_schedule_reminders"), True),
+            "enable_daily_task_reminders": _coerce_bool(_val("enable_daily_task_reminders"), True),
+            "default_course_advance_min": min(180, _coerce_int(_val("default_course_advance_min"), 30, minimum=0)),
+            "default_schedule_advance_min": min(180, _coerce_int(_val("default_schedule_advance_min"), 30, minimum=0)),
+            "quiet_hours": str(_val("quiet_hours")).strip(),
+            "mute_hard_reminders_in_quiet": _coerce_bool(_val("mute_hard_reminders_in_quiet"), False),
+            "pause_jev_during_busy": _coerce_bool(_val("pause_jev_during_busy"), True),
+            "enable_jev_sentinel": _coerce_bool(_val("enable_jev_sentinel"), True),
+            "jev_provider_id": str(_val("jev_provider_id")).strip(),
+            "jev_protocol": proto,
+            "jev_threshold": thr_val,
+            "jev_fallback_to_main_llm": _coerce_bool(_val("jev_fallback_to_main_llm"), False),
+            "jev_api_base": str(_val("jev_api_base")).strip(),
+            "jev_api_key": str(_val("jev_api_key")).strip(),
+            "jev_model": str(_val("jev_model")).strip(),
+            "jev_check_interval_min": _coerce_int(_val("jev_check_interval_min"), 45, minimum=1),
+            "chat_cooldown_hours": cd_val,
+        }
+
+    def _purge_legacy_settings_overrides(self) -> None:
+        """移除旧版遗留在 state.json 中的 settings_overrides，确保磁盘只保留唯一配置源 settings.json。"""
+        if self._legacy_overrides_purged:
+            return
+        if self.state_file.exists():
+            raw = self._read_json(self.state_file, {})
+            if isinstance(raw, dict) and "settings_overrides" in raw:
+                cleaned = dict(raw)
+                cleaned.pop("settings_overrides", None)
+                self._atomic_write_json(self.state_file, cleaned)
+        self._legacy_overrides_purged = True
+
+    def get_runtime_settings(self, plugin_config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """读取唯一配置真源 settings.json；仅在首次尚无 settings.json 时无损迁移旧配置并清理遗留字段。"""
+        with self._lock:
+            if self.settings_file.exists():
+                self._purge_legacy_settings_overrides()
+                raw = self._read_json(self.settings_file, {})
+                return self._normalize_runtime_settings(raw if isinstance(raw, dict) else {})
+
+            # 首次运行/升级：合并 DEFAULT_RUNTIME_SETTINGS <- 原始 state.json["settings_overrides"] <- 旧 plugin_config（非默认值优先保留）
+            merged: Dict[str, Any] = dict(DEFAULT_RUNTIME_SETTINGS)
+            raw_state = self._read_json(self.state_file, {})
+            overrides = raw_state.get("settings_overrides", {}) if isinstance(raw_state, dict) else {}
+            if isinstance(overrides, dict):
+                for k, v in overrides.items():
+                    if k in DEFAULT_RUNTIME_SETTINGS and v is not None:
+                        merged[k] = v
+            merged = self._normalize_runtime_settings(merged)
+
+            cfg = plugin_config or {}
+            if isinstance(cfg, dict) and cfg:
+                cfg_norm = self._normalize_runtime_settings(cfg)
+                for k in DEFAULT_RUNTIME_SETTINGS:
+                    if k in cfg and cfg[k] is not None:
+                        if cfg_norm[k] != DEFAULT_RUNTIME_SETTINGS[k] or merged[k] == DEFAULT_RUNTIME_SETTINGS[k]:
+                            merged[k] = cfg_norm[k]
+                merged = self._normalize_runtime_settings(merged)
+
+            self._atomic_write_json(self.settings_file, merged)
+            self._purge_legacy_settings_overrides()
+            return merged
+
+    def update_runtime_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        """更新唯一配置真源 settings.json 并持久化。"""
+        with self._lock:
+            cur = self.get_runtime_settings()
+            for k, v in (updates or {}).items():
+                if k in DEFAULT_RUNTIME_SETTINGS and v is not None:
+                    cur[k] = v
+            normalized = self._normalize_runtime_settings(cur)
+            self._atomic_write_json(self.settings_file, normalized)
+            return normalized
+
+    def effective_course_advance(self, course: Course, default_min: Optional[int] = None) -> int:
+        if course.custom_advance:
+            return min(180, max(0, int(course.advance_min)))
+        if default_min is None:
+            default_min = self.get_runtime_settings().get("default_course_advance_min", 30)
+        return min(180, max(0, int(default_min)))
+
+    def effective_event_advance(self, evt: ScheduleEvent, default_min: Optional[int] = None) -> int:
+        if evt.custom_advance:
+            return min(180, max(0, int(evt.advance_min)))
+        if default_min is None:
+            default_min = self.get_runtime_settings().get("default_schedule_advance_min", 30)
+        return min(180, max(0, int(default_min)))
+
+    def serialize_course_view(self, course: Course, default_min: Optional[int] = None) -> Dict[str, Any]:
+        d = course.to_dict()
+        d["advance_min"] = self.effective_course_advance(course, default_min=default_min)
+        d["custom_advance"] = bool(course.custom_advance)
+        return d
+
+    def serialize_event_view(self, evt: ScheduleEvent, default_min: Optional[int] = None) -> Dict[str, Any]:
+        d = evt.to_dict()
+        d["advance_min"] = self.effective_event_advance(evt, default_min=default_min)
+        d["custom_advance"] = bool(evt.custom_advance)
+        return d
+
+    def record_private_activity(
+        self,
+        umo: str,
+        sender_name: str = "",
+        platform: str = "",
+        ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        clean_umo = str(umo or "").strip()
+        if not clean_umo:
+            return self.load_state()
+        now_ts = float(ts if ts is not None else time.time())
+        with self._lock:
+            state = self.load_state()
+            pinned = str(state.get("pinned_umo", "")).strip()
+            if not pinned:
+                state["active_umo"] = clean_umo
+                state["last_chat_ts"] = now_ts
+            elif clean_umo == pinned:
+                state["active_umo"] = clean_umo
+                state["last_chat_ts"] = now_ts
+
+            sessions = dict(state.get("sessions", {}))
+            sessions[clean_umo] = {
+                "last_chat_ts": now_ts,
+                "sender_name": str(sender_name or "").strip(),
+                "platform": str(platform or "").strip(),
+                "updated_at": datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            if len(sessions) > 20:
+                sorted_items = sorted(
+                    sessions.items(),
+                    key=lambda kv: float(kv[1].get("last_chat_ts", 0)),
+                    reverse=True,
+                )[:20]
+                sessions = dict(sorted_items)
+            state["sessions"] = sessions
+            return self.save_state(state)
+
+    def get_target_umo(self) -> str:
+        state = self.load_state()
+        return str(state.get("pinned_umo") or state.get("active_umo") or "").strip()
+
+    def pin_session(self, umo: str) -> str:
+        clean = str(umo or "").strip()
+        if not clean:
+            raise ValueError("会话 ID 不能为空")
+        with self._lock:
+            state = self.load_state()
+            state["pinned_umo"] = clean
+            state["active_umo"] = clean
+            sess = state.get("sessions", {}).get(clean)
+            if isinstance(sess, dict) and sess.get("last_chat_ts"):
+                state["last_chat_ts"] = float(sess["last_chat_ts"])
+            self.save_state(state)
+            return clean
+
+    def unpin_session(self) -> None:
+        with self._lock:
+            state = self.load_state()
+            state["pinned_umo"] = ""
+            self.save_state(state)
+
+    def append_jev_log(self, entry: Dict[str, Any], max_items: int = 8) -> None:
+        with self._lock:
+            state = self.load_state()
+            logs = list(state.get("jev_logs", []))
+            logs.insert(0, dict(entry))
+            state["jev_logs"] = logs[:max_items]
+            self.save_state(state)
+
+    def get_session_state(self) -> Dict[str, Any]:
+        state = self.load_state()
+        pinned = str(state.get("pinned_umo", "")).strip()
+        active = str(state.get("active_umo", "")).strip()
+        return {
+            "active_umo": active,
+            "pinned_umo": pinned,
+            "target_umo": pinned or active,
+            "last_chat_ts": float(state.get("last_chat_ts", 0.0) or 0.0),
+            "last_proactive_ts": float(state.get("last_proactive_ts", 0.0) or 0.0),
+            "last_jev_check_ts": float(state.get("last_jev_check_ts", 0.0) or 0.0),
+            "sessions": state.get("sessions", {}),
+            "jev_logs": state.get("jev_logs", []),
+        }
+
+    def set_active_umo(self, umo: str) -> None:
+        with self._lock:
+            state = self.load_state()
+            state["active_umo"] = str(umo or "").strip()
+            self.save_state(state)
+
+    def mark_proactive_sent(self, ts: Optional[float] = None) -> None:
+        with self._lock:
+            state = self.load_state()
+            state["last_proactive_ts"] = float(ts if ts is not None else time.time())
+            self.save_state(state)
+
+    def mark_jev_checked(self, ts: Optional[float] = None) -> None:
+        with self._lock:
+            state = self.load_state()
+            state["last_jev_check_ts"] = float(ts if ts is not None else time.time())
+            self.save_state(state)
+
+    def get_day_course_overrides(self, date_str: str) -> Dict[str, Dict[str, Any]]:
+        state = self.load_state()
+        raw_map = state.get("daily_course_overrides", {})
+        day_map = raw_map.get(str(date_str).strip(), {}) if isinstance(raw_map, dict) else {}
+        return dict(day_map) if isinstance(day_map, dict) else {}
+
+    def set_day_course_override(
+        self,
+        date_str: str,
+        course_id: str,
+        remind: Optional[bool] = None,
+        advance_min: Optional[int] = None,
+        bypass_module: Optional[bool] = None,
+        clear_remind: bool = False,
+    ) -> Dict[str, Any]:
+        d_key = str(date_str or "").strip()
+        c_key = str(course_id or "").strip()
+        if not d_key or not c_key:
+            return {}
+        with self._lock:
+            state = self.load_state()
+            all_ov = dict(state.get("daily_course_overrides", {}))
+            day_ov = dict(all_ov.get(d_key, {})) if isinstance(all_ov.get(d_key), dict) else {}
+            entry = dict(day_ov.get(c_key, {})) if isinstance(day_ov.get(c_key), dict) else {}
+            if clear_remind:
+                entry.pop("remind", None)
+                entry.pop("bypass_module", None)
+            else:
+                if remind is not None:
+                    entry["remind"] = _coerce_bool(remind, True)
+                if bypass_module is not None:
+                    if bool(bypass_module):
+                        entry["bypass_module"] = True
+                    else:
+                        entry.pop("bypass_module", None)
+            if advance_min is not None:
+                entry["advance_min"] = min(180, _coerce_int(advance_min, 30, minimum=0))
+            if entry:
+                day_ov[c_key] = entry
+                all_ov[d_key] = day_ov
+            else:
+                day_ov.pop(c_key, None)
+                if day_ov:
+                    all_ov[d_key] = day_ov
+                else:
+                    all_ov.pop(d_key, None)
+            state["daily_course_overrides"] = all_ov
+            self.save_state(state)
+            return entry
+
+    def clear_day_course_overrides(self, date_str: str) -> None:
+        d_key = str(date_str or "").strip()
+        with self._lock:
+            state = self.load_state()
+            all_ov = dict(state.get("daily_course_overrides", {}))
+            if d_key in all_ov:
+                all_ov.pop(d_key, None)
+                state["daily_course_overrides"] = all_ov
+                self.save_state(state)
+
+    def clear_day_course_override(self, date_str: str, course_id: str) -> bool:
+        """清除指定日期单门课程的临时覆盖（含开关与提前时间）。"""
+        d_key = str(date_str or "").strip()
+        c_key = str(course_id or "").strip()
+        if not d_key or not c_key:
+            return False
+        with self._lock:
+            state = self.load_state()
+            all_ov = dict(state.get("daily_course_overrides", {}))
+            day_ov = all_ov.get(d_key)
+            if not isinstance(day_ov, dict) or c_key not in day_ov:
+                return False
+            day_ov = dict(day_ov)
+            day_ov.pop(c_key, None)
+            if day_ov:
+                all_ov[d_key] = day_ov
+            else:
+                all_ov.pop(d_key, None)
+            state["daily_course_overrides"] = all_ov
+            self.save_state(state)
+            return True
+
+    def clear_day_course_advance_overrides(self, from_date_str: Optional[str] = None) -> int:
+        """清除今日及之后临时覆盖中的 advance_min，保留 remind 开关覆盖；若条目变空则一并清理。"""
+        cutoff = str(from_date_str or "").strip()
+        with self._lock:
+            state = self.load_state()
+            raw_ov = state.get("daily_course_overrides", {})
+            if not isinstance(raw_ov, dict) or not raw_ov:
+                return 0
+            all_ov = dict(raw_ov)
+            cleared = 0
+            for d_key in list(all_ov.keys()):
+                if cutoff and str(d_key) < cutoff:
+                    continue
+                day_ov = all_ov.get(d_key)
+                if not isinstance(day_ov, dict):
+                    continue
+                new_day_ov = dict(day_ov)
+                for c_key in list(new_day_ov.keys()):
+                    entry = new_day_ov.get(c_key)
+                    if not isinstance(entry, dict):
+                        continue
+                    if "advance_min" in entry:
+                        new_entry = dict(entry)
+                        new_entry.pop("advance_min", None)
+                        cleared += 1
+                        if new_entry:
+                            new_day_ov[c_key] = new_entry
+                        else:
+                            new_day_ov.pop(c_key, None)
+                if new_day_ov:
+                    all_ov[d_key] = new_day_ov
+                else:
+                    all_ov.pop(d_key, None)
+            if cleared > 0:
+                state["daily_course_overrides"] = all_ov
+                self.save_state(state)
+            return cleared
+
+    def count_day_advance_overrides(self, from_date_str: Optional[str] = None) -> int:
+        """统计今日及之后仍存在临时提前分钟覆盖的课程条数。"""
+        cutoff = str(from_date_str or "").strip()
+        state = self.load_state()
+        raw_ov = state.get("daily_course_overrides", {})
+        if not isinstance(raw_ov, dict):
+            return 0
+        count = 0
+        for d_key, day_ov in raw_ov.items():
+            if cutoff and str(d_key) < cutoff:
+                continue
+            if not isinstance(day_ov, dict):
+                continue
+            for entry in day_ov.values():
+                if isinstance(entry, dict) and entry.get("advance_min") is not None:
+                    count += 1
+        return count
+
+    def is_date_muted(self, date_str: str) -> bool:
+        state = self.load_state()
+        muted = state.get("muted_dates", [])
+        return str(date_str or "").strip() in muted if isinstance(muted, list) else False
+
+    def set_date_muted(
+        self, date_str: str, muted: bool, today_str: Optional[str] = None
+    ) -> List[str]:
+        d_key = str(date_str or "").strip()
+        with self._lock:
+            state = self.load_state()
+            cur = [str(d).strip() for d in state.get("muted_dates", []) if str(d).strip()]
+            if today_str:
+                cur = [d for d in cur if d >= today_str]
+            if muted:
+                if d_key and d_key not in cur:
+                    cur.append(d_key)
+            else:
+                cur = [d for d in cur if d != d_key]
+            state["muted_dates"] = sorted(set(cur))
+            self.save_state(state)
+            return state["muted_dates"]
+
+    def cleanup_triggered_keys(self, today_str: str) -> None:
+        with self._lock:
+            state = self.load_state()
+            changed = False
+            if state.get("triggered_date") != today_str:
+                state["triggered_date"] = today_str
+                state["triggered_keys"] = []
+                changed = True
+            all_ov = state.get("daily_course_overrides", {})
+            if isinstance(all_ov, dict):
+                pruned_ov = {k: v for k, v in all_ov.items() if str(k) >= today_str}
+                if len(pruned_ov) != len(all_ov):
+                    state["daily_course_overrides"] = pruned_ov
+                    changed = True
+            muted = state.get("muted_dates", [])
+            if isinstance(muted, list):
+                pruned_muted = [d for d in muted if str(d) >= today_str]
+                if len(pruned_muted) != len(muted):
+                    state["muted_dates"] = pruned_muted
+                    changed = True
+            if changed:
+                self.save_state(state)
+
+    def is_triggered(self, key: str, today_str: str) -> bool:
+        with self._lock:
+            state = self.load_state()
+            if state.get("triggered_date") != today_str:
+                state["triggered_date"] = today_str
+                state["triggered_keys"] = []
+                self.save_state(state)
+                return False
+            return key in state.get("triggered_keys", [])
+
+    def mark_triggered(self, key: str, today_str: str) -> None:
+        with self._lock:
+            state = self.load_state()
+            if state.get("triggered_date") != today_str:
+                state["triggered_date"] = today_str
+                state["triggered_keys"] = []
+            keys = list(state.get("triggered_keys", []))
+            if key not in keys:
+                keys.append(key)
+            state["triggered_keys"] = keys
+            self.save_state(state)

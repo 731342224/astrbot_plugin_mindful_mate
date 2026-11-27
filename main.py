@@ -1,0 +1,1174 @@
+"""AstrBot 薄胶水入口：负责生命周期调度、私聊追踪锁定、单一聚合 @llm_tool、全模型安全的无感看板与统一侧边栏 API。"""
+
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from astrbot.api import llm_tool, logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.provider import ProviderRequest
+from astrbot.api.star import Context, Star, StarTools, register
+from astrbot.api.web import error_response, json_response, request
+
+try:
+    from astrbot.api.agents import TextPart
+except ImportError:
+    try:
+        from astrbot.core.agent.message import TextPart
+    except ImportError:
+        TextPart = None
+
+from .proactive_engine import ProactiveEngine
+from .schedule_manager import ScheduleManager
+from .storage import ScheduleStorage, _coerce_bool, mask_secret
+
+PLUGIN_NAME = "astrbot_plugin_mindful_mate"
+BANNER_PREFIX = "[实时状态看板 |"
+
+
+@register(
+    PLUGIN_NAME,
+    "夜玄",
+    "心跳日程伴侣：四模块解耦智能课表、日程、每日任务与原生 Jev/Kev-4B 主动陪伴管家",
+    "2.6.0",
+    "https://github.com/731342224/astrbot_plugin_schedule",
+)
+class SchedulePlugin(Star):
+    """AstrBot 智能课表、日程与主动陪伴插件主入口"""
+
+    def __init__(self, context: Context, config: Optional[Dict[str, Any]] = None):
+        super().__init__(context)
+        self.plugin_config: Any = config if config is not None else {}
+
+        data_dir = self._resolve_data_dir()
+        self.storage = ScheduleStorage(data_dir=data_dir)
+        self.manager = ScheduleManager(self.storage)
+
+        init_settings = self.storage.get_runtime_settings(self.plugin_config)
+        self.proactive_engine: Optional[ProactiveEngine] = None
+        if _coerce_bool(init_settings.get("enable_proactive_reminder"), False):
+            self.proactive_engine = self._build_proactive_engine()
+
+        self._register_web_apis()
+        logger.info(
+            f"[{PLUGIN_NAME}] v2.6.0 已初始化 | 数据目录: {self.storage.data_dir} | "
+            f"主动引擎: {'启用' if self.proactive_engine else '关闭'}"
+        )
+
+    def _resolve_data_dir(self) -> Path:
+        try:
+            raw_dir = StarTools.get_data_dir(PLUGIN_NAME)
+            if raw_dir:
+                return Path(raw_dir)
+        except TypeError:
+            try:
+                raw_dir = StarTools.get_data_dir()
+                if raw_dir:
+                    return Path(raw_dir)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+        plugin_dir = Path(__file__).resolve().parent
+        if plugin_dir.parent.name == "plugins":
+            return plugin_dir.parent.parent / "plugin_data" / PLUGIN_NAME
+        return Path("data") / "plugin_data" / PLUGIN_NAME
+
+    def _build_proactive_engine(self) -> ProactiveEngine:
+        return ProactiveEngine(
+            context=self.context,
+            storage=self.storage,
+            manager=self.manager,
+            plugin_config=self.plugin_config,
+        )
+
+    def _is_proactive_running(self) -> bool:
+        return bool(self.proactive_engine and self.proactive_engine.is_running)
+
+    def _get_jev_mode_info(self) -> Dict[str, Any]:
+        engine = self.proactive_engine or self._build_proactive_engine()
+        return engine.get_jev_mode_info()
+
+    def _list_available_providers(self) -> List[Dict[str, Any]]:
+        engine = self.proactive_engine or self._build_proactive_engine()
+        return engine.list_available_decision_sources()
+
+    async def _apply_runtime_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        """更新侧边栏单一配置真源 settings.json，并支持侧边栏热启停主动提醒引擎。"""
+        if "quiet_hours" in updates and updates["quiet_hours"] is not None:
+            updates["quiet_hours"] = self.manager.update_quiet_hours(str(updates["quiet_hours"]))
+
+        self.storage.update_runtime_settings(updates)
+
+        if "enable_proactive_reminder" in updates:
+            want_on = _coerce_bool(updates["enable_proactive_reminder"], False)
+            if want_on:
+                if self.proactive_engine is None:
+                    self.proactive_engine = self._build_proactive_engine()
+                await self.proactive_engine.start()
+            else:
+                if self.proactive_engine is not None:
+                    await self.proactive_engine.stop()
+                    self.proactive_engine = None
+
+        return self._build_settings_snapshot()
+
+    def _build_settings_snapshot(self) -> Dict[str, Any]:
+        st = self.storage.get_runtime_settings(self.plugin_config)
+        raw_key = st.pop("jev_api_key", "")
+        st["has_jev_api_key"] = bool(raw_key)
+        st["jev_api_key_masked"] = mask_secret(raw_key)
+        return st
+
+    async def initialize(self) -> None:
+        if self.proactive_engine is not None:
+            await self.proactive_engine.start()
+
+    async def terminate(self) -> None:
+        if self.proactive_engine is not None:
+            await self.proactive_engine.stop()
+
+    # =========================================================================
+    # 1. 私聊活跃会话追踪与防劫持锁定
+    # =========================================================================
+
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE)
+    async def track_private_session(self, event: AstrMessageEvent):
+        """记录私聊活跃会话；若已锁定目标会话，则仅更新候选列表而绝不覆盖主推送目标。"""
+        try:
+            umo = getattr(event, "unified_msg_origin", "")
+            if not umo:
+                return
+            sender_name = ""
+            if hasattr(event, "get_sender_name") and callable(event.get_sender_name):
+                sender_name = str(event.get_sender_name() or "")
+            platform = ""
+            if hasattr(event, "get_platform_name") and callable(event.get_platform_name):
+                platform = str(event.get_platform_name() or "")
+            self.storage.record_private_activity(umo=umo, sender_name=sender_name, platform=platform)
+        except Exception as e:
+            logger.debug(f"[{PLUGIN_NAME}] 记录私聊活跃状态跳过: {e}")
+
+    # =========================================================================
+    # 2. 原有聊天指令兼容 (/课表, /备忘)
+    # =========================================================================
+
+    @filter.command("课表", alias={"schedule"})
+    async def cmd_schedule(self, event: AstrMessageEvent):
+        """手动查询课表与日程，支持 /课表、/课表 明天、/课表 本周、/课表 全部、/课表 备忘、/课表 绑定、/课表 解绑。"""
+        raw = ""
+        if hasattr(event, "get_message_str") and callable(event.get_message_str):
+            raw = str(event.get_message_str() or "").strip()
+        elif hasattr(event, "message_str"):
+            raw = str(event.message_str or "").strip()
+
+        parts = raw.split(maxsplit=1)
+        arg = parts[1].strip() if len(parts) > 1 else "today"
+
+        if arg in ("绑定", "锁定", "pin"):
+            umo = getattr(event, "unified_msg_origin", "")
+            if not umo:
+                yield event.plain_result("未能获取当前会话标识，请在私聊中使用 /课表 绑定。")
+                return
+            self.storage.pin_session(umo)
+            yield event.plain_result(f"已锁定当前会话为主动提醒与陪伴推送目标：\n{umo}")
+            return
+
+        if arg in ("解绑", "解锁", "unpin"):
+            self.storage.unpin_session()
+            yield event.plain_result("已解除目标会话锁定，恢复自动跟随最近一次私聊。")
+            return
+
+        try:
+            result = self.manager.format_schedule_query(arg or "today")
+        except Exception as e:
+            result = f"查询课表失败：{e}"
+        yield event.plain_result(result)
+
+    @filter.command("备忘", alias={"memo"})
+    async def cmd_memo(self, event: AstrMessageEvent):
+        """快捷查看或记一条备忘：/备忘 查看 或 /备忘 买牛奶。"""
+        raw = ""
+        if hasattr(event, "get_message_str") and callable(event.get_message_str):
+            raw = str(event.get_message_str() or "").strip()
+        elif hasattr(event, "message_str"):
+            raw = str(event.message_str or "").strip()
+
+        parts = raw.split(maxsplit=1)
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        if not arg or arg in ("查看", "列表", "list"):
+            yield event.plain_result(self.manager.format_schedule_query("memos"))
+            return
+        try:
+            memo = self.manager.add_memo(arg)
+            yield event.plain_result(f"已记入备忘：{memo.content}（ID:{memo.id}）")
+        except Exception as e:
+            yield event.plain_result(f"记录备忘失败：{e}")
+
+    # =========================================================================
+    # 3. 单一聚合 @llm_tool（支持主动顺手记录课程、日程与备忘）
+    # =========================================================================
+
+    @llm_tool(name="manage_courses_and_schedules")
+    async def manage_courses_and_schedules(
+        self,
+        event: AstrMessageEvent,
+        action: str = "list_all",
+        target: str = "",
+        date_str: str = "today",
+        day_of_week: str = "",
+        start_time: str = "",
+        end_time: str = "",
+        start_period: int = 0,
+        end_period: int = 0,
+        weeks: str = "",
+        location: str = "",
+        teacher: str = "",
+        note: str = "",
+        enable_remind: Optional[bool] = None,
+        advance_min: Optional[int] = None,
+        quiet_hours: str = "",
+        profile_name: str = "",
+        settings_json: str = "",
+    ) -> str:
+        """统一管理固定课表、单次日程、每日任务打卡、随手备忘录、单课提醒开关与提醒设置。
+        当用户在聊天中自然提到具体的课程安排、即将到来的单次行程（如“明天下午两点去拔牙/开会/约饭”）、每天要坚持的习惯/任务（如“每天晚上九点提醒我吃维生素”或“我今天背完单词了”）、临时停课或待办事项，或要求调整免打扰、上课期间是否暂停搭话、闹钟总开关等偏好时，即使未显式说“帮我记一下”，也应主动调用本工具处理（配置唯一存于 settings.json，切勿手工修改 state.json）。
+
+        Args:
+            action(string): 操作类型。可选值："list_all"（查看全周课表、待办日程、每日任务与备忘总表）、"query_day"（查询指定日期日程，配合 date_str 使用；传 "daily" 可查今日每日任务）、"toggle_course_remind"（按课程名称/简称或 ID 开关单门课提醒或调整提前分钟数）、"add_course"（新增固定课程）、"delete_course"（删除固定课程）、"add_schedule"（新增单次定时日程）、"update_schedule"（更新单次日程、标记完成或开关提醒）、"delete_schedule"（删除单次日程或停课记录）、"cancel_course"（标记某门课当日停课）、"add_memo"（记一条无钟点备忘）、"complete_memo"（将备忘标记为完成）、"delete_memo"（删除备忘）、"add_daily_task"（新增每日重复任务/习惯；传 start_time 且 enable_remind=true 为准点必达闹钟，否则为弹性关心）、"complete_daily_task"（打卡完成今日每日任务）、"update_daily_task"（修改每日任务时间或开关）、"delete_daily_task"（删除每日任务）、"update_quiet_hours"（修改免打扰时段，如 "00:30-08:00, 12:30-14:00"）、"update_settings"（查看或修改常用提醒设置：不传 settings_json 为查看；传入 JSON 可改 quiet_hours、pause_jev_during_busy、enable_course_reminders、enable_schedule_reminders、enable_daily_task_reminders、default_course_advance_min、default_schedule_advance_min、mute_hard_reminders_in_quiet、enable_proactive_reminder、enable_jev_sentinel、chat_cooldown_hours，修改后实时热生效）、"switch_profile"（切换课表档案）、"create_profile"（新建课表档案）。
+            target(string): 目标名称、内容或 ID（课程名、日程标题、备忘内容、课表名或对应 ID）。
+            date_str(string): 日期参数，支持 "today"、"tomorrow"、"day_after_tomorrow"、"this_week"、"next_week"、"YYYY-MM-DD" 等。
+            day_of_week(string): 星期几（如 "1"~"7" 或 "周一"~"周日"，仅 add_course 使用）。
+            start_time(string): 开始时间（24 小时制 "HH:MM"，如 "14:30"）。
+            end_time(string): 结束时间（24 小时制 "HH:MM"，如 "16:00"）。
+            start_period(number): 起始节次（如 1，可选）。
+            end_period(number): 结束节次（如 2，可选）。
+            weeks(string): 上课周次表达式（如 "1-16"、"1-15单"、"2-16双"，可选）。
+            location(string): 教室或活动地点（可选）。
+            teacher(string): 任课教师（可选）。
+            note(string): 备注信息或用户提及的感受/细节（可选，如 "有点紧张"、"带身份证"）。
+            enable_remind(boolean): 是否开启准点闹钟提醒（true/false；仅需知晓而不响闹钟可传 false）。
+            advance_min(number): 提前提醒分钟数（如 15、30、60）。
+            quiet_hours(string): 免打扰时间段字符串（如 "00:30-08:00, 12:30-14:00"）。
+            profile_name(string): 可选指定课表档案名称。
+            settings_json(string): 仅 action="update_settings" 时使用，JSON 对象字符串，如 '{"pause_jev_during_busy": false, "enable_course_reminders": true, "quiet_hours": "23:45-07:00"}'。
+        """
+        try:
+            result = self.manager.handle_llm_action(
+                action=action,
+                target=target,
+                date_str=date_str,
+                day_of_week=day_of_week,
+                start_time=start_time,
+                end_time=end_time,
+                start_period=start_period,
+                end_period=end_period,
+                weeks=weeks,
+                location=location,
+                teacher=teacher,
+                note=note,
+                enable_remind=enable_remind,
+                advance_min=advance_min,
+                quiet_hours=quiet_hours,
+                profile_name=profile_name,
+                settings_json=settings_json,
+            )
+            if str(action or "").strip().lower() in ("update_quiet_hours", "update_settings"):
+                rt = self.storage.get_runtime_settings(self.plugin_config)
+                await self._apply_runtime_settings(rt)
+            return result
+        except Exception as e:
+            logger.error(f"[{PLUGIN_NAME}] manage_courses_and_schedules 执行异常: {e}")
+            return f"课表/日程操作失败：{e}"
+
+    # =========================================================================
+    # 4. 前缀缓存 & 全模型安全的无感状态看板 (on_llm_request)
+    # =========================================================================
+
+    @filter.on_llm_request()
+    async def inject_context_banner(self, event: AstrMessageEvent, req: ProviderRequest):
+        """
+        仅作为临时片段附着在当前用户消息上（extra_user_content_parts + mark_as_temp），
+        绝不改写 system_prompt 与 tools 前缀，且避免在历史中间插入 role=system 引发 Claude/Gemini 400。
+        """
+        if not self.storage.get_runtime_settings(self.plugin_config).get("enable_context_banner", True):
+            return
+
+        try:
+            banner = self.manager.build_context_banner()
+            if not banner:
+                return
+
+            if (
+                hasattr(req, "extra_user_content_parts")
+                and isinstance(req.extra_user_content_parts, list)
+                and TextPart is not None
+            ):
+                part = TextPart(text=banner)
+                if hasattr(part, "mark_as_temp") and callable(part.mark_as_temp):
+                    part.mark_as_temp()
+                elif hasattr(part, "make_as_temp") and callable(part.make_as_temp):
+                    part.make_as_temp()
+                req.extra_user_content_parts.append(part)
+                return
+
+            # 兜底：当运行环境未提供 extra_user_content_parts 时，浅拷贝拼接到最后一条 user 消息前
+            contexts = getattr(req, "contexts", None)
+            if isinstance(contexts, list) and contexts:
+                new_contexts: List[Dict[str, Any]] = []
+                for msg in contexts:
+                    if (
+                        isinstance(msg, dict)
+                        and msg.get("role") == "system"
+                        and str(msg.get("content", "")).startswith(BANNER_PREFIX)
+                    ):
+                        continue
+                    new_contexts.append(dict(msg) if isinstance(msg, dict) else msg)
+                banner_msg = {"role": "user", "content": banner}
+                if new_contexts and isinstance(new_contexts[-1], dict) and new_contexts[-1].get("role") == "user":
+                    new_contexts.insert(len(new_contexts) - 1, banner_msg)
+                else:
+                    new_contexts.append(banner_msg)
+                req.contexts = new_contexts
+        except Exception as e:
+            logger.debug(f"[{PLUGIN_NAME}] 状态看板注入跳过: {e}")
+
+    # =========================================================================
+    # 5. 统一侧边栏 WebUI 后端 API 路由
+    # =========================================================================
+
+    async def _parse_request_json(self) -> Dict[str, Any]:
+        try:
+            if hasattr(request, "json") and callable(request.json):
+                try:
+                    data = await request.json(default={})
+                except TypeError:
+                    data = await request.json()
+                return data if isinstance(data, dict) else {}
+            if hasattr(request, "get_json") and callable(request.get_json):
+                data = await request.get_json()
+                return data if isinstance(data, dict) else {}
+        except Exception as e:
+            logger.warning(f"[{PLUGIN_NAME}] 解析请求 JSON 失败: {e}")
+        return {}
+
+    def _register_web_apis(self) -> None:
+        if not hasattr(self.context, "register_web_api"):
+            return
+        routes = [
+            (f"/{PLUGIN_NAME}/overview", self.api_overview, ["GET"], "获取学期配置、课程、今日时间轴、备忘与引擎状态"),
+            (f"/{PLUGIN_NAME}/day", self.api_day_overview, ["GET"], "获取指定日期的课程与日程时间轴"),
+            (f"/{PLUGIN_NAME}/day/mute", self.api_day_mute, ["POST"], "一键静音或恢复指定日期全部闹钟"),
+            (f"/{PLUGIN_NAME}/config/save", self.api_config_save, ["POST"], "保存学期与作息设置"),
+            (f"/{PLUGIN_NAME}/import", self.api_import, ["POST"], "导入 .ics 或 .json 课表"),
+            (f"/{PLUGIN_NAME}/export", self.api_export, ["GET", "POST"], "导出当前课表为 .ics 或 .json 文件"),
+            (f"/{PLUGIN_NAME}/course/save", self.api_course_save, ["POST"], "新增或编辑固定课程"),
+            (f"/{PLUGIN_NAME}/course/toggle", self.api_course_toggle, ["POST"], "切换单门课程提醒开关与提前分钟数"),
+            (f"/{PLUGIN_NAME}/course/delete", self.api_course_delete, ["POST"], "删除固定课程"),
+            (f"/{PLUGIN_NAME}/events", self.api_events_list, ["GET"], "获取所有单次日程与停课记录"),
+            (f"/{PLUGIN_NAME}/events/save", self.api_events_save, ["POST"], "新增、编辑或删除单次日程与停课"),
+            (f"/{PLUGIN_NAME}/schedule/toggle", self.api_schedule_toggle, ["POST"], "切换单次日程提醒开关、提前分钟数或完成状态"),
+            (f"/{PLUGIN_NAME}/memos", self.api_memos_manage, ["GET", "POST"], "管理随手备忘录"),
+            (f"/{PLUGIN_NAME}/daily_tasks", self.api_daily_tasks_manage, ["GET", "POST"], "管理每日任务与打卡"),
+            (f"/{PLUGIN_NAME}/profiles", self.api_profiles_manage, ["GET", "POST"], "管理与切换多份课表档案"),
+            (f"/{PLUGIN_NAME}/proactive/settings", self.api_proactive_settings, ["GET", "POST"], "获取或修改主动陪伴策略与锁定会话"),
+            (f"/{PLUGIN_NAME}/proactive/test_wakeup", self.api_proactive_test_wakeup, ["POST"], "一键测试跨平台完整人设唤醒"),
+            (f"/{PLUGIN_NAME}/proactive/test_judge", self.api_proactive_test_judge, ["POST"], "立即测试一次判断模型 (Jev/Kev-4B) 打分"),
+        ]
+        for path, handler, methods, desc in routes:
+            try:
+                self.context.register_web_api(path, handler, methods, desc)
+            except Exception as e:
+                logger.error(f"[{PLUGIN_NAME}] 注册 Web API 路由失败 ({path}): {e}")
+
+    def _serialize_courses(self, courses: Optional[List[Any]] = None) -> List[Dict[str, Any]]:
+        rt = self.storage.get_runtime_settings(self.plugin_config)
+        def_adv = rt.get("default_course_advance_min", 30)
+        items = self.storage.load_courses() if courses is None else courses
+        return [self.storage.serialize_course_view(c, default_min=def_adv) for c in items]
+
+    def _serialize_events(self, events: Optional[List[Any]] = None) -> List[Dict[str, Any]]:
+        rt = self.storage.get_runtime_settings(self.plugin_config)
+        def_adv = rt.get("default_schedule_advance_min", 30)
+        items = self.storage.load_events() if events is None else events
+        return [self.storage.serialize_event_view(e, default_min=def_adv) for e in items]
+
+    def _build_advance_sync_stats(self) -> Dict[str, int]:
+        today_str = self.manager.resolve_date_str("today").strftime("%Y-%m-%d")
+        courses = self.storage.load_courses()
+        events = self.storage.load_events()
+        custom_course_count = sum(1 for c in courses if getattr(c, "custom_advance", False))
+        day_course_adv_override_count = self.storage.count_day_advance_overrides(from_date_str=today_str)
+        custom_schedule_count = sum(
+            1
+            for e in events
+            if getattr(e, "type", "custom_event") == "custom_event" and getattr(e, "custom_advance", False)
+        )
+        return {
+            "custom_course_count": custom_course_count,
+            "day_course_adv_override_count": day_course_adv_override_count,
+            "course_unfollowed_count": custom_course_count + day_course_adv_override_count,
+            "custom_schedule_count": custom_schedule_count,
+        }
+
+    async def api_overview(self):
+        try:
+            config = self.storage.load_config()
+            current_week = self.manager.calculate_teaching_week(self.manager.resolve_date_str("today"), config)
+            return json_response(
+                {
+                    "status": "ok",
+                    "active_profile_id": self.storage.get_active_profile_id(),
+                    "profiles": self.storage.list_profiles(),
+                    "config": config.to_dict(),
+                    "courses": self._serialize_courses(),
+                    "current_week": current_week,
+                    "today_overview": self.manager.get_today_overview(),
+                    "memos": [m.to_dict() for m in self.storage.load_memos()],
+                    "daily_tasks": self.manager.list_daily_tasks(include_disabled=True),
+                    "settings": self._build_settings_snapshot(),
+                    "advance_sync": self._build_advance_sync_stats(),
+                    "session_state": self.storage.get_session_state(),
+                    "proactive_running": self._is_proactive_running(),
+                    "jev_mode": self._get_jev_mode_info(),
+                    "available_providers": self._list_available_providers(),
+                }
+            )
+        except Exception as e:
+            return error_response(str(e), status=500)
+
+    async def api_day_overview(self):
+        try:
+            date_q = "today"
+            if hasattr(request, "query") and request.query:
+                date_q = str(request.query.get("date", "today") or "today")
+            return json_response({"status": "ok", "day_overview": self.manager.get_day_overview(date_str=date_q)})
+        except Exception as e:
+            return error_response(str(e), status=400)
+
+    async def api_day_mute(self):
+        try:
+            body = await self._parse_request_json()
+            date_q = str(body.get("date") or "today").strip()
+            target_d_str = self.manager.resolve_date_str(date_q).strftime("%Y-%m-%d")
+            muted = bool(body.get("muted", True))
+            today_str = self.manager.resolve_date_str("today").strftime("%Y-%m-%d")
+            if bool(body.get("reset_overrides")):
+                self.storage.clear_day_course_overrides(target_d_str)
+            self.storage.set_date_muted(target_d_str, muted=muted, today_str=today_str)
+            return json_response(
+                {
+                    "status": "ok",
+                    "muted": muted,
+                    "date": target_d_str,
+                    "message": f"已一键静音 {target_d_str} 全部闹钟（不影响其他日期和课表）"
+                    if muted
+                    else f"已恢复 {target_d_str} 的提醒闹钟",
+                    "day_overview": self.manager.get_day_overview(date_str=target_d_str),
+                    "today_overview": self.manager.get_today_overview(),
+                    "advance_sync": self._build_advance_sync_stats(),
+                }
+            )
+        except Exception as e:
+            return error_response(str(e), status=400)
+
+    async def api_course_toggle(self):
+        try:
+            body = await self._parse_request_json()
+            scope = str(body.get("scope", "course")).strip().lower()
+            enable_remind = body.get("remind") if "remind" in body else None
+            advance_min = body.get("advance_min") if "advance_min" in body else None
+            reset_advance = bool(body.get("reset_advance", False))
+
+            if scope == "all_courses":
+                cnt = self.manager.batch_update_courses_remind(
+                    enable_remind=enable_remind,
+                    advance_min=advance_min,
+                    reset_advance=reset_advance,
+                )
+                resp_payload: Dict[str, Any] = {
+                    "status": "ok",
+                    "scope": "all_courses",
+                    "updated_count": cnt,
+                    "message": f"已将全部 {cnt} 个课程时段（含今日临时提前时间）恢复为跟随全局默认，今日单独开关已保留"
+                    if reset_advance
+                    else f"已批量更新全部 {cnt} 个课程时段的提醒设置",
+                    "courses": self._serialize_courses(),
+                    "today_overview": self.manager.get_today_overview(),
+                    "advance_sync": self._build_advance_sync_stats(),
+                }
+                date_q = str(body.get("date") or "").strip()
+                if date_q:
+                    resp_payload["day_overview"] = self.manager.get_day_overview(date_str=date_q)
+                return json_response(resp_payload)
+
+            target = str(body.get("id") or body.get("name") or "").strip()
+            if not target:
+                return error_response("缺少课程 id 或 name", status=400)
+
+            if scope == "day":
+                date_q = str(body.get("date") or "today").strip()
+                resolved_d = self.manager.resolve_date_str(date_q).strftime("%Y-%m-%d")
+                if bool(body.get("clear_override", False)):
+                    cleared = self.manager.clear_day_course_override(date_str=resolved_d, course_id=target)
+                    return json_response(
+                        {
+                            "status": "ok",
+                            "scope": "day",
+                            "date": resolved_d,
+                            "cleared": cleared,
+                            "message": f"已撤回 {resolved_d} 这节课的临时修改，恢复跟随课表",
+                            "day_overview": self.manager.get_day_overview(date_str=resolved_d),
+                            "today_overview": self.manager.get_today_overview(),
+                            "advance_sync": self._build_advance_sync_stats(),
+                        }
+                    )
+                ov = self.manager.toggle_day_course_remind(
+                    date_str=resolved_d,
+                    course_id=target,
+                    enable_remind=enable_remind,
+                    advance_min=advance_min,
+                )
+                return json_response(
+                    {
+                        "status": "ok",
+                        "scope": "day",
+                        "date": resolved_d,
+                        "override": ov,
+                        "message": "已仅今日单独开启这节课提醒（不受课表总开关关闭影响）"
+                        if ov.get("bypass_module")
+                        else f"已仅修改 {resolved_d} 当天这节课的提醒（不改动课表本体）",
+                        "day_overview": self.manager.get_day_overview(date_str=resolved_d),
+                        "today_overview": self.manager.get_today_overview(),
+                        "advance_sync": self._build_advance_sync_stats(),
+                    }
+                )
+
+            updated = self.manager.toggle_course_remind(
+                target_name=target,
+                enable_remind=enable_remind,
+                advance_min=advance_min,
+                reset_advance=reset_advance,
+            )
+            rt = self.storage.get_runtime_settings(self.plugin_config)
+            def_adv = rt.get("default_course_advance_min", 30)
+            return json_response(
+                {
+                    "status": "ok",
+                    "scope": "course",
+                    "message": "已恢复跟随全局默认提前时间" if reset_advance else "已更新课表默认提醒设置",
+                    "updated_courses": [self.storage.serialize_course_view(c, def_adv) for c in updated],
+                    "courses": self._serialize_courses(),
+                    "today_overview": self.manager.get_today_overview(),
+                    "advance_sync": self._build_advance_sync_stats(),
+                }
+            )
+        except Exception as e:
+            return error_response(str(e), status=400)
+
+    async def api_schedule_toggle(self):
+        try:
+            body = await self._parse_request_json()
+            scope = str(body.get("scope", "schedule")).strip().lower()
+            reset_advance = bool(body.get("reset_advance", False))
+
+            if scope == "all_schedules":
+                cnt = self.manager.batch_reset_schedules_advance()
+                return json_response(
+                    {
+                        "status": "ok",
+                        "scope": "all_schedules",
+                        "updated_count": cnt,
+                        "message": f"已将全部 {cnt} 条单次日程恢复为跟随全局默认",
+                        "events": self._serialize_events(),
+                        "today_overview": self.manager.get_today_overview(),
+                        "advance_sync": self._build_advance_sync_stats(),
+                    }
+                )
+
+            target = str(body.get("id") or body.get("title") or "").strip()
+            if not target:
+                return error_response("缺少日程 id 或 title", status=400)
+
+            if scope == "day":
+                date_q = str(body.get("date") or "today").strip()
+                resolved_d = self.manager.resolve_date_str(date_q).strftime("%Y-%m-%d")
+                if bool(body.get("clear_override", False)):
+                    cleared = self.manager.clear_day_course_override(date_str=resolved_d, course_id=target)
+                    return json_response(
+                        {
+                            "status": "ok",
+                            "scope": "day",
+                            "date": resolved_d,
+                            "cleared": cleared,
+                            "message": f"已撤回 {resolved_d} 该日程的今日临时修改，恢复跟随总开关",
+                            "day_overview": self.manager.get_day_overview(date_str=resolved_d),
+                            "today_overview": self.manager.get_today_overview(),
+                            "advance_sync": self._build_advance_sync_stats(),
+                        }
+                    )
+                ov = self.manager.toggle_day_schedule_remind(
+                    date_str=resolved_d,
+                    event_id=target,
+                    enable_remind=body.get("remind") if "remind" in body else None,
+                    advance_min=body.get("advance_min") if "advance_min" in body else None,
+                )
+                return json_response(
+                    {
+                        "status": "ok",
+                        "scope": "day",
+                        "date": resolved_d,
+                        "override": ov,
+                        "message": "已单独开启今日该日程提醒（不受日程总开关关闭影响）"
+                        if ov.get("bypass_module")
+                        else f"已更新 {resolved_d} 该日程今日提醒状态",
+                        "day_overview": self.manager.get_day_overview(date_str=resolved_d),
+                        "today_overview": self.manager.get_today_overview(),
+                        "advance_sync": self._build_advance_sync_stats(),
+                    }
+                )
+
+            evt = self.manager.update_schedule(
+                target=target,
+                remind=body.get("remind") if "remind" in body else None,
+                advance_min=body.get("advance_min") if "advance_min" in body else None,
+                done=body.get("done") if "done" in body else None,
+                reset_advance=reset_advance,
+            )
+            rt = self.storage.get_runtime_settings(self.plugin_config)
+            def_adv = rt.get("default_schedule_advance_min", 30)
+            return json_response(
+                {
+                    "status": "ok",
+                    "message": "已恢复跟随全局默认提前时间" if reset_advance else "日程状态已更新",
+                    "event": self.storage.serialize_event_view(evt, def_adv),
+                    "events": self._serialize_events(),
+                    "today_overview": self.manager.get_today_overview(),
+                    "advance_sync": self._build_advance_sync_stats(),
+                }
+            )
+        except Exception as e:
+            return error_response(str(e), status=400)
+
+    async def api_memos_manage(self):
+        try:
+            if getattr(request, "method", "POST") == "GET":
+                return json_response(
+                    {
+                        "status": "ok",
+                        "memos": [m.to_dict() for m in self.storage.load_memos()],
+                        "today_overview": self.manager.get_today_overview(),
+                    }
+                )
+            body = await self._parse_request_json()
+            action = str(body.get("action", "add")).strip().lower()
+            if action == "add":
+                memo = self.manager.add_memo(str(body.get("content", "")))
+                msg = "已添加备忘"
+            elif action in ("toggle", "complete"):
+                memo = self.manager.complete_memo(
+                    target=str(body.get("id") or body.get("content") or ""),
+                    done=bool(body.get("done", True)),
+                )
+                msg = "已更新备忘状态"
+            elif action == "delete":
+                removed = self.manager.delete_memo(str(body.get("id") or body.get("content") or ""))
+                memo = removed[0] if removed else None
+                msg = "备忘已删除"
+            else:
+                return error_response(f"不支持的备忘操作: {action}", status=400)
+
+            return json_response(
+                {
+                    "status": "ok",
+                    "message": msg,
+                    "memo": memo.to_dict() if memo else None,
+                    "memos": [m.to_dict() for m in self.storage.load_memos()],
+                    "today_overview": self.manager.get_today_overview(),
+                }
+            )
+        except Exception as e:
+            return error_response(str(e), status=400)
+
+    async def api_daily_tasks_manage(self):
+        try:
+            if getattr(request, "method", "POST") == "GET":
+                return json_response(
+                    {
+                        "status": "ok",
+                        "daily_tasks": self.manager.list_daily_tasks(include_disabled=True),
+                        "today_overview": self.manager.get_today_overview(),
+                    }
+                )
+            body = await self._parse_request_json()
+            action = str(body.get("action", "add")).strip().lower()
+            target = str(body.get("id") or body.get("title") or "").strip()
+
+            if action == "add":
+                task = self.manager.add_daily_task(
+                    title=str(body.get("title", "")),
+                    time_str=str(body.get("time", "")),
+                    remind=bool(body.get("remind", False)),
+                    advance_min=int(body.get("advance_min", 15) if body.get("advance_min") is not None else 15),
+                    note=str(body.get("note", "")),
+                )
+                msg = f"已添加每日任务《{task.title}》"
+            elif action in ("toggle_done", "complete"):
+                task = self.manager.complete_daily_task(
+                    target=target,
+                    done=bool(body.get("done", True)),
+                    date_str=str(body.get("date") or "today"),
+                )
+                msg = "已更新每日任务打卡状态"
+            elif action in ("update", "toggle_remind"):
+                task = self.manager.update_daily_task(
+                    target=target,
+                    title=body.get("title") if body.get("id") and "title" in body else None,
+                    time_str=body.get("time") if "time" in body else None,
+                    remind=body.get("remind") if "remind" in body else None,
+                    advance_min=body.get("advance_min") if "advance_min" in body else None,
+                    note=body.get("note") if "note" in body else None,
+                    enabled=body.get("enabled") if "enabled" in body else None,
+                )
+                msg = "每日任务设置已更新"
+            elif action == "delete":
+                removed = self.manager.delete_daily_task(target=target)
+                task = removed[0] if removed else None
+                msg = "每日任务已删除"
+            else:
+                return error_response(f"不支持的每日任务操作: {action}", status=400)
+
+            return json_response(
+                {
+                    "status": "ok",
+                    "message": msg,
+                    "task": task.to_dict() if task else None,
+                    "daily_tasks": self.manager.list_daily_tasks(include_disabled=True),
+                    "today_overview": self.manager.get_today_overview(),
+                }
+            )
+        except Exception as e:
+            return error_response(str(e), status=400)
+
+    async def api_proactive_settings(self):
+        try:
+            if getattr(request, "method", "POST") == "GET":
+                return json_response(
+                    {
+                        "status": "ok",
+                        "settings": self._build_settings_snapshot(),
+                        "advance_sync": self._build_advance_sync_stats(),
+                        "session_state": self.storage.get_session_state(),
+                        "proactive_running": self._is_proactive_running(),
+                        "jev_mode": self._get_jev_mode_info(),
+                        "available_providers": self._list_available_providers(),
+                    }
+                )
+
+            body = await self._parse_request_json()
+            action = str(body.get("action", "save")).strip().lower()
+            if action == "pin_session":
+                umo = str(body.get("umo") or self.storage.get_target_umo()).strip()
+                if not umo:
+                    return error_response("暂无可锁定的私聊会话，请先给机器人发送一条私聊消息。", status=400)
+                self.storage.pin_session(umo)
+                msg = "已锁定目标私聊会话"
+            elif action == "unpin_session":
+                self.storage.unpin_session()
+                msg = "已解除目标会话锁定"
+            elif action == "rescan":
+                msg = "已重新扫描可用判断模型与提供商"
+            else:
+                updates: Dict[str, Any] = {}
+                for key in (
+                    "enable_context_banner",
+                    "enable_proactive_reminder",
+                    "enable_course_reminders",
+                    "enable_schedule_reminders",
+                    "enable_daily_task_reminders",
+                    "default_course_advance_min",
+                    "default_schedule_advance_min",
+                    "quiet_hours",
+                    "mute_hard_reminders_in_quiet",
+                    "pause_jev_during_busy",
+                    "enable_jev_sentinel",
+                    "jev_provider_id",
+                    "jev_protocol",
+                    "jev_threshold",
+                    "jev_fallback_to_main_llm",
+                    "jev_api_base",
+                    "jev_model",
+                    "jev_check_interval_min",
+                    "chat_cooldown_hours",
+                ):
+                    if key in body:
+                        updates[key] = body[key]
+                if bool(body.get("clear_jev_api_key")):
+                    updates["jev_api_key"] = ""
+                elif "jev_api_key" in body:
+                    new_key = str(body.get("jev_api_key") or "").strip()
+                    if new_key and "****" not in new_key:
+                        updates["jev_api_key"] = new_key
+                await self._apply_runtime_settings(updates)
+                msg = "主动陪伴与判断模型策略已保存"
+
+            return json_response(
+                {
+                    "status": "ok",
+                    "message": msg,
+                    "settings": self._build_settings_snapshot(),
+                    "advance_sync": self._build_advance_sync_stats(),
+                    "session_state": self.storage.get_session_state(),
+                    "proactive_running": self._is_proactive_running(),
+                    "jev_mode": self._get_jev_mode_info(),
+                    "available_providers": self._list_available_providers(),
+                    "courses": self._serialize_courses(),
+                    "events": self._serialize_events(),
+                    "today_overview": self.manager.get_today_overview(),
+                }
+            )
+        except Exception as e:
+            return error_response(str(e), status=400)
+
+    async def api_proactive_test_wakeup(self):
+        try:
+            body = await self._parse_request_json()
+            engine = self.proactive_engine or self._build_proactive_engine()
+            res = await engine.trigger_test_wakeup(custom_note=str(body.get("note", "")))
+            if not res.get("ok"):
+                return error_response(res.get("message", "测试唤醒失败"), status=400)
+            return json_response({"status": "ok", **res})
+        except Exception as e:
+            return error_response(str(e), status=500)
+
+    async def api_proactive_test_judge(self):
+        try:
+            engine = self.proactive_engine or self._build_proactive_engine()
+            res = await engine.test_jev_decision()
+            if not res.get("ok"):
+                return error_response(res.get("message", "判别模型测试失败"), status=400)
+            return json_response({"status": "ok", **res})
+        except Exception as e:
+            return error_response(str(e), status=500)
+
+    async def api_profiles_manage(self):
+        try:
+            if getattr(request, "method", "POST") == "GET":
+                return json_response(
+                    {
+                        "status": "ok",
+                        "active_profile_id": self.storage.get_active_profile_id(),
+                        "profiles": self.storage.list_profiles(),
+                    }
+                )
+            body = await self._parse_request_json()
+            action = str(body.get("action", "switch")).strip().lower()
+            target_id = str(body.get("id", "")).strip()
+            name = str(body.get("name", "")).strip()
+
+            if action == "switch":
+                if not target_id and not name:
+                    return error_response("缺少要切换的课表 id 或 name", status=400)
+                info = self.storage.switch_profile(target_id or name)
+                msg = f"已切换到课表：《{info['name']}》"
+            elif action == "create":
+                if not name:
+                    return error_response("新建课表名称不能为空", status=400)
+                info = self.storage.create_profile(
+                    name=name,
+                    semester_name=str(body.get("semester_name") or name).strip(),
+                    start_date=str(body.get("start_date") or "").strip(),
+                    total_weeks=int(body.get("total_weeks") or 20),
+                    copy_from_current=bool(body.get("copy_from_current", False)),
+                    switch_to_new=True,
+                )
+                msg = f"已新建并切换到课表：《{info['name']}》"
+            elif action == "rename":
+                if not target_id or not name:
+                    return error_response("重命名课表需要提供 id 与新的 name", status=400)
+                info = self.storage.rename_profile(target_id, name)
+                msg = f"已重命名课表为：《{info['name']}》"
+            elif action == "delete":
+                if not target_id:
+                    return error_response("删除课表缺少 id 参数", status=400)
+                self.storage.delete_profile(target_id)
+                msg = "已删除该课表"
+            else:
+                return error_response(f"不支持的课表管理操作: {action}", status=400)
+
+            config = self.storage.load_config()
+            current_week = self.manager.calculate_teaching_week(self.manager.resolve_date_str("today"), config)
+            return json_response(
+                {
+                    "status": "ok",
+                    "message": msg,
+                    "active_profile_id": self.storage.get_active_profile_id(),
+                    "profiles": self.storage.list_profiles(),
+                    "config": config.to_dict(),
+                    "courses": self._serialize_courses(),
+                    "events": self._serialize_events(),
+                    "current_week": current_week,
+                    "today_overview": self.manager.get_today_overview(),
+                    "advance_sync": self._build_advance_sync_stats(),
+                }
+            )
+        except Exception as e:
+            return error_response(str(e), status=400)
+
+    async def api_config_save(self):
+        try:
+            body = await self._parse_request_json()
+            updated = self.storage.update_config(body)
+            if "enable_reminder" in body:
+                await self._apply_runtime_settings({"enable_proactive_reminder": bool(body["enable_reminder"])})
+            current_week = self.manager.calculate_teaching_week(self.manager.resolve_date_str("today"), updated)
+            return json_response(
+                {
+                    "status": "ok",
+                    "message": "学期与作息配置已保存",
+                    "config": updated.to_dict(),
+                    "current_week": current_week,
+                    "today_overview": self.manager.get_today_overview(),
+                    "proactive_running": self._is_proactive_running(),
+                    "settings": self._build_settings_snapshot(),
+                }
+            )
+        except Exception as e:
+            return error_response(str(e), status=400)
+
+    async def api_import(self):
+        try:
+            body = await self._parse_request_json()
+            file_type = str(body.get("file_type", "")).strip().lower().lstrip(".")
+            content = str(body.get("content", ""))
+            mode = str(body.get("mode", "overwrite")).strip().lower()
+            if mode not in ("overwrite", "merge"):
+                mode = "overwrite"
+            if not content.strip():
+                return error_response("导入的文件内容为空", status=400)
+
+            config = self.storage.load_config()
+            if file_type == "ics":
+                parsed_courses = self.manager.parse_ics_content(content, config)
+            elif file_type == "json":
+                parsed_courses, extracted_cfg = self.manager.parse_json_content(content)
+                if extracted_cfg:
+                    config = self.storage.update_config(extracted_cfg)
+            else:
+                return error_response(f"不支持的文件类型: {file_type}", status=400)
+
+            final_courses = self.storage.import_courses(parsed_courses, mode=mode)
+            return json_response(
+                {
+                    "status": "ok",
+                    "message": f"成功解析 {len(parsed_courses)} 门课程（模式：{mode}）",
+                    "imported_count": len(parsed_courses),
+                    "total_count": len(final_courses),
+                    "courses": self._serialize_courses(final_courses),
+                    "config": config.to_dict(),
+                    "today_overview": self.manager.get_today_overview(),
+                    "advance_sync": self._build_advance_sync_stats(),
+                }
+            )
+        except Exception as e:
+            return error_response(f"导入失败：{e}", status=400)
+
+    async def api_export(self):
+        try:
+            body = {}
+            if getattr(request, "method", "POST") == "POST":
+                body = await self._parse_request_json()
+            elif hasattr(request, "query"):
+                body = {
+                    "file_type": request.query.get("file_type", "ics"),
+                    "profile_id": request.query.get("profile_id", ""),
+                }
+
+            file_type = str(body.get("file_type", "ics")).strip().lower()
+            profile_id = str(body.get("profile_id", "")).strip() or None
+            include_events = bool(body.get("include_events", True))
+
+            pid = self.storage.resolve_profile_id(profile_id)
+            config = self.storage.load_config(profile_id=pid)
+            courses = self.storage.load_courses(profile_id=pid)
+            events = self.storage.load_events(profile_id=pid) if include_events else []
+            safe_name = config.semester_name.replace(" ", "_").replace("/", "-") or "schedule"
+
+            if file_type == "ics":
+                content = self.manager.export_ics_content(
+                    config=config, courses=courses, events=events, include_events=include_events
+                )
+                filename = f"{safe_name}.ics"
+                mime = "text/calendar;charset=utf-8"
+            elif file_type == "json_courses":
+                content = self.manager.export_json_content(config=config, courses=courses, courses_only=True)
+                filename = f"{safe_name}_courses.json"
+                mime = "application/json;charset=utf-8"
+            else:
+                content = self.manager.export_json_content(
+                    config=config, courses=courses, events=events, courses_only=False
+                )
+                filename = f"{safe_name}_backup.json"
+                mime = "application/json;charset=utf-8"
+
+            return json_response(
+                {
+                    "status": "ok",
+                    "filename": filename,
+                    "mime": mime,
+                    "content": content,
+                    "course_count": len(courses),
+                }
+            )
+        except Exception as e:
+            return error_response(f"导出失败：{e}", status=400)
+
+    async def api_course_save(self):
+        try:
+            body = await self._parse_request_json()
+            course_payload = dict(body.get("course") if isinstance(body.get("course"), dict) else body)
+            if not str(course_payload.get("name", "")).strip():
+                return error_response("课程名称不能为空", status=400)
+            rt = self.storage.get_runtime_settings(self.plugin_config)
+            def_adv = int(rt.get("default_course_advance_min", 30))
+            if "custom_advance" not in course_payload:
+                cid = str(course_payload.get("id", "")).strip()
+                existing = next((c for c in self.storage.load_courses() if cid and c.id == cid), None)
+                if existing is not None:
+                    cur_eff = self.storage.effective_course_advance(existing, def_adv)
+                    if "advance_min" in course_payload and course_payload["advance_min"] is not None:
+                        course_payload["custom_advance"] = (
+                            True if int(course_payload["advance_min"]) != cur_eff else bool(existing.custom_advance)
+                        )
+                elif "advance_min" in course_payload and course_payload["advance_min"] is not None:
+                    course_payload["custom_advance"] = int(course_payload["advance_min"]) != def_adv
+
+            saved_course = self.storage.upsert_course(course_payload)
+            return json_response(
+                {
+                    "status": "ok",
+                    "message": f"课程《{saved_course.name}》已保存",
+                    "course": self.storage.serialize_course_view(saved_course, def_adv),
+                    "courses": self._serialize_courses(),
+                    "today_overview": self.manager.get_today_overview(),
+                    "advance_sync": self._build_advance_sync_stats(),
+                }
+            )
+        except Exception as e:
+            return error_response(str(e), status=400)
+
+    async def api_course_delete(self):
+        try:
+            body = await self._parse_request_json()
+            clear_all = bool(body.get("clear_all", False))
+            course_id = str(body.get("id", "")).strip()
+
+            if clear_all or course_id == "__ALL__":
+                removed_count = self.storage.clear_all_courses()
+                return json_response(
+                    {
+                        "status": "ok",
+                        "deleted": True,
+                        "removed_count": removed_count,
+                        "message": f"已清空全部固定课程（共删除 {removed_count} 门课程）",
+                        "courses": [],
+                        "today_overview": self.manager.get_today_overview(),
+                        "advance_sync": self._build_advance_sync_stats(),
+                    }
+                )
+
+            course_ids = body.get("ids")
+            if isinstance(course_ids, list) and course_ids:
+                removed_count = self.storage.delete_courses_by_ids(course_ids)
+                return json_response(
+                    {
+                        "status": "ok",
+                        "deleted": removed_count > 0,
+                        "removed_count": removed_count,
+                        "message": f"已删除该课程的全部 {removed_count} 个时段",
+                        "courses": self._serialize_courses(),
+                        "today_overview": self.manager.get_today_overview(),
+                        "advance_sync": self._build_advance_sync_stats(),
+                    }
+                )
+
+            if not course_id:
+                return error_response("缺少课程 id 参数", status=400)
+
+            deleted = self.storage.delete_course(course_id)
+            return json_response(
+                {
+                    "status": "ok",
+                    "deleted": deleted,
+                    "message": "课程已删除" if deleted else "未找到对应课程",
+                    "courses": self._serialize_courses(),
+                    "today_overview": self.manager.get_today_overview(),
+                    "advance_sync": self._build_advance_sync_stats(),
+                }
+            )
+        except Exception as e:
+            return error_response(str(e), status=400)
+
+    async def api_events_list(self):
+        try:
+            return json_response(
+                {
+                    "status": "ok",
+                    "events": self._serialize_events(),
+                    "advance_sync": self._build_advance_sync_stats(),
+                }
+            )
+        except Exception as e:
+            return error_response(str(e), status=500)
+
+    async def api_events_save(self):
+        try:
+            body = await self._parse_request_json()
+            action = str(body.get("action", "save")).strip().lower()
+            event_payload = dict(body.get("event") if isinstance(body.get("event"), dict) else body)
+            if action == "delete":
+                event_id = str(event_payload.get("id") or body.get("id") or "").strip()
+                if not event_id:
+                    return error_response("删除日程缺少 id 参数", status=400)
+                deleted = self.storage.delete_event_by_id(event_id)
+                return json_response(
+                    {
+                        "status": "ok",
+                        "deleted": deleted,
+                        "message": "日程记录已删除" if deleted else "未找到该日程记录",
+                        "events": self._serialize_events(),
+                        "today_overview": self.manager.get_today_overview(),
+                        "advance_sync": self._build_advance_sync_stats(),
+                    }
+                )
+            if not str(event_payload.get("date", "")).strip():
+                return error_response("日程日期不能为空", status=400)
+            if not str(event_payload.get("title", "")).strip():
+                return error_response("日程标题或课程名不能为空", status=400)
+            rt = self.storage.get_runtime_settings(self.plugin_config)
+            def_adv = int(rt.get("default_schedule_advance_min", 30))
+            if "custom_advance" not in event_payload:
+                eid = str(event_payload.get("id", "")).strip()
+                existing = next((e for e in self.storage.load_events() if eid and e.id == eid), None)
+                if existing is not None:
+                    cur_eff = self.storage.effective_event_advance(existing, def_adv)
+                    if "advance_min" in event_payload and event_payload["advance_min"] is not None:
+                        event_payload["custom_advance"] = (
+                            True if int(event_payload["advance_min"]) != cur_eff else bool(existing.custom_advance)
+                        )
+                elif "advance_min" in event_payload and event_payload["advance_min"] is not None:
+                    event_payload["custom_advance"] = int(event_payload["advance_min"]) != def_adv
+
+            saved_evt = self.storage.upsert_event(event_payload)
+            return json_response(
+                {
+                    "status": "ok",
+                    "message": "日程记录已保存",
+                    "event": self.storage.serialize_event_view(saved_evt, def_adv),
+                    "events": self._serialize_events(),
+                    "today_overview": self.manager.get_today_overview(),
+                    "advance_sync": self._build_advance_sync_stats(),
+                }
+            )
+        except Exception as e:
+            return error_response(str(e), status=400)

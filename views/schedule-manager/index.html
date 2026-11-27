@@ -1,0 +1,1120 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>心跳日程伴侣</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="app-container">
+    <!-- 极简一行全局顶栏 -->
+    <header class="topbar topbar-clean">
+      <div class="topbar-brand-mini">
+        <span class="brand-heart">💓</span>
+        <span class="brand-name-text">心跳日程伴侣</span>
+      </div>
+
+      <nav class="nav-segmented" aria-label="主界面切换">
+        <button type="button" class="tab-btn active" data-tab="tab-today">
+          ☀️ 今日 <span class="tab-counter" id="todayCounter">0</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="tab-events">
+          📌 日程 <span class="tab-counter" id="eventsCounter">0</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="tab-timetable">
+          📅 课表 <span class="tab-counter" id="coursesCounter">0</span>
+        </button>
+        <button type="button" class="tab-btn" data-tab="tab-proactive">
+          ⚙️ 设置
+        </button>
+      </nav>
+
+      <div class="topbar-right-pills">
+        <label class="reminder-quick-toggle" title="关闭后不会主动发消息，仅在聊天时自动感知日程">
+          <input type="checkbox" id="topReminderToggle" />
+          <span id="topReminderLabel">🔕 陪伴：关</span>
+        </label>
+        <button type="button" class="judge-status-pill" id="topJudgeBadgeBtn" title="点击前往判断模型与陪伴设置">
+          🧠 检测中...
+        </button>
+      </div>
+    </header>
+
+    <!-- 隐藏的原生文件选择器 & 通用提前分钟快捷选项 -->
+    <input type="file" id="hiddenFileInput" accept=".ics,.json" style="display: none;" />
+    <datalist id="advMinPresets">
+      <option value="0" label="准点 (0分钟)"></option>
+      <option value="5" label="提前 5 分钟"></option>
+      <option value="10" label="提前 10 分钟"></option>
+      <option value="15" label="提前 15 分钟"></option>
+      <option value="20" label="提前 20 分钟"></option>
+      <option value="30" label="提前 30 分钟"></option>
+      <option value="45" label="提前 45 分钟"></option>
+      <option value="60" label="提前 60 分钟"></option>
+      <option value="90" label="提前 90 分钟"></option>
+      <option value="120" label="提前 120 分钟"></option>
+    </datalist>
+
+    <!-- =================================================================== -->
+    <!-- 界面 1：☀️ 今日总览（极简干净首页）                                   -->
+    <!-- =================================================================== -->
+    <section id="tab-today" class="tab-panel active">
+      <div class="today-layout">
+        <div class="today-strip-bar">
+          <div class="today-date-controls">
+            <button type="button" class="btn btn-icon btn-sm" id="todayPrevBtn" title="前一天">◀</button>
+            <input type="date" id="todayDatePicker" class="form-input today-date-input" />
+            <button type="button" class="btn btn-icon btn-sm" id="todayNextBtn" title="后一天">▶</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="todayJumpBtn">回到今天</button>
+            <span class="week-badge" id="todayMetaBadge">加载中...</span>
+          </div>
+
+          <div class="today-strip-right">
+            <div class="today-stats-row" id="todayStatsRow"></div>
+            <button type="button" class="btn btn-outline btn-sm" id="toggleAiBannerBtn" title="查看 AI 对话时无感注入的今日状态">
+              👁️ AI视角
+            </button>
+            <button type="button" class="btn btn-primary btn-sm" id="openQuickScheduleModalBtn">
+              ＋ 记日程
+            </button>
+          </div>
+        </div>
+
+        <div id="aiBannerDrawer" class="ai-banner-drawer" style="display: none;">
+          <div class="ai-banner-drawer-head">
+            <span>👁️ AI 当前实时视角（每轮对话通过临时片段无感注入，不破坏提示词缓存）</span>
+          </div>
+          <pre id="todayBannerPreview" class="ai-banner-code">加载中...</pre>
+        </div>
+
+        <div class="today-two-col">
+          <div class="card today-timeline-card">
+            <div class="card-header">
+              <div>
+                <h2>🕒 今日时间轴</h2>
+                <span class="muted-subtip">在这里关掉课程仅影响今天，不影响下周课表</span>
+              </div>
+              <button type="button" class="btn btn-outline btn-xs" id="toggleMuteDayBtn" title="一键关闭或恢复今天的全部提醒闹钟，不影响明天和课表">
+                🔕 今日全部静音
+              </button>
+            </div>
+            <div id="todayMutedNotice" class="muted-day-notice" style="display: none;">
+              🔕 已一键静音当天的全部闹钟提醒（不影响明天与课表长期设置，点击右上角可随时恢复）。
+            </div>
+            <div id="todayTimelineContainer" class="events-list"></div>
+          </div>
+
+          <div class="today-side-stack">
+            <div class="card">
+              <div class="card-header">
+                <h2>🔁 每日打卡</h2>
+                <span class="muted-subtip">🔔必达 · 🌿弹性</span>
+              </div>
+              <form id="todayDailyTaskForm" class="memo-add-row">
+                <input type="text" id="todayDailyTitle" class="form-input" placeholder="如：吃维生素 / 背单词..." required />
+                <input type="time" id="todayDailyTime" class="form-input" style="width: 102px;" title="可选固定时间；留空为弹性关心" />
+                <label class="toggle-label" title="设了时间并开启必达：到点 100% 提醒，不经判断模型">
+                  <input type="checkbox" id="todayDailyRemind" /> <span>必达</span>
+                </label>
+                <button type="submit" class="btn btn-primary btn-sm">＋</button>
+              </form>
+              <div id="todayDailyTaskList" class="events-list" style="margin-top: 10px;"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>📝 随手备忘</h2>
+              </div>
+              <form id="todayMemoForm" class="memo-add-row">
+                <input type="text" id="todayMemoInput" class="form-input" placeholder="记一条无固定钟点事项..." required />
+                <button type="submit" class="btn btn-primary btn-sm">＋</button>
+              </form>
+              <div id="todayMemoList" class="events-list" style="margin-top: 10px;"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- 界面 2：📌 日程中心（日程 / 每日任务 / 备忘 三子页独立切换）           -->
+    <!-- =================================================================== -->
+    <section id="tab-events" class="tab-panel">
+      <div class="section-subbar">
+        <div class="subtabs-segmented" aria-label="日程子界面">
+          <button type="button" class="subtab-btn evt-subtab-btn active" data-subtab="sub-events-list">
+            📌 单次日程与停课
+          </button>
+          <button type="button" class="subtab-btn evt-subtab-btn" data-subtab="sub-daily-tasks">
+            🔁 每日任务与习惯 <span class="tab-counter" id="dailyTasksCounter">0</span>
+          </button>
+          <button type="button" class="subtab-btn evt-subtab-btn" data-subtab="sub-memos">
+            📝 随手备忘录 <span class="tab-counter" id="memosCounter">0</span>
+          </button>
+        </div>
+
+        <div class="module-toggles-bar">
+          <label class="module-toggle-pill" title="关闭后仅停掉单次日程闹钟，不影响课表闹钟，AI 依然知晓">
+            <input type="checkbox" id="evtScheduleRemindToggle" checked />
+            <span>📌 日程提醒</span>
+          </label>
+          <label class="module-toggle-pill" title="关闭后仅停掉每日任务必达闹钟">
+            <input type="checkbox" id="evtDailyRemindToggle" checked />
+            <span>🔁 每日必达</span>
+          </label>
+        </div>
+      </div>
+
+      <!-- 子页 2A：单次日程与停课 -->
+      <div id="sub-events-list" class="evt-subpanel active">
+        <div class="events-layout">
+          <div class="card events-list-card">
+            <div class="card-header events-list-header">
+              <h2>📌 单次日程与调停课</h2>
+              <div class="events-toolbar">
+                <div class="filter-pills" id="eventFilterPills">
+                  <button type="button" class="btn btn-xs btn-primary evt-filter-btn" data-filter="all">全部</button>
+                  <button type="button" class="btn btn-xs btn-outline evt-filter-btn" data-filter="today">今日</button>
+                  <button type="button" class="btn btn-xs btn-outline evt-filter-btn" data-filter="pending">待办</button>
+                  <button type="button" class="btn btn-xs btn-outline evt-filter-btn" data-filter="done">已完成</button>
+                  <button type="button" class="btn btn-xs btn-outline evt-filter-btn" data-filter="cancel">停课</button>
+                </div>
+                <button type="button" class="btn btn-outline btn-xs" id="toggleEventSortBtn">⇅ 倒序</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="refreshEventsBtn">↻ 刷新</button>
+                <button type="button" class="btn btn-primary btn-sm" id="toggleQuickEventFormBtn">＋ 新增日程 / 停课</button>
+              </div>
+            </div>
+
+            <!-- 默认折叠的新增日程/停课表单 -->
+            <div id="quickEventFormCard" class="collapsible-form-box" style="display: none;">
+              <form id="quickEventForm" class="event-form-grid">
+                <div class="form-group">
+                  <label for="evtDate">生效日期 *</label>
+                  <input type="date" id="evtDate" class="form-input" required />
+                </div>
+                <div class="form-group">
+                  <label for="evtType">记录类型 *</label>
+                  <select id="evtType" class="form-select">
+                    <option value="custom_event">📌 临时日程 / 补课安排</option>
+                    <option value="cancel_course">🚫 固定课程停课标记</option>
+                  </select>
+                </div>
+                <div class="form-group" id="evtTargetCourseGroup" style="display: none;">
+                  <label for="evtTargetCourse">选择停课课程</label>
+                  <select id="evtTargetCourse" class="form-select">
+                    <option value="">-- 手动输入或选择已有课程 --</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="evtTitle" id="evtTitleLabel">日程标题 / 课程名称 *</label>
+                  <input type="text" id="evtTitle" class="form-input" placeholder="如：组会汇报 / 高等数学" required />
+                </div>
+                <div class="form-group">
+                  <label for="evtStartTime">开始时间</label>
+                  <input type="time" id="evtStartTime" class="form-input" value="16:30" />
+                </div>
+                <div class="form-group">
+                  <label for="evtEndTime">结束时间</label>
+                  <input type="time" id="evtEndTime" class="form-input" value="17:30" />
+                </div>
+                <div class="form-group">
+                  <label for="evtLocation">地点</label>
+                  <input type="text" id="evtLocation" class="form-input" placeholder="可选" />
+                </div>
+                <div class="form-group">
+                  <label for="evtNote">情绪 / 备注</label>
+                  <input type="text" id="evtNote" class="form-input" placeholder="供主动关心参考" />
+                </div>
+                <div class="form-group">
+                  <label for="evtAdvance">闹钟提醒（提前分钟，0=准点）</label>
+                  <div class="inline-remind-inputs">
+                    <label class="toggle-label"><input type="checkbox" id="evtRemind" checked /> <span>启用</span></label>
+                    <input type="number" id="evtAdvance" class="form-input adv-min-input-md" min="0" max="180" value="30" list="advMinPresets" />
+                    <span class="muted-subtip">分</span>
+                  </div>
+                </div>
+                <div class="form-group form-actions-inline">
+                  <button type="submit" class="btn btn-primary">保存记录</button>
+                </div>
+              </form>
+            </div>
+
+            <div id="eventsListContainer" class="events-list"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 子页 2B：每日任务与习惯 -->
+      <div id="sub-daily-tasks" class="evt-subpanel">
+        <div class="events-layout">
+          <div class="card">
+            <div class="card-header events-list-header">
+              <h2>🔁 每日任务与习惯管理</h2>
+              <span class="muted-subtip">设时间 + 开启「准点必达」→ 本地闹钟必提醒；否则交由判断模型空闲关心</span>
+            </div>
+            <form id="tabDailyTaskForm" class="event-form-grid" style="margin-bottom: 14px;">
+              <div class="form-group">
+                <label for="dtTitle">任务名称 *</label>
+                <input type="text" id="dtTitle" class="form-input" placeholder="如：睡前吃维生素 / 每天背单词" required />
+              </div>
+              <div class="form-group">
+                <label for="dtTime">固定时间（留空为弹性）</label>
+                <input type="time" id="dtTime" class="form-input" />
+              </div>
+              <div class="form-group">
+                <label for="dtAdvance">提醒模式（提前分钟）</label>
+                <div class="inline-remind-inputs">
+                  <label class="toggle-label"><input type="checkbox" id="dtRemind" /> <span>准点必达</span></label>
+                  <input type="number" id="dtAdvance" class="form-input adv-min-input-md" min="0" max="180" value="15" list="advMinPresets" />
+                  <span class="muted-subtip">分</span>
+                </div>
+              </div>
+              <div class="form-group">
+                <label for="dtNote">备注</label>
+                <input type="text" id="dtNote" class="form-input" placeholder="可选" />
+              </div>
+              <div class="form-group form-actions-inline">
+                <button type="submit" class="btn btn-primary">＋ 添加每日任务</button>
+              </div>
+            </form>
+            <div id="tabDailyTasksList" class="events-list"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 子页 2C：随手备忘录 -->
+      <div id="sub-memos" class="evt-subpanel">
+        <div class="events-layout">
+          <div class="card">
+            <div class="card-header events-list-header">
+              <h2>📝 随手备忘录</h2>
+              <span class="muted-subtip">无固定钟点待办，也可直接在聊天中说 /备忘 内容</span>
+            </div>
+            <form id="tabMemoForm" class="memo-add-row" style="margin-bottom: 14px;">
+              <input type="text" id="tabMemoInput" class="form-input" placeholder="新增无固定钟点的备忘事项（如：周末买猫砂、周五前交实验报告）..." required />
+              <button type="submit" class="btn btn-primary btn-sm">＋ 添加备忘</button>
+            </form>
+            <div id="tabMemosList" class="events-list"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- 界面 3：📅 独立课表中心（全部课表功能与工具专属收口于此）               -->
+    <!-- =================================================================== -->
+    <section id="tab-timetable" class="tab-panel">
+      <div class="timetable-topbar">
+        <div class="tt-topbar-left">
+          <div class="subtabs-segmented" aria-label="课表视图切换">
+            <button type="button" class="subtab-btn tt-subtab-btn active" data-tt-subtab="sub-tt-grid">
+              🗓️ 周课表网格
+            </button>
+            <button type="button" class="subtab-btn tt-subtab-btn" data-tt-subtab="sub-tt-courses">
+              📚 全部课程
+            </button>
+          </div>
+
+          <div class="tt-meta-group">
+            <span class="tt-semester-title" id="semesterTitle">加载学期中...</span>
+            <select id="profileSelect" class="form-select profile-select" title="切换课表档案"></select>
+            <span class="week-badge" id="currentWeekBadge">第 1 周</span>
+            <span class="course-count-badge" id="courseCountBadge">0 门课程</span>
+          </div>
+        </div>
+
+        <div class="tt-topbar-right">
+          <label class="module-toggle-pill" title="独立开关：仅控制固定课程闹钟，不影响单次日程；关闭后 AI 依然知晓全部课程">
+            <input type="checkbox" id="ttCourseRemindToggle" checked />
+            <span>📅 课程提醒</span>
+          </label>
+
+          <div class="week-selector-group" id="weekSelectorGroup">
+            <button type="button" class="btn btn-icon btn-sm" id="prevWeekBtn" title="上一周">◀</button>
+            <select id="weekSelect" class="form-select" aria-label="切换查看教学周"></select>
+            <button type="button" class="btn btn-icon btn-sm" id="nextWeekBtn" title="下一周">▶</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="jumpCurrentWeekBtn" title="回到本周">本周</button>
+          </div>
+
+          <button type="button" class="btn btn-primary btn-sm" id="openAddCourseModalBtn">
+            ＋ 添加课程
+          </button>
+
+          <div class="dropdown-wrap">
+            <button type="button" class="btn btn-outline btn-sm" id="timetableToolsBtn">
+              ⋯ 课表工具 ▾
+            </button>
+            <div class="dropdown-menu" id="timetableToolsMenu" style="display: none;">
+              <button type="button" class="dropdown-item" id="openBatchCourseRemindBtn">⏱️ 批量管理全部课程提醒</button>
+              <button type="button" class="dropdown-item" id="openImportModalBtn">📥 导入课表 (.ics / .json)</button>
+              <button type="button" class="dropdown-item" id="openExportModalBtn">📤 导出课表 (.ics / .json)</button>
+              <button type="button" class="dropdown-item" id="openConfigModalBtn">⚙️ 学期与作息时间设置</button>
+              <button type="button" class="dropdown-item" id="openProfilesModalBtn">🗂️ 多课表档案管理</button>
+              <div class="dropdown-divider"></div>
+              <button type="button" class="dropdown-item danger" id="clearAllCoursesBtn">🗑️ 清空当前课表</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 课表子页 3A：7列周课表网格 -->
+      <div id="sub-tt-grid" class="tt-subpanel active">
+        <div class="schedule-table-wrapper">
+          <table class="schedule-grid" id="scheduleGridTable">
+            <thead>
+              <tr id="scheduleGridHeader">
+                <th class="period-col-header">节次 / 时间</th>
+                <th data-day="1">周一<span class="th-date" id="thDate1"></span></th>
+                <th data-day="2">周二<span class="th-date" id="thDate2"></span></th>
+                <th data-day="3">周三<span class="th-date" id="thDate3"></span></th>
+                <th data-day="4">周四<span class="th-date" id="thDate4"></span></th>
+                <th data-day="5">周五<span class="th-date" id="thDate5"></span></th>
+                <th data-day="6">周六<span class="th-date" id="thDate6"></span></th>
+                <th data-day="7">周日<span class="th-date" id="thDate7"></span></th>
+              </tr>
+            </thead>
+            <tbody id="scheduleGridBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- 课表子页 3B：全部课程卡片管理 -->
+      <div id="sub-tt-courses" class="tt-subpanel">
+        <div class="card">
+          <div class="card-header events-list-header">
+            <h2>📚 全部固定课程总览</h2>
+            <div class="events-toolbar">
+              <input
+                type="search"
+                id="courseSearchInput"
+                class="form-input"
+                placeholder="🔍 搜索课名 / 教师 / 教室..."
+                style="width: 210px;"
+              />
+              <select id="courseDayFilterSelect" class="form-select" style="width: 115px;">
+                <option value="0">全部星期</option>
+                <option value="1">周一</option>
+                <option value="2">周二</option>
+                <option value="3">周三</option>
+                <option value="4">周四</option>
+                <option value="5">周五</option>
+                <option value="6">周六</option>
+                <option value="7">周日</option>
+              </select>
+              <button type="button" class="btn btn-primary btn-sm" id="addCourseInListBtn">＋ 添加课程</button>
+            </div>
+          </div>
+          <div id="allCoursesListContainer" class="events-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =================================================================== -->
+    <!-- 界面 4：⚙️ 设置中心（单一配置源 · 四分区现代设置面板）                 -->
+    <!-- =================================================================== -->
+    <section id="tab-proactive" class="tab-panel">
+      <div class="section-subbar settings-subbar">
+        <div class="subtabs-segmented" aria-label="设置分区切换">
+          <button type="button" class="subtab-btn set-subtab-btn active" data-set-subtab="sub-set-general">
+            🔔 提醒与偏好
+          </button>
+          <button type="button" class="subtab-btn set-subtab-btn" data-set-subtab="sub-set-judge">
+            🧠 判断模型
+          </button>
+          <button type="button" class="subtab-btn set-subtab-btn" data-set-subtab="sub-set-push">
+            🔒 推送与调试
+          </button>
+          <button type="button" class="subtab-btn set-subtab-btn" data-set-subtab="sub-set-logs">
+            📋 评估日志
+          </button>
+        </div>
+
+        <div class="settings-top-actions">
+          <span class="week-badge" id="proactiveEngineBadge">检测中...</span>
+          <span class="settings-dirty-badge" id="settingsDirtyBadge" style="display: none;">● 有未保存修改</span>
+          <button type="button" class="btn btn-primary btn-sm" id="saveSettingsTopBtn">
+            💾 保存全部设置
+          </button>
+        </div>
+      </div>
+
+      <form id="proactiveSettingsForm" class="settings-layout">
+        <!-- 分区 1：🔔 提醒与偏好 -->
+        <div id="sub-set-general" class="set-subpanel active">
+          <div class="settings-stack">
+            <div class="card">
+              <div class="card-header">
+                <h2>⚡ 核心开关（全部设置统一于此，无需重载插件）</h2>
+              </div>
+              <div class="setting-list">
+                <div class="setting-row">
+                  <div class="setting-row-info">
+                    <div class="setting-row-title">启用主动提醒与陪伴后台引擎</div>
+                    <div class="setting-row-desc">开启后启动 30 秒本地闹钟巡检与潜意识陪伴哨兵；关闭后仅在聊天时感知安排。</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <label class="switch-pill">
+                      <input type="checkbox" id="psEnableProactive" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-row-info">
+                    <div class="setting-row-title">对话时无感注入今日状态看板</div>
+                    <div class="setting-row-desc">仅通过临时用户片段附着今日课表、日程、任务与备忘，100% 保护大模型前缀缓存。</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <label class="switch-pill">
+                      <input type="checkbox" id="psEnableBanner" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>🔔 分模块闹钟总闸与默认提前分钟</h2>
+              </div>
+              <div class="setting-list">
+                <div class="setting-row">
+                  <div class="setting-row-info">
+                    <div class="setting-row-title">📅 固定课程准点闹钟</div>
+                    <div class="setting-row-desc">仅控制课表课程的课前闹钟，关闭后不影响单次日程闹钟，AI 依然知晓全部课表。</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <div class="adv-custom-wrap" title="新添加固定课程以及未单独定制的课程都将自动跟随此时间（0=准点）">
+                      <span>默认提前</span>
+                      <input type="number" id="psDefaultCourseAdv" class="form-input adv-min-input" min="0" max="180" value="30" list="advMinPresets" />
+                      <span>分</span>
+                    </div>
+                    <span class="adv-sync-status" id="courseAdvSyncStatus"></span>
+                    <button type="button" class="btn btn-ghost btn-xs btn-reset-adv" id="resetAllCourseAdvBtn" title="将全部课程及今日临时提前时间恢复为跟随全局默认（保留今日单独开关）">↺ 全部跟随</button>
+                    <label class="switch-pill">
+                      <input type="checkbox" id="psEnableCourseRem" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-row-info">
+                    <div class="setting-row-title">📌 单次日程准点闹钟</div>
+                    <div class="setting-row-desc">仅控制单次日程（如约会、开会、提醒事项）的闹钟，不影响课表。</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <div class="adv-custom-wrap" title="新添加单次日程以及未单独定制的日程都将自动跟随此时间（0=准点）">
+                      <span>默认提前</span>
+                      <input type="number" id="psDefaultSchedAdv" class="form-input adv-min-input" min="0" max="180" value="30" list="advMinPresets" />
+                      <span>分</span>
+                    </div>
+                    <span class="adv-sync-status" id="schedAdvSyncStatus"></span>
+                    <button type="button" class="btn btn-ghost btn-xs btn-reset-adv" id="resetAllSchedAdvBtn" title="把所有单独定制过时间的日程恢复为跟随全局默认">↺ 全部跟随</button>
+                    <label class="switch-pill">
+                      <input type="checkbox" id="psEnableSchedRem" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-row-info">
+                    <div class="setting-row-title">🔁 每日任务必达闹钟</div>
+                    <div class="setting-row-desc">控制已设固定时间并开启「必达」的每日习惯提醒（当日已打卡自动跳过）。</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <label class="switch-pill">
+                      <input type="checkbox" id="psEnableDailyRem" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>🌙 免打扰与节奏保护</h2>
+              </div>
+              <div class="setting-list">
+                <div class="setting-row setting-row-wrap">
+                  <div class="setting-row-info">
+                    <div class="setting-row-title">自定义免打扰时段（逗号分隔，支持跨午夜）</div>
+                    <div class="quiet-presets-row">
+                      <button type="button" class="btn btn-outline btn-xs" id="presetQuietNightBtn">夜间 00:00-07:30</button>
+                      <button type="button" class="btn btn-outline btn-xs" id="presetQuietNapBtn">夜间+午休 00:30-08:00, 12:30-14:00</button>
+                    </div>
+                  </div>
+                  <div class="setting-row-control" style="min-width: 240px;">
+                    <input type="text" id="psQuietHours" class="form-input" placeholder="00:30-08:00, 12:30-14:00" />
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-row-info">
+                    <div class="setting-row-title">免打扰期间静音已开启的硬性闹钟</div>
+                    <div class="setting-row-desc">默认仅拦截判断模型闲聊；开启后连同课表/日程/必达任务闹钟在免打扰时段也静音。</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <label class="switch-pill">
+                      <input type="checkbox" id="psMuteHardQuiet" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-row-info">
+                    <div class="setting-row-title">上课或日程进行中自动暂停判断模型闲聊</div>
+                    <div class="setting-row-desc">当前正在上课或日程进行期间不触发软性搭话，等结束空闲后再温柔关心。</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <label class="switch-pill">
+                      <input type="checkbox" id="psPauseBusy" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+              <div class="settings-card-footer">
+                <button type="submit" class="btn btn-primary">💾 保存提醒与偏好设置</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 分区 2：🧠 判断模型 -->
+        <div id="sub-set-judge" class="set-subpanel">
+          <div class="settings-stack">
+            <div class="card">
+              <div class="card-header">
+                <h2>🧠 判断模型来源与灵敏度</h2>
+                <label class="module-toggle-pill" title="启用或暂停潜意识判断模型哨兵">
+                  <input type="checkbox" id="psEnableJev" />
+                  <span>启用哨兵</span>
+                </label>
+              </div>
+
+              <div class="judge-banner-tip" id="psJevModeHint">正在检测可用判断模型...</div>
+
+              <div class="judge-preset-row">
+                <span class="preset-row-label">快速预设：</span>
+                <button type="button" class="btn btn-secondary btn-xs" id="presetJevBtn">⚡ TypeSafe Jev</button>
+                <button type="button" class="btn btn-secondary btn-xs" id="presetKevBtn">⚡ 硅基流动 Kev-4B</button>
+                <button type="button" class="btn btn-outline btn-xs" id="rescanJudgeBtn">🔍 重新全盘扫描</button>
+              </div>
+
+              <div class="form-row-3" style="margin-top: 12px;">
+                <div class="form-group">
+                  <label for="psJevProviderSelect">模型来源（优先显示专用判断模型）</label>
+                  <select id="psJevProviderSelect" class="form-select"></select>
+                </div>
+                <div class="form-group">
+                  <label for="psJevProtocol">通信协议</label>
+                  <select id="psJevProtocol" class="form-select">
+                    <option value="auto">自动识别 (Jev/Kev 走 /v1/systemone)</option>
+                    <option value="systemone">强制原生 /v1/systemone (Jev / Kev-4B)</option>
+                    <option value="openai_chat">兼容 OpenAI Chat (/v1/chat/completions)</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="psJevThreshold">触发概率阈值 (noul: 0.05~0.99)</label>
+                  <input type="number" id="psJevThreshold" class="form-input" step="0.05" min="0.05" max="0.99" value="0.65" />
+                </div>
+              </div>
+
+              <div class="form-row-2" style="margin-top: 10px;">
+                <div class="form-group">
+                  <label for="psJevInterval">判断模型巡检周期（分钟）</label>
+                  <input type="number" id="psJevInterval" class="form-input" min="1" max="1440" value="45" />
+                </div>
+                <div class="form-group">
+                  <label for="psCooldownHours">主动搭话沉默冷却（小时）</label>
+                  <input type="number" id="psCooldownHours" class="form-input" step="0.5" min="0" max="72" value="3.0" />
+                </div>
+              </div>
+
+              <div class="setting-list" style="margin-top: 10px;">
+                <div class="setting-row">
+                  <div class="setting-row-info">
+                    <div class="setting-row-title">未检测到判断模型时复用当前主聊天模型</div>
+                    <div class="setting-row-desc">在既无专用 Jev/Kev-4B 又未手动配置时，允许回退用当前主大模型评估。</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <label class="switch-pill">
+                      <input type="checkbox" id="psJevFallback" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>✏️ 独立判断模型接口直配 & 判别试测</h2>
+              </div>
+              <div class="form-row-3">
+                <div class="form-group">
+                  <label for="psJevApiBase">API Base URL</label>
+                  <input type="text" id="psJevApiBase" class="form-input" placeholder="如 https://api.siliconflow.cn/v1" />
+                </div>
+                <div class="form-group">
+                  <label for="psJevApiKey">API Key <span id="psJevKeyStatus" class="key-status-tag"></span></label>
+                  <div class="key-input-row">
+                    <input type="password" id="psJevApiKey" class="form-input" placeholder="输入新 Key（留空则保留已保存的 Key）" autocomplete="new-password" />
+                    <button type="button" class="btn btn-ghost btn-xs" id="clearJevKeyBtn" title="清除已保存的独立 Key">清空</button>
+                  </div>
+                </div>
+                <div class="form-group">
+                  <label for="psJevModel">模型名称</label>
+                  <input type="text" id="psJevModel" class="form-input" placeholder="如 jaredpalmer/kev-4b 或 jev-latest" />
+                </div>
+              </div>
+
+              <div class="settings-action-bar">
+                <button type="submit" class="btn btn-primary">💾 保存判断模型设置</button>
+                <button type="button" class="btn btn-outline" id="testJudgeBtn">🧪 立即测一次判别打分</button>
+              </div>
+              <div id="testJudgeResult" class="wakeup-preview-box" style="display: none;"></div>
+            </div>
+          </div>
+        </div>
+      </form>
+
+      <!-- 分区 3：🔒 推送与调试 -->
+      <div id="sub-set-push" class="set-subpanel">
+        <div class="settings-stack">
+          <div class="card">
+            <div class="card-header">
+              <h2>🔒 目标私聊推送会话锁定（防多好友私聊劫持）</h2>
+            </div>
+            <div class="proactive-session-box">
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="proactiveSessionSelect">目标私聊推送会话</label>
+                  <select id="proactiveSessionSelect" class="form-select"></select>
+                </div>
+                <div class="form-group form-actions-inline" style="align-items: flex-end;">
+                  <button type="button" class="btn btn-primary btn-sm" id="pinSessionBtn">🔒 锁定推送会话</button>
+                  <button type="button" class="btn btn-outline btn-sm" id="unpinSessionBtn">🔓 解除锁定</button>
+                </div>
+              </div>
+              <div class="modal-hint" id="proactiveSessionHint" style="margin-top: 8px;"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>⚡ 完整人设主动唤醒测试</h2>
+            </div>
+            <div class="memo-add-row">
+              <input type="text" id="testWakeupNoteInput" class="form-input" placeholder="可选测试场景备注（如：假装刚上完高数课有点累）..." />
+              <button type="button" class="btn btn-secondary" id="testWakeupBtn">⚡ 发送测试唤醒消息</button>
+            </div>
+            <div id="testWakeupResult" class="wakeup-preview-box" style="display: none;"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 分区 4：📋 评估日志 -->
+      <div id="sub-set-logs" class="set-subpanel">
+        <div class="card">
+          <div class="card-header events-list-header">
+            <h2>📋 最近判断模型评估记录</h2>
+            <button type="button" class="btn btn-outline btn-xs" id="refreshLogsBtn">↻ 刷新记录</button>
+          </div>
+          <div id="jevLogsContainer" class="events-list"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- 弹窗 0：在今日总览快速记一条日程（告别常驻大表单占屏） -->
+  <div class="modal-backdrop" id="quickScheduleModal" style="display: none;">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3>＋ 记一条当日日程</h3>
+        <button type="button" class="modal-close" data-close="quickScheduleModal">✕</button>
+      </div>
+      <form id="todayQuickScheduleForm" class="modal-body">
+        <div class="form-group">
+          <label for="tqsTitle">日程内容 *</label>
+          <input type="text" id="tqsTitle" class="form-input" placeholder="如：去校医院拔牙 / 组会汇报" required />
+        </div>
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="tqsStartTime">开始时间</label>
+            <input type="time" id="tqsStartTime" class="form-input" value="15:00" />
+          </div>
+          <div class="form-group">
+            <label for="tqsEndTime">结束时间</label>
+            <input type="time" id="tqsEndTime" class="form-input" value="16:00" />
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="tqsLocation">地点</label>
+            <input type="text" id="tqsLocation" class="form-input" placeholder="可选" />
+          </div>
+          <div class="form-group">
+            <label for="tqsAdvance">提醒设置（提前分钟，0=准点）</label>
+            <div class="inline-remind-inputs">
+              <label class="toggle-label"><input type="checkbox" id="tqsRemind" checked /> <span>响闹钟</span></label>
+              <input type="number" id="tqsAdvance" class="form-input adv-min-input-md" min="0" max="180" value="30" list="advMinPresets" />
+              <span class="muted-subtip">分</span>
+            </div>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="tqsNote">情绪 / 备注（供 AI 主动关心参考）</label>
+          <input type="text" id="tqsNote" class="form-input" placeholder="如：有点紧张 / 记得带校园卡" />
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="quickScheduleModal">取消</button>
+          <button type="submit" class="btn btn-primary">💾 记入日程</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 弹窗 1：新增 / 编辑固定课程 -->
+  <div class="modal-backdrop" id="courseModal" style="display: none;">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="courseModalTitle">添加固定课程</h3>
+        <button type="button" class="modal-close" data-close="courseModal">✕</button>
+      </div>
+      <form id="courseForm" class="modal-body">
+        <input type="hidden" id="courseIdInput" />
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="courseNameInput">课程名称 *</label>
+            <input type="text" id="courseNameInput" class="form-input" placeholder="如：高等数学（上）" required />
+          </div>
+          <div class="form-group">
+            <label for="courseTeacherInput">任课教师</label>
+            <input type="text" id="courseTeacherInput" class="form-input" placeholder="如：张教授" />
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="courseLocationInput">上课教室 / 地点</label>
+            <input type="text" id="courseLocationInput" class="form-input" placeholder="如：致远楼 302" />
+          </div>
+          <div class="form-group">
+            <label for="courseColorInput">卡片主题色</label>
+            <div class="color-picker-row">
+              <input type="color" id="courseColorInput" class="form-color" value="#4F46E5" />
+              <div class="color-presets" id="colorPresets"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-row-3">
+          <div class="form-group">
+            <label for="courseDaySelect">星期几 *</label>
+            <select id="courseDaySelect" class="form-select">
+              <option value="1">周一</option>
+              <option value="2">周二</option>
+              <option value="3">周三</option>
+              <option value="4">周四</option>
+              <option value="5">周五</option>
+              <option value="6">周六</option>
+              <option value="7">周日</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="courseStartPeriodSelect">起始节次 *</label>
+            <select id="courseStartPeriodSelect" class="form-select"></select>
+          </div>
+          <div class="form-group">
+            <label for="courseEndPeriodSelect">结束节次 *</label>
+            <select id="courseEndPeriodSelect" class="form-select"></select>
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="courseRemindInput">单课准点提醒开关</label>
+            <label class="toggle-label" style="margin-top: 6px;">
+              <input type="checkbox" id="courseRemindInput" checked />
+              <span>开启课前闹钟（关闭后 AI 仍知晓该课）</span>
+            </label>
+          </div>
+          <div class="form-group">
+            <label for="courseAdvanceSelect">提前提醒分钟数（0~180，0=准点）</label>
+            <input type="number" id="courseAdvanceSelect" class="form-input" min="0" max="180" value="30" list="advMinPresets" />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <div class="weeks-header-row">
+            <label>上课教学周次 *</label>
+            <div class="weeks-quick-btns">
+              <button type="button" class="btn btn-xs btn-outline" id="weeksAllBtn">全选</button>
+              <button type="button" class="btn btn-xs btn-outline" id="weeksOddBtn">单周</button>
+              <button type="button" class="btn btn-xs btn-outline" id="weeksEvenBtn">双周</button>
+              <button type="button" class="btn btn-xs btn-ghost" id="weeksClearBtn">清空</button>
+            </div>
+          </div>
+          <div class="week-pills-container" id="weekPillsContainer"></div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-danger" id="deleteCourseBtn" style="display: none; margin-right: auto;">
+            🗑️ 删除课程
+          </button>
+          <button type="button" class="btn btn-ghost" data-close="courseModal">取消</button>
+          <button type="submit" class="btn btn-primary">💾 保存课程</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 弹窗 2：导入课表 (.ics / .json) -->
+  <div class="modal-backdrop" id="importModal" style="display: none;">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3>📥 一键导入课表 (.ics / .json)</h3>
+        <button type="button" class="modal-close" data-close="importModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-hint">
+          支持导入 <strong>.ics</strong> 日历文件（兼容 WakeUp课程表、小爱课程表、教务处导出）或标准 <strong>.json</strong> 课表文件。
+        </p>
+
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="importModeSelect">导入策略</label>
+            <select id="importModeSelect" class="form-select">
+              <option value="overwrite">覆盖现有课表 (overwrite)</option>
+              <option value="merge">与现有课表合并 (merge)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="importFileTypeSelect">文件格式</label>
+            <select id="importFileTypeSelect" class="form-select">
+              <option value="ics">iCalendar (.ics)</option>
+              <option value="json">标准 JSON (.json)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="file-dropzone" id="fileDropzone">
+          <div class="dropzone-content">
+            <span class="dropzone-icon">📄</span>
+            <p id="selectedFileName">点击选择本地 .ics 或 .json 文件，或拖拽文件至此处</p>
+            <button type="button" class="btn btn-secondary btn-sm" id="triggerFileSelectBtn">选择本地文件</button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="importContentTextarea">文件文本内容预览（亦可直接粘贴 .ics 或 .json 内容）</label>
+          <textarea id="importContentTextarea" class="form-textarea" rows="6" placeholder="选择文件后将自动读取内容，或直接粘贴 ICS / JSON 文本..."></textarea>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close="importModal">取消</button>
+        <button type="button" class="btn btn-primary" id="confirmImportBtn">🚀 开始解析并导入</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 3：学期与作息时间设置 -->
+  <div class="modal-backdrop" id="configModal" style="display: none;">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h3>⚙️ 学期与作息时间设置</h3>
+        <button type="button" class="modal-close" data-close="configModal">✕</button>
+      </div>
+      <form id="configForm" class="modal-body">
+        <div class="form-row-3">
+          <div class="form-group">
+            <label for="cfgSemesterName">学期名称 *</label>
+            <input type="text" id="cfgSemesterName" class="form-input" placeholder="如：2026-2027第一学期" required />
+          </div>
+          <div class="form-group">
+            <label for="cfgStartDate">第一周周一日期 *</label>
+            <input type="date" id="cfgStartDate" class="form-input" required />
+          </div>
+          <div class="form-group">
+            <label for="cfgTotalWeeks">学期总周数 *</label>
+            <input type="number" id="cfgTotalWeeks" class="form-input" min="1" max="40" value="20" required />
+          </div>
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="cfgEnableReminder">是否开启课前主动提醒</label>
+            <label class="toggle-label" style="margin-top: 6px;">
+              <input type="checkbox" id="cfgEnableReminder" />
+              <span>开启主动提醒（关闭则仅在询问机器人时回答课表）</span>
+            </label>
+          </div>
+          <div class="form-group">
+            <label for="cfgRemindMinutes">提醒提前分钟数</label>
+            <input type="number" id="cfgRemindMinutes" class="form-input" min="1" max="180" value="15" />
+          </div>
+        </div>
+
+        <div class="periods-config-section">
+          <div class="periods-header-row">
+            <label>每日节次与起止时间映射表</label>
+            <div class="periods-actions">
+              <button type="button" class="btn btn-xs btn-outline" id="addPeriodRowBtn">＋ 新增一节</button>
+              <button type="button" class="btn btn-xs btn-ghost" id="removePeriodRowBtn">－ 移除末节</button>
+            </div>
+          </div>
+          <div class="periods-list-grid" id="periodsConfigList"></div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="configModal">取消</button>
+          <button type="submit" class="btn btn-primary">💾 保存学期与作息设置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 弹窗 4：多份课表档案管理 -->
+  <div class="modal-backdrop" id="profilesModal" style="display: none;">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-header">
+        <h3>🗂️ 多份课表档案管理</h3>
+        <button type="button" class="modal-close" data-close="profilesModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-hint">
+          创建并保存多份独立课表（如本学期、下学期、考研作息），每份课表拥有独立的作息、课程与日程。
+        </p>
+
+        <form id="createProfileForm" class="card" style="padding: 12px 14px;">
+          <div class="card-header" style="margin-bottom: 10px; padding-bottom: 6px;">
+            <h2>＋ 新建一份课表</h2>
+          </div>
+          <div class="form-row-3">
+            <div class="form-group">
+              <label for="newProfileName">课表名称 *</label>
+              <input type="text" id="newProfileName" class="form-input" placeholder="如：2027春季学期" required />
+            </div>
+            <div class="form-group">
+              <label for="newProfileStartDate">第一周周一日期</label>
+              <input type="date" id="newProfileStartDate" class="form-input" value="2026-09-07" />
+            </div>
+            <div class="form-group">
+              <label for="newProfileTotalWeeks">学期总周数</label>
+              <input type="number" id="newProfileTotalWeeks" class="form-input" value="20" min="1" max="40" />
+            </div>
+          </div>
+          <div style="display: flex; align-items: center; justify-content: space-between; margin-top: 10px; flex-wrap: wrap; gap: 10px;">
+            <label class="toggle-label">
+              <input type="checkbox" id="newProfileCopyCurrent" />
+              <span>复制当前课表的全部固定课程到新课表</span>
+            </label>
+            <button type="submit" class="btn btn-primary btn-sm">＋ 立即创建并切换</button>
+          </div>
+        </form>
+
+        <div class="form-group">
+          <label>已保存的课表档案列表</label>
+          <div id="profilesListContainer" class="events-list"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close="profilesModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 5：导出课表 (.ics / .json) -->
+  <div class="modal-backdrop" id="exportModal" style="display: none;">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3>📤 导出课表 (.ics / .json)</h3>
+        <button type="button" class="modal-close" data-close="exportModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="exportFormatSelect">导出文件格式</label>
+            <select id="exportFormatSelect" class="form-select">
+              <option value="ics">📅 iCalendar 日历 (.ics) - 导入手机日历</option>
+              <option value="json">📦 完整备份包 (.json)</option>
+              <option value="json_courses">📋 仅固定课程数组 (.json)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="exportIncludeEvents">附加选项</label>
+            <label class="toggle-label" style="margin-top: 8px;">
+              <input type="checkbox" id="exportIncludeEvents" checked />
+              <span>包含临时日程并剔除停课节次</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <div class="weeks-header-row">
+            <label for="exportPreviewTextarea">导出内容预览</label>
+            <div class="weeks-quick-btns">
+              <button type="button" class="btn btn-xs btn-outline" id="generateExportPreviewBtn">🔄 刷新预览</button>
+              <button type="button" class="btn btn-xs btn-secondary" id="copyExportContentBtn">📋 复制内容</button>
+            </div>
+          </div>
+          <textarea
+            id="exportPreviewTextarea"
+            class="form-textarea"
+            rows="7"
+            readonly
+            placeholder="点击下方「下载导出文件」或「刷新预览」生成内容..."
+          ></textarea>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close="exportModal">关闭</button>
+        <button type="button" class="btn btn-primary" id="downloadExportFileBtn">💾 下载导出文件</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 6：批量管理全部课程提醒 -->
+  <div class="modal-backdrop" id="batchCourseRemindModal" style="display: none;">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3>⏱️ 批量管理全部课程提醒</h3>
+        <button type="button" class="modal-close" data-close="batchCourseRemindModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-hint">
+          对当前课表档案里的<strong>全部课程时段</strong>统一修改长期默认提醒（不影响已在“今日”单独设置的临时开关）。
+        </p>
+        <div class="form-row-2">
+          <button type="button" class="btn btn-primary" id="batchCourseAllOnBtn">🔔 一键全部开启</button>
+          <button type="button" class="btn btn-danger" id="batchCourseAllOffBtn">🔕 一键全部关闭</button>
+        </div>
+        <div class="form-group" style="margin-top: 12px;">
+          <label for="batchCourseAdvanceInput">统一提前提醒分钟数（0~180 分钟，0 代表准点）</label>
+          <div class="key-input-row">
+            <input type="number" id="batchCourseAdvanceInput" class="form-input" min="0" max="180" value="30" list="advMinPresets" />
+            <button type="button" class="btn btn-secondary" id="batchCourseApplyAdvBtn">应用到全部课程</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline btn-sm" id="batchCourseResetDefaultBtn" style="margin-right: auto;">↺ 全部恢复跟随全局默认</button>
+        <button type="button" class="btn btn-ghost" data-close="batchCourseRemindModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="/api/plugin/page/bridge-sdk.js"></script>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

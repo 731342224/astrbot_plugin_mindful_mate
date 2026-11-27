@@ -1,0 +1,1592 @@
+"""主动提醒与原生判断模型 (Jev / Kev-4B System One) 引擎：支持自动读取已配置判断模型、/v1/systemone 协议、每日任务必达闹钟与完整人设唤醒。"""
+
+import asyncio
+import inspect
+import json
+import os
+import re
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None
+
+try:
+    from astrbot.api import logger
+    from astrbot.api.event import MessageChain
+except ImportError:
+    import logging
+
+    logger = logging.getLogger("astrbot_plugin_mindful_mate")
+    MessageChain = None
+
+from .schedule_manager import ScheduleManager
+from .storage import ScheduleStorage, mask_secret
+
+
+SYSTEMONE_PROTO_KEYWORDS = ("system-one", "systemone", "typesafe", "jev", "kev")
+DECISION_MODEL_KEYWORDS = (
+    "system-one",
+    "systemone",
+    "typesafe",
+    "jev",
+    "kev",
+    "judge",
+    "decision",
+    "subconscious",
+)
+
+TOPIC_HINT_MAP = {
+    "just_finished": "刚结束一门课程或日程，顺势自然地关心对方刚才的体验或累不累",
+    "upcoming_care": "接下来有即将开始的日程或带有情绪备注的安排，提前温柔关照一下",
+    "daily_task_nudge": "今天还有未打卡完成的每日任务/习惯，用轻松不催促的口吻顺便提醒一下",
+    "memo_followup": "记着对方未完成的随手备忘，自然地顺口关心或提醒一下",
+    "casual_checkin": "距离上次互动有一段时间了，结合今天整体节奏自然地打个招呼",
+}
+
+
+async def _maybe_await(val: Any) -> Any:
+    if inspect.isawaitable(val):
+        return await val
+    return val
+
+
+def _parse_history_list(raw_history: Any) -> List[Dict[str, Any]]:
+    if isinstance(raw_history, list):
+        return [dict(m) for m in raw_history if isinstance(m, dict)]
+    if isinstance(raw_history, str) and raw_history.strip():
+        try:
+            parsed = json.loads(raw_history)
+            if isinstance(parsed, list):
+                return [dict(m) for m in parsed if isinstance(m, dict)]
+        except Exception:
+            return []
+    return []
+
+
+def _extract_text_from_msg(msg: Dict[str, Any]) -> str:
+    content = msg.get("content", "")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+            elif isinstance(item, str):
+                parts.append(item)
+        return " ".join(parts).strip()
+    return str(content or "").strip()
+
+
+def _extract_persona_fields(persona_obj: Any) -> Tuple[str, List[Dict[str, Any]]]:
+    if not persona_obj:
+        return "", []
+    if isinstance(persona_obj, dict):
+        prompt = str(persona_obj.get("prompt") or persona_obj.get("system_prompt") or "").strip()
+        begins = persona_obj.get("_begin_dialogs_processed") or persona_obj.get("begin_dialogs") or []
+        return prompt, begins if isinstance(begins, list) else []
+    prompt = str(getattr(persona_obj, "prompt", "") or getattr(persona_obj, "system_prompt", "") or "").strip()
+    begins = getattr(persona_obj, "_begin_dialogs_processed", None) or getattr(persona_obj, "begin_dialogs", None) or []
+    return prompt, begins if isinstance(begins, list) else []
+
+
+def _parse_jev_json(raw_text: str) -> Dict[str, Any]:
+    text = str(raw_text or "").strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+    if fence:
+        text = fence.group(1)
+    else:
+        brace = re.search(r"\{.*\}", text, re.DOTALL)
+        if brace:
+            text = brace.group(0)
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    lowered = text.lower()
+    should = '"should_reach_out": true' in lowered or "'should_reach_out': true" in lowered
+    return {"should_reach_out": should, "reason": text[:120], "topic_hint": ""}
+
+
+def _first_key(val: Any) -> str:
+    if isinstance(val, list):
+        for item in val:
+            if str(item or "").strip():
+                return str(item).strip()
+        return ""
+    return str(val or "").strip()
+
+
+def _looks_like_systemone_proto(*parts: str) -> bool:
+    joined = " ".join(str(p or "").lower() for p in parts)
+    return any(kw in joined for kw in SYSTEMONE_PROTO_KEYWORDS)
+
+
+def _looks_like_decision_model(*parts: str) -> bool:
+    joined = " ".join(str(p or "").lower() for p in parts)
+    return any(kw in joined for kw in DECISION_MODEL_KEYWORDS)
+
+
+def _extract_provider_details(provider: Any) -> Dict[str, str]:
+    if provider is None:
+        return {}
+    cfg = getattr(provider, "provider_config", None) or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    pid = ""
+    if hasattr(provider, "meta") and callable(provider.meta):
+        try:
+            m = provider.meta()
+            pid = str(getattr(m, "id", "") or "")
+        except Exception:
+            pid = ""
+    pid = pid or str(cfg.get("id") or getattr(provider, "id", "") or "")
+    api_base = str(
+        cfg.get("api_base") or cfg.get("base_url") or getattr(provider, "api_base", "") or ""
+    ).strip()
+    api_key = _first_key(
+        cfg.get("key") if cfg.get("key") is not None else (cfg.get("api_key") or getattr(provider, "api_key", ""))
+    )
+    model = ""
+    if hasattr(provider, "get_model") and callable(provider.get_model):
+        try:
+            model = str(provider.get_model() or "")
+        except Exception:
+            model = ""
+    if not model:
+        model_cfg = cfg.get("model_config") if isinstance(cfg.get("model_config"), dict) else {}
+        model = str(cfg.get("model") or model_cfg.get("model") or getattr(provider, "model_name", "") or "").strip()
+    ptype = str(cfg.get("provider_type") or cfg.get("type") or "").strip().lower()
+    return {
+        "provider_id": pid,
+        "api_base": api_base,
+        "api_key": api_key,
+        "model": model,
+        "provider_type": ptype,
+    }
+
+
+_PLUGIN_SECTION_KEYS = (
+    "jev",
+    "kev",
+    "judge",
+    "decision",
+    "systemone",
+    "system_one",
+    "typesafe",
+    "subconscious",
+    "siliconflow",
+)
+_PREF_KEY_PREFIXES = ("jev_", "systemone_", "system_one_", "kev_", "judge_", "decision_", "typesafe_", "subconscious_")
+_SKIP_DATA_JSON_NAMES = {
+    "cmd_config.json",
+    "courses.json",
+    "events.json",
+    "memos.json",
+    "daily_tasks.json",
+    "state.json",
+    "profiles.json",
+    "semester_config.json",
+}
+
+
+def _extract_prefixed_entry(raw: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """从同级前缀字段中提取 Jev/Kev/Judge 参数，如 jev_api_key / judge_base_url 等。"""
+    api_key = ""
+    api_base = ""
+    model = ""
+    for prefix in _PREF_KEY_PREFIXES:
+        k_val = _first_key(raw.get(f"{prefix}api_key") or raw.get(f"{prefix}key") or raw.get(f"{prefix}token"))
+        b_val = str(
+            raw.get(f"{prefix}base_url")
+            or raw.get(f"{prefix}api_base")
+            or raw.get(f"{prefix}url")
+            or raw.get(f"{prefix}endpoint")
+            or ""
+        ).strip()
+        m_val = str(raw.get(f"{prefix}model") or raw.get(f"{prefix}model_name") or "").strip()
+        if k_val and not api_key:
+            api_key = k_val
+        if b_val and not api_base:
+            api_base = b_val
+        if m_val and not model:
+            model = m_val
+    if api_key and (api_base or model):
+        inferred_model = model or ("jaredpalmer/kev-4b" if "siliconflow" in api_base.lower() else "jev-latest")
+        inferred_base = api_base or (
+            "https://api.siliconflow.cn/v1" if "kev" in inferred_model.lower() else "https://api.typesafe.ai/v1"
+        )
+        return {"api_base": inferred_base, "api_key": api_key, "model": inferred_model}
+    return None
+
+
+def _extract_decision_configs_from_dict(
+    node: Any, parent_key: str = "", depth: int = 0
+) -> List[Dict[str, str]]:
+    """深度递归（最多 4 层）提取嵌套插件配置里的 Jev / Kev-4B / 判断模型配置。"""
+    results: List[Dict[str, str]] = []
+    if depth > 4:
+        return results
+
+    if isinstance(node, dict):
+        pref = _extract_prefixed_entry(node)
+        if pref:
+            results.append(pref)
+
+        gen_key = _first_key(node.get("api_key") or node.get("key") or node.get("token"))
+        gen_base = str(
+            node.get("api_base") or node.get("base_url") or node.get("url") or node.get("endpoint") or ""
+        ).strip()
+        gen_model = str(node.get("model") or node.get("model_name") or "").strip()
+        parent_l = str(parent_key or "").lower()
+        in_decision_section = any(sk in parent_l for sk in _PLUGIN_SECTION_KEYS)
+        if gen_key and (gen_base or gen_model):
+            if in_decision_section or _looks_like_systemone_proto(gen_base, gen_model):
+                inferred_model = gen_model or (
+                    "jaredpalmer/kev-4b" if "siliconflow" in gen_base.lower() or "kev" in parent_l else "jev-latest"
+                )
+                inferred_base = gen_base or (
+                    "https://api.siliconflow.cn/v1" if "kev" in inferred_model.lower() else "https://api.typesafe.ai/v1"
+                )
+                results.append({"api_base": inferred_base, "api_key": gen_key, "model": inferred_model})
+
+        for k, v in node.items():
+            if isinstance(v, (dict, list)):
+                results.extend(_extract_decision_configs_from_dict(v, parent_key=str(k), depth=depth + 1))
+    elif isinstance(node, list):
+        for item in node[:30]:
+            if isinstance(item, (dict, list)):
+                results.extend(_extract_decision_configs_from_dict(item, parent_key=parent_key, depth=depth + 1))
+    return results
+
+
+def _candidate_json_files(data_dir: Path) -> List[Tuple[str, Path]]:
+    """收集 data/config/*.json 与 data/plugin_data/*/*.json（排除自身与大文件）。"""
+    files: List[Tuple[str, Path]] = []
+    seen: Set[Path] = set()
+
+    config_dirs: List[Path] = []
+    plugin_data_roots: List[Path] = []
+    if data_dir.parent.name == "plugin_data":
+        root_data = data_dir.parent.parent
+        config_dirs.append(root_data / "config")
+        plugin_data_roots.append(data_dir.parent)
+    config_dirs.append(Path("data") / "config")
+    plugin_data_roots.append(Path("data") / "plugin_data")
+
+    for cdir in config_dirs:
+        if not cdir.exists() or not cdir.is_dir():
+            continue
+        for fpath in sorted(cdir.glob("*.json")):
+            if fpath in seen or fpath.name in _SKIP_DATA_JSON_NAMES:
+                continue
+            if "astrbot_plugin_mindful_mate" in fpath.name or "astrbot_plugin_schedule" in fpath.name:
+                continue
+            try:
+                if fpath.stat().st_size > 512 * 1024:
+                    continue
+            except OSError:
+                continue
+            seen.add(fpath)
+            plugin_name = fpath.stem[:-7] if fpath.stem.endswith("_config") else fpath.stem
+            files.append((plugin_name, fpath))
+
+    for pdir in plugin_data_roots:
+        if not pdir.exists() or not pdir.is_dir():
+            continue
+        for sub in sorted(pdir.iterdir()):
+            if not sub.is_dir():
+                continue
+            if sub.name in ("astrbot_plugin_mindful_mate", "astrbot_plugin_schedule"):
+                continue
+            for fpath in sorted(sub.glob("*.json")):
+                if fpath in seen or fpath.name in _SKIP_DATA_JSON_NAMES:
+                    continue
+                try:
+                    if fpath.stat().st_size > 512 * 1024:
+                        continue
+                except OSError:
+                    continue
+                seen.add(fpath)
+                files.append((sub.name, fpath))
+    return files
+
+
+def _scan_sibling_plugin_jev_configs(data_dir: Path) -> List[Dict[str, str]]:
+    """深度扫描 AstrBot config 与 plugin_data 目录中其他插件保存的 Jev / Kev-4B 配置。"""
+    candidates: List[Dict[str, str]] = []
+    dedup: Set[Tuple[str, str, str]] = set()
+    id_counts: Dict[str, int] = {}
+
+    for plugin_name, fpath in _candidate_json_files(data_dir):
+        try:
+            raw = json.loads(fpath.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        extracted = _extract_decision_configs_from_dict(raw)
+        for item in extracted:
+            sig = (item["api_base"].rstrip("/"), item["model"], plugin_name)
+            if sig in dedup:
+                continue
+            dedup.add(sig)
+            cnt = id_counts.get(plugin_name, 0)
+            id_counts[plugin_name] = cnt + 1
+            cfg_id = f"plugin_cfg:{plugin_name}" if cnt == 0 else f"plugin_cfg:{plugin_name}:{cnt}"
+            candidates.append(
+                {
+                    "id": cfg_id,
+                    "source_file": fpath.name,
+                    "plugin_name": plugin_name,
+                    "api_base": item["api_base"],
+                    "api_key": item["api_key"],
+                    "model": item["model"],
+                }
+            )
+    return candidates
+
+
+def _scan_astrbot_cmd_config_providers(data_dir: Path, context: Any = None) -> List[Dict[str, Any]]:
+    """读取 AstrBot cmd_config.json（含非 chat_completion 如 rerank/未启用/provider_sources）中的模型配置。"""
+    raw_configs: List[Dict[str, Any]] = []
+    if context is not None and hasattr(context, "get_config") and callable(context.get_config):
+        try:
+            cfg = context.get_config()
+            if isinstance(cfg, dict):
+                raw_configs.append(cfg)
+        except Exception:
+            pass
+
+    cand_paths: List[Path] = []
+    if data_dir.parent.name == "plugin_data":
+        cand_paths.append(data_dir.parent.parent / "cmd_config.json")
+        cand_paths.append(data_dir.parent.parent / "config" / "cmd_config.json")
+    cand_paths.append(Path("data") / "cmd_config.json")
+
+    for p in cand_paths:
+        if p.exists() and p.is_file():
+            try:
+                parsed = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    raw_configs.append(parsed)
+                    break
+            except Exception:
+                continue
+
+    results: List[Dict[str, Any]] = []
+    seen_pids: Set[str] = set()
+    for cfg in raw_configs:
+        sources_map: Dict[str, Dict[str, Any]] = {}
+        for src in cfg.get("provider_sources") or []:
+            if isinstance(src, dict) and src.get("id"):
+                sources_map[str(src["id"])] = src
+
+        for prov in cfg.get("provider") or []:
+            if not isinstance(prov, dict):
+                continue
+            pid = str(prov.get("id") or "").strip()
+            if not pid or pid in seen_pids:
+                continue
+            src_info = sources_map.get(str(prov.get("provider_source_id") or ""), {})
+            api_base = str(
+                prov.get("api_base")
+                or prov.get("base_url")
+                or src_info.get("api_base")
+                or src_info.get("base_url")
+                or ""
+            ).strip()
+            api_key = _first_key(
+                prov.get("key")
+                if prov.get("key") is not None
+                else (
+                    prov.get("api_key")
+                    or (src_info.get("key") if src_info.get("key") is not None else src_info.get("api_key"))
+                )
+            )
+            model_cfg = prov.get("model_config") if isinstance(prov.get("model_config"), dict) else {}
+            model = str(prov.get("model") or model_cfg.get("model") or "").strip()
+            ptype = str(prov.get("provider_type") or prov.get("type") or src_info.get("type") or "").strip().lower()
+            if not (api_base and api_key):
+                continue
+            seen_pids.add(pid)
+            is_dm = ptype in ("rerank", "judge", "decision") or _looks_like_decision_model(pid, model, api_base, ptype)
+            results.append(
+                {
+                    "provider_id": pid,
+                    "api_base": api_base,
+                    "api_key": api_key,
+                    "model": model or pid,
+                    "provider_type": ptype or "custom",
+                    "enable": bool(prov.get("enable", True)),
+                    "is_decision_model": is_dm,
+                }
+            )
+    return results
+
+
+class ProactiveEngine:
+    """主动提醒与原生判断模型 (Jev / Kev-4B) 引擎。"""
+
+    CHECK_INTERVAL_SECONDS = 30
+
+    def __init__(
+        self,
+        context: Any,
+        storage: ScheduleStorage,
+        manager: ScheduleManager,
+        plugin_config: Optional[Dict[str, Any]] = None,
+    ):
+        self.context = context
+        self.storage = storage
+        self.manager = manager
+        self.plugin_config = plugin_config if plugin_config is not None else {}
+        self._task: Optional[asyncio.Task] = None
+        self._http_session: Optional[Any] = None
+        self._running = False
+        self._wakeup_lock = asyncio.Lock()
+        self._inflight_keys: Set[str] = set()
+
+    @property
+    def is_running(self) -> bool:
+        return self._running and self._task is not None and not self._task.done()
+
+    def _decide_protocol(self, api_base: str, model: str, configured_proto: str) -> str:
+        if configured_proto in ("systemone", "openai_chat"):
+            return configured_proto
+        if _looks_like_systemone_proto(api_base, model):
+            return "systemone"
+        return "openai_chat"
+
+    def _collect_runtime_providers(self) -> List[Dict[str, Any]]:
+        """收集 AstrBot 运行时暴露的全部提供商（包含 chat / rerank / embedding）。"""
+        collected: List[Dict[str, Any]] = []
+        seen_ids: Set[str] = set()
+        method_hints = (
+            ("get_all_providers", "chat_completion"),
+            ("get_all_rerank_providers", "rerank"),
+            ("get_all_embedding_providers", "embedding"),
+        )
+        for method_name, default_ptype in method_hints:
+            fn = getattr(self.context, method_name, None)
+            if not callable(fn):
+                continue
+            try:
+                providers = fn() or []
+            except Exception:
+                providers = []
+            for p in providers:
+                info = _extract_provider_details(p)
+                pid = info.get("provider_id", "")
+                if not pid or pid in seen_ids:
+                    continue
+                seen_ids.add(pid)
+                ptype = info.get("provider_type") or default_ptype
+                is_dm = ptype in ("rerank", "judge", "decision") or _looks_like_decision_model(
+                    pid, info.get("model", ""), info.get("api_base", ""), ptype
+                )
+                collected.append(
+                    {
+                        "id": pid,
+                        "provider_id": pid,
+                        "api_base": info.get("api_base", ""),
+                        "api_key": info.get("api_key", ""),
+                        "model": info.get("model", ""),
+                        "provider_type": ptype,
+                        "is_decision_model": is_dm,
+                        "provider_obj": p,
+                        "kind": "astrbot_provider",
+                    }
+                )
+        return collected
+
+    def list_available_decision_sources(self) -> List[Dict[str, Any]]:
+        """供侧边栏下拉选择：按「专用判断模型 → AstrBot 大语言模型」分组返回所有可用源（绝不含明文 Key）。"""
+        decision_items: List[Dict[str, Any]] = []
+        llm_items: List[Dict[str, Any]] = []
+        seen_ids: Set[str] = set()
+
+        for item in self._collect_runtime_providers():
+            pid = item["id"]
+            seen_ids.add(pid)
+            is_dm = bool(item["is_decision_model"])
+            proto_hint = "systemone" if _looks_like_systemone_proto(item.get("api_base", ""), item.get("model", "")) else "openai_chat"
+            entry = {
+                "id": pid,
+                "label": f"{pid} ({item.get('model') or '未填模型'})" + (" [判断模型]" if is_dm else " [大语言模型]"),
+                "model": item.get("model", ""),
+                "api_base": item.get("api_base", ""),
+                "is_decision_model": is_dm,
+                "group": "decision" if is_dm else "llm",
+                "kind": "astrbot_provider",
+                "protocol_hint": proto_hint,
+            }
+            (decision_items if is_dm else llm_items).append(entry)
+
+        for cmd_item in _scan_astrbot_cmd_config_providers(self.storage.data_dir, self.context):
+            raw_pid = cmd_item["provider_id"]
+            if raw_pid in seen_ids:
+                continue
+            cid = f"cmd_cfg:{raw_pid}"
+            seen_ids.add(raw_pid)
+            is_dm = bool(cmd_item["is_decision_model"])
+            proto_hint = (
+                "systemone"
+                if _looks_like_systemone_proto(cmd_item.get("api_base", ""), cmd_item.get("model", ""))
+                else "openai_chat"
+            )
+            tag = "判断模型" if is_dm else f"cmd_config/{cmd_item.get('provider_type', 'llm')}"
+            entry = {
+                "id": cid,
+                "label": f"{raw_pid} ({cmd_item.get('model') or '未填模型'}) [{tag}]",
+                "model": cmd_item.get("model", ""),
+                "api_base": cmd_item.get("api_base", ""),
+                "is_decision_model": is_dm,
+                "group": "decision" if is_dm else "llm",
+                "kind": "cmd_config",
+                "protocol_hint": proto_hint,
+            }
+            (decision_items if is_dm else llm_items).append(entry)
+
+        for sib in _scan_sibling_plugin_jev_configs(self.storage.data_dir):
+            sid = sib.get("id") or f"plugin_cfg:{sib['plugin_name']}"
+            proto_hint = "systemone" if _looks_like_systemone_proto(sib["api_base"], sib["model"]) else "openai_chat"
+            decision_items.append(
+                {
+                    "id": sid,
+                    "label": f"插件 {sib['plugin_name']} ({sib['model']}) [判断模型]",
+                    "model": sib["model"],
+                    "api_base": sib["api_base"],
+                    "is_decision_model": True,
+                    "group": "decision",
+                    "kind": "sibling_plugin",
+                    "protocol_hint": proto_hint,
+                }
+            )
+
+        if str(os.environ.get("TYPESAFE_API_KEY", "")).strip():
+            decision_items.append(
+                {
+                    "id": "env:TYPESAFE_API_KEY",
+                    "label": "环境变量 TYPESAFE_API_KEY (jev-latest) [判断模型]",
+                    "model": "jev-latest",
+                    "api_base": "https://api.typesafe.ai/v1",
+                    "is_decision_model": True,
+                    "group": "decision",
+                    "kind": "env",
+                    "protocol_hint": "systemone",
+                }
+            )
+
+        return decision_items + llm_items
+
+    def resolve_jev_endpoint(self) -> Dict[str, Any]:
+        """按优先级解析判断模型连接信息（绝不在日志或公开接口泄露完整 api_key）。"""
+        settings = self.storage.get_runtime_settings(self.plugin_config)
+        if not settings.get("enable_jev_sentinel", True):
+            return {"configured": False, "mode": "disabled", "source_label": "潜意识哨兵已关闭", "protocol": "none", "model": ""}
+
+        cfg_proto = settings.get("jev_protocol", "auto")
+        manual_base = str(settings.get("jev_api_base", "")).strip()
+        manual_key = str(settings.get("jev_api_key", "")).strip()
+        manual_model = str(settings.get("jev_model", "")).strip()
+        selected_pid = str(settings.get("jev_provider_id", "")).strip()
+
+        def _make_manual_result() -> Optional[Dict[str, Any]]:
+            if not (manual_base and manual_key and manual_model):
+                return None
+            proto = self._decide_protocol(manual_base, manual_model, cfg_proto)
+            return {
+                "configured": True,
+                "mode": "http",
+                "source": "manual_config",
+                "source_label": f"独立直配 ({manual_model} · {proto})",
+                "protocol": proto,
+                "api_base": manual_base,
+                "api_key": manual_key,
+                "model": manual_model,
+            }
+
+        # 1. 显式指定来源时（manual / plugin_cfg: / cmd_cfg: / env: / provider_id）
+        if selected_pid == "manual":
+            manual_res = _make_manual_result()
+            if manual_res:
+                return manual_res
+            return {
+                "configured": False,
+                "mode": "unconfigured",
+                "source": "manual",
+                "source_label": "已选手动直配，但 API Base / API Key / 模型名尚未填全",
+                "protocol": "none",
+                "model": manual_model,
+            }
+
+        if selected_pid:
+            if selected_pid.startswith("plugin_cfg:"):
+                for sib in _scan_sibling_plugin_jev_configs(self.storage.data_dir):
+                    sid = sib.get("id") or f"plugin_cfg:{sib['plugin_name']}"
+                    if sid == selected_pid or sib["plugin_name"] == selected_pid.split(":", 1)[1]:
+                        proto = self._decide_protocol(sib["api_base"], sib["model"], cfg_proto)
+                        return {
+                            "configured": True,
+                            "mode": "http",
+                            "source": sid,
+                            "source_label": f"复用插件 {sib['plugin_name']} ({sib['model']} · {proto})",
+                            "protocol": proto,
+                            "api_base": sib["api_base"],
+                            "api_key": sib["api_key"],
+                            "model": sib["model"],
+                        }
+            elif selected_pid.startswith("cmd_cfg:"):
+                target_pid = selected_pid.split(":", 1)[1]
+                for cmd_item in _scan_astrbot_cmd_config_providers(self.storage.data_dir, self.context):
+                    if cmd_item["provider_id"] == target_pid and cmd_item.get("api_base") and cmd_item.get("api_key"):
+                        m = manual_model or cmd_item.get("model") or target_pid
+                        proto = self._decide_protocol(cmd_item["api_base"], m, cfg_proto)
+                        return {
+                            "configured": True,
+                            "mode": "http",
+                            "source": selected_pid,
+                            "source_label": f"AstrBot 配置源 {target_pid} ({m} · {proto})",
+                            "protocol": proto,
+                            "api_base": cmd_item["api_base"],
+                            "api_key": cmd_item["api_key"],
+                            "model": m,
+                        }
+            elif selected_pid == "env:TYPESAFE_API_KEY":
+                env_key = str(os.environ.get("TYPESAFE_API_KEY", "")).strip()
+                if env_key:
+                    base = manual_base or "https://api.typesafe.ai/v1"
+                    m = manual_model or "jev-latest"
+                    proto = self._decide_protocol(base, m, cfg_proto)
+                    return {
+                        "configured": True,
+                        "mode": "http",
+                        "source": "env:TYPESAFE_API_KEY",
+                        "source_label": f"环境变量 TYPESAFE_API_KEY ({m} · {proto})",
+                        "protocol": proto,
+                        "api_base": base,
+                        "api_key": env_key,
+                        "model": m,
+                    }
+            else:
+                for item in self._collect_runtime_providers():
+                    if item["provider_id"] == selected_pid and item.get("api_base") and item.get("api_key"):
+                        m = manual_model or item.get("model") or selected_pid
+                        proto = self._decide_protocol(item["api_base"], m, cfg_proto)
+                        return {
+                            "configured": True,
+                            "mode": "http",
+                            "source": f"provider:{selected_pid}",
+                            "source_label": f"已选提供商 {selected_pid} ({m} · {proto})",
+                            "protocol": proto,
+                            "api_base": item["api_base"],
+                            "api_key": item["api_key"],
+                            "model": m,
+                            "provider_obj": item.get("provider_obj"),
+                        }
+                if hasattr(self.context, "get_provider_by_id"):
+                    try:
+                        prov = self.context.get_provider_by_id(selected_pid)
+                        info = _extract_provider_details(prov)
+                        if info.get("api_base") and info.get("api_key"):
+                            m = manual_model or info.get("model") or selected_pid
+                            proto = self._decide_protocol(info["api_base"], m, cfg_proto)
+                            return {
+                                "configured": True,
+                                "mode": "http",
+                                "source": f"provider:{selected_pid}",
+                                "source_label": f"已选提供商 {selected_pid} ({m} · {proto})",
+                                "protocol": proto,
+                                "api_base": info["api_base"],
+                                "api_key": info["api_key"],
+                                "model": m,
+                                "provider_obj": prov,
+                            }
+                    except Exception:
+                        pass
+
+        # 2. 自动模式：优先本插件已填写完整的独立直配接口
+        manual_res = _make_manual_result()
+        if manual_res:
+            return manual_res
+
+        # 3. 自动发现 AstrBot 提供商（含 chat / rerank / cmd_config 源）中的判断模型
+        for item in self._collect_runtime_providers():
+            if not (item.get("api_base") and item.get("api_key")):
+                continue
+            if item.get("is_decision_model"):
+                m = item.get("model") or item["provider_id"]
+                proto = self._decide_protocol(item["api_base"], m, cfg_proto)
+                return {
+                    "configured": True,
+                    "mode": "http",
+                    "source": f"auto_provider:{item['provider_id']}",
+                    "source_label": f"自动识别提供商 {item['provider_id']} ({m} · {proto})",
+                    "protocol": proto,
+                    "api_base": item["api_base"],
+                    "api_key": item["api_key"],
+                    "model": m,
+                    "provider_obj": item.get("provider_obj"),
+                }
+
+        for cmd_item in _scan_astrbot_cmd_config_providers(self.storage.data_dir, self.context):
+            if not (cmd_item.get("api_base") and cmd_item.get("api_key")):
+                continue
+            if cmd_item.get("is_decision_model"):
+                m = cmd_item.get("model") or cmd_item["provider_id"]
+                proto = self._decide_protocol(cmd_item["api_base"], m, cfg_proto)
+                return {
+                    "configured": True,
+                    "mode": "http",
+                    "source": f"auto_cmd_cfg:{cmd_item['provider_id']}",
+                    "source_label": f"自动识别配置源 {cmd_item['provider_id']} ({m} · {proto})",
+                    "protocol": proto,
+                    "api_base": cmd_item["api_base"],
+                    "api_key": cmd_item["api_key"],
+                    "model": m,
+                }
+
+        # 4. 自动读取其他已安装插件（如 Heartflow / plugin_data）中嵌套或顶层的 Jev/Kev 参数
+        sibs = _scan_sibling_plugin_jev_configs(self.storage.data_dir)
+        if sibs:
+            sib = sibs[0]
+            proto = self._decide_protocol(sib["api_base"], sib["model"], cfg_proto)
+            return {
+                "configured": True,
+                "mode": "http",
+                "source": f"auto_plugin:{sib['plugin_name']}",
+                "source_label": f"自动读取插件 {sib['plugin_name']} ({sib['model']} · {proto})",
+                "protocol": proto,
+                "api_base": sib["api_base"],
+                "api_key": sib["api_key"],
+                "model": sib["model"],
+            }
+
+        # 5. 环境变量 TYPESAFE_API_KEY
+        env_key = str(os.environ.get("TYPESAFE_API_KEY", "")).strip()
+        if env_key:
+            base = manual_base or "https://api.typesafe.ai/v1"
+            m = manual_model or "jev-latest"
+            proto = self._decide_protocol(base, m, cfg_proto)
+            return {
+                "configured": True,
+                "mode": "http",
+                "source": "env:TYPESAFE_API_KEY",
+                "source_label": f"环境变量 TYPESAFE_API_KEY ({m} · {proto})",
+                "protocol": proto,
+                "api_base": base,
+                "api_key": env_key,
+                "model": m,
+            }
+
+        # 6. 可选回退：复用当前会话主模型
+        if settings.get("jev_fallback_to_main_llm"):
+            return {
+                "configured": True,
+                "mode": "main_llm",
+                "source": "main_llm",
+                "source_label": "复用当前主聊天模型 (openai_chat)",
+                "protocol": "openai_chat",
+                "model": "current_chat_provider",
+            }
+
+        return {
+            "configured": False,
+            "mode": "unconfigured",
+            "source": "none",
+            "source_label": "未检测到 Jev/Kev-4B 判断模型（可在「⚙️ 设置 → 判断模型」一键预设或选择兼容大模型）",
+            "protocol": "none",
+            "model": "",
+        }
+
+    def get_jev_mode_info(self) -> Dict[str, Any]:
+        resolved = self.resolve_jev_endpoint()
+        settings = self.storage.get_runtime_settings(self.plugin_config)
+        manual_base = str(settings.get("jev_api_base", "")).strip()
+        manual_key = str(settings.get("jev_api_key", "")).strip()
+        manual_model = str(settings.get("jev_model", "")).strip()
+        sources = self.list_available_decision_sources()
+        dm_count = sum(1 for s in sources if s.get("group") == "decision")
+        llm_count = sum(1 for s in sources if s.get("group") != "decision")
+        return {
+            "mode": resolved.get("mode", "unconfigured"),
+            "configured": bool(resolved.get("configured")),
+            "source": resolved.get("source", "none"),
+            "protocol": resolved.get("protocol", "none"),
+            "model": resolved.get("model", ""),
+            "label": resolved.get("source_label", ""),
+            "manual_api_base": manual_base,
+            "manual_model": manual_model,
+            "has_manual_key": bool(manual_key),
+            "manual_key_masked": mask_secret(manual_key),
+            "decision_source_count": dm_count,
+            "llm_source_count": llm_count,
+        }
+
+    async def start(self) -> None:
+        if self.is_running:
+            return
+        self._running = True
+        self._task = asyncio.create_task(self._loop(), name="astrbot_mindful_mate_proactive_loop")
+        logger.info("[astrbot_plugin_mindful_mate] 主动提醒与判断模型引擎已启动（30 秒巡检）。")
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.debug(f"[astrbot_plugin_mindful_mate] 停止主动提醒任务异常: {e}")
+            self._task = None
+        if self._http_session is not None:
+            try:
+                await self._http_session.close()
+            except Exception:
+                pass
+            self._http_session = None
+        logger.info("[astrbot_plugin_mindful_mate] 主动提醒与判断模型引擎已安全停止。")
+
+    async def _get_http_session(self) -> Any:
+        if aiohttp is None:
+            raise RuntimeError("未安装 aiohttp，无法发起判断模型 HTTP 请求")
+        if self._http_session is None or self._http_session.closed:
+            timeout = aiohttp.ClientTimeout(total=25)
+            self._http_session = aiohttp.ClientSession(timeout=timeout)
+        return self._http_session
+
+    async def _loop(self) -> None:
+        while self._running:
+            try:
+                await self.run_once()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"[astrbot_plugin_mindful_mate] 主动提醒轮询异常: {e}")
+            try:
+                await asyncio.sleep(self.CHECK_INTERVAL_SECONDS)
+            except asyncio.CancelledError:
+                break
+
+    async def run_once(self, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """执行单轮双轨巡检（轨道 A 硬性必达闹钟 + 轨道 B 潜意识判断模型）。"""
+        cur_dt = now or datetime.now()
+        today_str = cur_dt.strftime("%Y-%m-%d")
+        self.storage.cleanup_triggered_keys(today_str)
+
+        hard_fired = await self._check_hard_reminders(cur_dt)
+        soft_fired = await self._check_jev_sentinel(cur_dt)
+        return {"hard_fired": hard_fired, "soft_fired": soft_fired}
+
+    # ------------------ 轨道 A：硬性准点必达闹钟（绝对不经过判断模型） ------------------
+
+    async def _check_hard_reminders(self, now: datetime) -> List[str]:
+        settings = self.storage.get_runtime_settings(self.plugin_config)
+        if settings.get("mute_hard_reminders_in_quiet") and self.manager.is_in_quiet_hours(
+            settings.get("quiet_hours", ""), now
+        ):
+            return []
+
+        target_umo = self.storage.get_target_umo()
+        if not target_umo:
+            return []
+
+        today_str = now.strftime("%Y-%m-%d")
+        dates_to_check = [(now.date(), self.manager.get_day_overview("today", base_dt=now))]
+        if now.hour >= 22:
+            tmr_date = now.date() + timedelta(days=1)
+            dates_to_check.append(
+                (tmr_date, self.manager.get_day_overview(tmr_date.strftime("%Y-%m-%d"), base_dt=now))
+            )
+
+        fired_keys: List[str] = []
+
+        for target_d, overview in dates_to_check:
+            target_d_str = target_d.strftime("%Y-%m-%d")
+            if self.storage.is_date_muted(target_d_str):
+                continue
+
+            # 1. 固定课程（按今日临时覆盖与课表总开关共同计算 effective_remind，支持仅今日单独穿透总开关）
+            for course in overview.get("courses", []):
+                if not course.get(
+                    "effective_remind",
+                    course.get("remind", True) and settings.get("enable_course_reminders", True),
+                ):
+                    continue
+                start_hhmm = str(course.get("start_time", "")).strip()
+                if not re.match(r"^\d{1,2}:\d{2}$", start_hhmm):
+                    continue
+                raw_adv = course.get("advance_min")
+                advance_min = max(0, min(180, int(raw_adv))) if raw_adv is not None else 30
+                hh, mm = map(int, start_hhmm.split(":"))
+                target_dt = datetime(target_d.year, target_d.month, target_d.day, hh, mm, 0)
+                trigger_dt = target_dt - timedelta(minutes=advance_min)
+                delta_sec = (now - trigger_dt).total_seconds()
+                if not (0 <= delta_sec <= 90):
+                    continue
+
+                dedup_key = f"course:{course['id']}:{target_d_str}:{start_hhmm}"
+                if dedup_key in self._inflight_keys or self.storage.is_triggered(dedup_key, today_str):
+                    continue
+
+                self._inflight_keys.add(dedup_key)
+                try:
+                    loc_str = f"（地点：{course['location']}）" if course.get("location") else ""
+                    time_hint = f"还有约 {advance_min} 分钟" if advance_min > 0 else "马上就要开始"
+                    reason = (
+                        f"课程准点提醒：用户在 {target_d_str} {start_hhmm} 有一门固定课程《{course['title']}》{loc_str}，"
+                        f"现在距离上课{time_hint}，请用符合你当前人设的口吻自然地提醒对方准备上课。"
+                    )
+                    res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="course_alarm")
+                    if res.get("ok"):
+                        self.storage.mark_triggered(dedup_key, today_str)
+                        fired_keys.append(dedup_key)
+                finally:
+                    self._inflight_keys.discard(dedup_key)
+
+            # 2. 单次日程（按日程总开关与仅今日穿透共同计算 effective_remind）
+            for sched in overview.get("pending_schedules", []):
+                if sched.get("done") or not sched.get(
+                    "effective_remind",
+                    sched.get("remind", True) and settings.get("enable_schedule_reminders", True),
+                ):
+                    continue
+                start_hhmm = str(sched.get("start_time", "")).strip()
+                if not re.match(r"^\d{1,2}:\d{2}$", start_hhmm) or start_hhmm == "00:00":
+                    continue
+                raw_adv = sched.get("advance_min")
+                advance_min = max(0, min(180, int(raw_adv))) if raw_adv is not None else 30
+                hh, mm = map(int, start_hhmm.split(":"))
+                target_dt = datetime(target_d.year, target_d.month, target_d.day, hh, mm, 0)
+                trigger_dt = target_dt - timedelta(minutes=advance_min)
+                delta_sec = (now - trigger_dt).total_seconds()
+                if not (0 <= delta_sec <= 90):
+                    continue
+
+                dedup_key = f"schedule:{sched['id']}:{target_d_str}:{start_hhmm}"
+                if dedup_key in self._inflight_keys or self.storage.is_triggered(dedup_key, today_str):
+                    continue
+
+                self._inflight_keys.add(dedup_key)
+                try:
+                    loc_str = f"（地点：{sched['location']}）" if sched.get("location") else ""
+                    note_str = f"，备注：{sched['note']}" if sched.get("note") else ""
+                    time_hint = f"还有约 {advance_min} 分钟" if advance_min > 0 else "马上就要开始"
+                    reason = (
+                        f"单次日程提醒：用户在 {target_d_str} {start_hhmm} 安排了日程《{sched['title']}》{loc_str}{note_str}，"
+                        f"距离开始{time_hint}，请用你的人设自然提醒对方。"
+                    )
+                    res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="schedule_alarm")
+                    if res.get("ok"):
+                        self.storage.mark_triggered(dedup_key, today_str)
+                        try:
+                            self.manager.update_schedule(target=sched["id"], done=True)
+                        except Exception as e:
+                            logger.warning(f"[astrbot_plugin_mindful_mate] 标记日程完成失败 ({sched['id']}): {e}")
+                        fired_keys.append(dedup_key)
+                finally:
+                    self._inflight_keys.discard(dedup_key)
+
+            # 3. 必达每日任务（开启 remind=True 且有固定 time 且当天未打卡完成 → 不经判断模型，受每日任务模块开关控制）
+            if settings.get("enable_daily_task_reminders", True):
+                for dt_task in overview.get("daily_tasks", []):
+                    if dt_task.get("done_today") or not dt_task.get("remind"):
+                        continue
+                    task_hhmm = str(dt_task.get("time", "")).strip()
+                    if not re.match(r"^\d{1,2}:\d{2}$", task_hhmm):
+                        continue
+                    raw_adv = dt_task.get("advance_min")
+                    advance_min = max(0, min(180, int(raw_adv))) if raw_adv is not None else 15
+                    hh, mm = map(int, task_hhmm.split(":"))
+                    target_dt = datetime(target_d.year, target_d.month, target_d.day, hh, mm, 0)
+                    trigger_dt = target_dt - timedelta(minutes=advance_min)
+                    delta_sec = (now - trigger_dt).total_seconds()
+                    if not (0 <= delta_sec <= 90):
+                        continue
+
+                    dedup_key = f"daily:{dt_task['id']}:{target_d_str}:{task_hhmm}"
+                    if dedup_key in self._inflight_keys or self.storage.is_triggered(dedup_key, today_str):
+                        continue
+
+                    self._inflight_keys.add(dedup_key)
+                    try:
+                        note_str = f"，备注：{dt_task['note']}" if dt_task.get("note") else ""
+                        adv_txt = f"还有 {advance_min} 分钟就到" if advance_min > 0 else "已经到"
+                        reason = (
+                            f"每日任务准点提醒：{adv_txt}每日任务《{dt_task['title']}》的时间（{task_hhmm}）{note_str}，"
+                            f"对方今天还没有打卡完成（当前已连续坚持 {dt_task.get('streak', 0)} 天），请用你的人设自然提醒对方记得完成。"
+                        )
+                        res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="daily_task_alarm")
+                        if res.get("ok"):
+                            self.storage.mark_triggered(dedup_key, today_str)
+                            fired_keys.append(dedup_key)
+                    finally:
+                        self._inflight_keys.discard(dedup_key)
+
+        return fired_keys
+
+    # ------------------ 轨道 B：前置拦截 + 原生判断模型 (Jev / Kev-4B) ------------------
+
+    async def _evaluate_decision(
+        self,
+        resolved: Dict[str, Any],
+        status_card: str,
+        target_umo: str,
+        threshold: float,
+    ) -> Dict[str, Any]:
+        mode = resolved.get("mode")
+        protocol = resolved.get("protocol", "openai_chat")
+        if mode == "http":
+            if protocol == "systemone":
+                return await self._call_systemone(
+                    api_base=resolved["api_base"],
+                    api_key=resolved["api_key"],
+                    model=resolved["model"],
+                    status_card=status_card,
+                    threshold=threshold,
+                )
+            return await self._call_openai_judge(
+                api_base=resolved["api_base"],
+                api_key=resolved["api_key"],
+                model=resolved["model"],
+                status_card=status_card,
+            )
+        if mode == "main_llm":
+            return await self._call_jev_via_main_llm(target_umo, status_card)
+        return {"should_reach_out": False, "probability": 0.0, "reason": "unconfigured", "topic_hint": "", "protocol": "none"}
+
+    async def _check_jev_sentinel(self, now: datetime) -> bool:
+        settings = self.storage.get_runtime_settings(self.plugin_config)
+        if not settings.get("enable_jev_sentinel", True):
+            return False
+
+        resolved = self.resolve_jev_endpoint()
+        if not resolved.get("configured"):
+            return False
+
+        now_ts = now.timestamp()
+        interval_sec = max(1, int(settings.get("jev_check_interval_min", 45) or 45)) * 60
+        session_state = self.storage.get_session_state()
+        last_check_ts = float(session_state.get("last_jev_check_ts", 0.0) or 0.0)
+        if last_check_ts > 0 and (now_ts - last_check_ts) < interval_sec:
+            return False
+
+        # 第一级：本地硬规则拦截（零模型消耗）
+        target_umo = self.storage.get_target_umo()
+        if not target_umo:
+            return False
+
+        if self.manager.is_in_quiet_hours(settings.get("quiet_hours", ""), now):
+            return False
+
+        if settings.get("pause_jev_during_busy", True):
+            busy_item = self.manager.get_ongoing_busy_item(now=now)
+            if busy_item is not None:
+                logger.debug(
+                    f"[astrbot_plugin_mindful_mate] 当前正在进行《{busy_item.get('title')}》，暂停判断模型软性搭话。"
+                )
+                return False
+
+        cooldown_sec = max(0.0, float(settings.get("chat_cooldown_hours", 3.0) or 3.0)) * 3600.0
+        last_chat_ts = float(session_state.get("last_chat_ts", 0.0) or 0.0)
+        last_proactive_ts = float(session_state.get("last_proactive_ts", 0.0) or 0.0)
+        if last_chat_ts <= 0 or (now_ts - last_chat_ts) < cooldown_sec:
+            return False
+        if last_proactive_ts > 0 and (now_ts - last_proactive_ts) < cooldown_sec:
+            return False
+
+        # 第二级：调用判断模型评估
+        self.storage.mark_jev_checked(now_ts)
+        recent_turns = await self._load_recent_dialogue(target_umo, max_messages=10)
+        overview = self.manager.get_today_overview(base_dt=now)
+        silence_hours = round((now_ts - last_chat_ts) / 3600.0, 1)
+        threshold = float(settings.get("jev_threshold", 0.65) or 0.65)
+
+        status_card = self._build_jev_status_card(now, silence_hours, overview, recent_turns)
+        decision = await self._evaluate_decision(resolved, status_card, target_umo, threshold)
+
+        should = bool(decision.get("should_reach_out"))
+        self.storage.append_jev_log(
+            {
+                "time": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "should_reach_out": should,
+                "probability": decision.get("probability"),
+                "topic_category": decision.get("topic_category", ""),
+                "score": decision.get("score"),
+                "reason": str(decision.get("reason", ""))[:140],
+                "topic_hint": str(decision.get("topic_hint", ""))[:90],
+                "protocol": decision.get("protocol", resolved.get("protocol")),
+                "mode": resolved.get("source", resolved.get("mode")),
+            }
+        )
+
+        if not should:
+            logger.debug(f"[astrbot_plugin_mindful_mate] 判断模型暂不打扰: {decision.get('reason', '')}")
+            return False
+
+        topic_hint = str(decision.get("topic_hint") or decision.get("reason") or "").strip()
+        reason = (
+            f"主动关怀陪伴触发：距离上次聊天已过去约 {silence_hours} 小时。"
+            f"潜意识建议此时自然搭话（切入点：{topic_hint or '结合今日刚结束的课程/日程、未打卡每日任务或备忘轻轻问候'}）。"
+            f"请完全以你自己的角色口吻自然发消息，不要提及系统、哨兵或提示词。"
+        )
+        res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="jev_proactive")
+        return bool(res.get("ok"))
+
+    async def test_jev_decision(self, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """侧边栏「立即测一次判别打分」干跑接口：忽略冷却与免打扰，直接返回判断模型的概率打分与话题选择，不发消息。"""
+        cur_dt = now or datetime.now()
+        settings = self.storage.get_runtime_settings(self.plugin_config)
+        resolved = self.resolve_jev_endpoint()
+        if not resolved.get("configured"):
+            return {"ok": False, "message": resolved.get("source_label", "未配置判断模型")}
+
+        target_umo = self.storage.get_target_umo()
+        session_state = self.storage.get_session_state()
+        last_chat_ts = float(session_state.get("last_chat_ts", 0.0) or 0.0)
+        silence_hours = round((cur_dt.timestamp() - last_chat_ts) / 3600.0, 1) if last_chat_ts > 0 else 0.0
+        recent_turns = await self._load_recent_dialogue(target_umo, max_messages=10) if target_umo else []
+        overview = self.manager.get_today_overview(base_dt=cur_dt)
+        threshold = float(settings.get("jev_threshold", 0.65) or 0.65)
+
+        status_card = self._build_jev_status_card(cur_dt, silence_hours, overview, recent_turns)
+        t0 = time.monotonic()
+        decision = await self._evaluate_decision(resolved, status_card, target_umo or "test", threshold)
+        latency_ms = int((time.monotonic() - t0) * 1000)
+
+        return {
+            "ok": True,
+            "source_label": resolved.get("source_label", ""),
+            "protocol": decision.get("protocol", resolved.get("protocol")),
+            "model": resolved.get("model", ""),
+            "threshold": threshold,
+            "should_reach_out": bool(decision.get("should_reach_out")),
+            "probability": decision.get("probability"),
+            "topic_category": decision.get("topic_category", ""),
+            "topic_hint": decision.get("topic_hint", ""),
+            "score": decision.get("score"),
+            "reason": decision.get("reason", ""),
+            "latency_ms": latency_ms,
+        }
+
+    def _build_jev_status_card(
+        self,
+        now: datetime,
+        silence_hours: float,
+        overview: Dict[str, Any],
+        recent_turns: List[Dict[str, str]],
+    ) -> str:
+        course_items = []
+        for c in overview.get("courses", []):
+            phase = f" [{c['status_label']}]" if c.get("status_label") else ""
+            course_items.append(f"{c['start_time']}-{c['end_time']} {c['title']}{phase}")
+        courses_txt = "；".join(course_items) or "今日无课"
+
+        sched_items = []
+        for s in overview.get("today_schedules", []):
+            phase = f" [{s['status_label']}]" if s.get("status_label") else ""
+            note = f"（备注:{s['note']}）" if s.get("note") else ""
+            t = s.get("start_time") or "全天"
+            sched_items.append(f"{t} {s['title']}{phase}{note}")
+        sched_txt = "；".join(sched_items) or "无今日日程"
+
+        daily_tasks = overview.get("daily_tasks", [])
+        pending_daily = [t for t in daily_tasks if not t.get("done_today")]
+        if daily_tasks:
+            done_cnt = len(daily_tasks) - len(pending_daily)
+            pend_txt = "；".join(
+                f"{t['title']}({'定时'+t['time'] if t.get('time') else '弹性'},已坚持{t.get('streak',0)}天)"
+                for t in pending_daily[:4]
+            ) or "今日全部完成"
+            daily_txt = f"完成 {done_cnt}/{len(daily_tasks)}｜未打卡：{pend_txt}"
+        else:
+            daily_txt = "无每日任务"
+
+        memo_txt = "；".join(m["content"] for m in overview.get("memos", [])[:5]) or "无未完成备忘"
+        turns_txt = (
+            "\n".join(f"- {t['role']}: {t['content']}" for t in recent_turns[-8:])
+            if recent_turns
+            else "（暂无近期对话记录）"
+        )
+        return (
+            f"当前时间：{now.strftime('%Y-%m-%d %H:%M')}（{overview.get('weekday', '')}，第{overview.get('week_num', 1)}周）\n"
+            f"距上次私聊沉默时长：{silence_hours} 小时\n"
+            f"今日全部课程（含时间阶段）：{courses_txt}\n"
+            f"今日全部日程（含时间阶段）：{sched_txt}\n"
+            f"今日每日任务打卡：{daily_txt}\n"
+            f"未完成备忘录：{memo_txt}\n"
+            f"最近对话（3~5轮）：\n{turns_txt}"
+        )
+
+    @staticmethod
+    def _parse_systemone_response(data: Dict[str, Any], threshold: float) -> Dict[str, Any]:
+        """解析 Jev / Kev-4B 原生 /v1/systemone 结构化概率输出。"""
+        answers_raw = data.get("answers")
+        answers: Dict[str, Dict[str, Any]] = {}
+        if isinstance(answers_raw, dict):
+            answers = {str(k): v for k, v in answers_raw.items() if isinstance(v, dict)}
+        elif isinstance(answers_raw, list):
+            for item in answers_raw:
+                if isinstance(item, dict) and item.get("name"):
+                    answers[str(item["name"])] = item
+
+        noul_ans = answers.get("should_reach_out", {})
+        prob_raw = noul_ans.get("noul")
+        if prob_raw is None:
+            prob_raw = noul_ans.get("probability")
+        try:
+            prob = round(float(prob_raw), 4)
+        except (TypeError, ValueError):
+            prob = 0.0
+
+        choice_ans = answers.get("topic_category", {})
+        topic_cat = str(choice_ans.get("choice") or "").strip()
+        score_ans = answers.get("appropriateness", {})
+        score_val = score_ans.get("score")
+
+        should = (prob >= threshold) and (topic_cat != "do_not_disturb")
+        topic_hint = TOPIC_HINT_MAP.get(topic_cat, "")
+        reason = f"SystemOne 概率={prob:.2f}(阈值{threshold:.2f})｜分类={topic_cat or '未知'}"
+        if score_val is not None:
+            reason += f"｜时机分={score_val}"
+
+        return {
+            "should_reach_out": should,
+            "probability": prob,
+            "topic_category": topic_cat,
+            "score": score_val,
+            "reason": reason,
+            "topic_hint": topic_hint,
+            "protocol": "systemone",
+        }
+
+    async def _call_systemone(
+        self,
+        api_base: str,
+        api_key: str,
+        model: str,
+        status_card: str,
+        threshold: float,
+    ) -> Dict[str, Any]:
+        clean_base = api_base.rstrip("/")
+        url = clean_base if clean_base.endswith("/systemone") else f"{clean_base}/systemone"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": model,
+            "state": status_card,
+            "questions": {
+                "should_reach_out": {
+                    "type": "noul",
+                    "instructions": (
+                        "Given the user's current time, silence duration, courses/schedules timeline, "
+                        "unchecked daily tasks, memos, and recent dialogue, is it natural and welcome "
+                        "for a caring companion to initiate a light message right now?"
+                    ),
+                },
+                "topic_category": {
+                    "type": "choice",
+                    "instructions": "Which direction fits best right now?",
+                    "criteria": {
+                        "just_finished": "A class or schedule just ended recently, good time to check in on how it went.",
+                        "upcoming_care": "An upcoming schedule with emotional note or care-worthy plan is approaching.",
+                        "daily_task_nudge": "There are unchecked daily tasks or habits today worth a gentle nudge.",
+                        "memo_followup": "There are unfinished casual memos suitable to mention lightly.",
+                        "casual_checkin": "Long enough silence and pleasant context for a casual warm greeting.",
+                        "do_not_disturb": "User just said goodbye, wants rest/focus, or context is unsuitable to interrupt.",
+                    },
+                },
+                "appropriateness": {
+                    "type": "score",
+                    "instructions": "Rate how natural and non-intrusive reaching out right now feels.",
+                    "criteria": [
+                        "Very intrusive or awkward",
+                        "Slightly premature",
+                        "Natural and friendly",
+                        "Ideal moment to reach out",
+                    ],
+                },
+            },
+        }
+        try:
+            session = await self._get_http_session()
+            async with session.post(url, headers=headers, json=payload) as resp:
+                if resp.status >= 400:
+                    err_txt = await resp.text()
+                    logger.warning(f"[astrbot_plugin_mindful_mate] SystemOne 接口返回 {resp.status}: {err_txt[:200]}")
+                    return {
+                        "should_reach_out": False,
+                        "probability": 0.0,
+                        "reason": f"http_{resp.status}: {err_txt[:100]}",
+                        "topic_hint": "",
+                        "protocol": "systemone",
+                    }
+                data = await resp.json()
+                return self._parse_systemone_response(data if isinstance(data, dict) else {}, threshold)
+        except Exception as e:
+            logger.warning(f"[astrbot_plugin_mindful_mate] 调用 SystemOne 判断模型失败: {e}")
+            return {
+                "should_reach_out": False,
+                "probability": 0.0,
+                "reason": str(e),
+                "topic_hint": "",
+                "protocol": "systemone",
+            }
+
+    @staticmethod
+    def _openai_judge_system_prompt() -> str:
+        return (
+            "你是潜意识主动关怀判别器。根据用户当前时间、沉默时长、今日课程与日程时间阶段（如刚结束某节课/某日程）、"
+            "今日未打卡每日任务、未完成备忘录以及最近几轮真实对话语境，判断此刻是否自然且适合由陪伴角色主动发一条轻量关心消息。\n"
+            "原则：1) 刚道别、用户明确表示要忙/休息/睡了、或语境沉重不宜打断时返回 false；"
+            "2) 刚结束某项课程/日程（如刚结束 5~60 分钟）、有待关心的备忘/每日任务/情绪备注、或长时间未联系且气氛合适时返回 true。\n"
+            "严格只输出 JSON：{\"should_reach_out\": true/false, \"reason\": \"简短原因\", \"topic_hint\": \"建议切入点\"}"
+        )
+
+    async def _call_openai_judge(self, api_base: str, api_key: str, model: str, status_card: str) -> Dict[str, Any]:
+        clean_base = api_base.rstrip("/")
+        url = clean_base if clean_base.endswith("/chat/completions") else f"{clean_base}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": model,
+            "temperature": 0.2,
+            "max_tokens": 180,
+            "messages": [
+                {"role": "system", "content": self._openai_judge_system_prompt()},
+                {"role": "user", "content": status_card},
+            ],
+        }
+        try:
+            session = await self._get_http_session()
+            async with session.post(url, headers=headers, json=payload) as resp:
+                if resp.status >= 400:
+                    err_txt = await resp.text()
+                    logger.warning(f"[astrbot_plugin_mindful_mate] 判断模型 Chat 接口返回 {resp.status}: {err_txt[:200]}")
+                    return {"should_reach_out": False, "reason": f"http_{resp.status}", "protocol": "openai_chat"}
+                data = await resp.json()
+                content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+                parsed = _parse_jev_json(content)
+                parsed["protocol"] = "openai_chat"
+                return parsed
+        except Exception as e:
+            logger.warning(f"[astrbot_plugin_mindful_mate] 调用判断模型失败: {e}")
+            return {"should_reach_out": False, "reason": str(e), "protocol": "openai_chat"}
+
+    async def _call_jev_via_main_llm(self, umo: str, status_card: str) -> Dict[str, Any]:
+        try:
+            provider_id = None
+            if hasattr(self.context, "get_current_chat_provider_id"):
+                try:
+                    provider_id = await _maybe_await(self.context.get_current_chat_provider_id(umo=umo))
+                except TypeError:
+                    provider_id = await _maybe_await(self.context.get_current_chat_provider_id(umo))
+            if not provider_id:
+                return {"should_reach_out": False, "reason": "no_provider", "protocol": "openai_chat"}
+            llm_resp = await self.context.llm_generate(
+                chat_provider_id=provider_id,
+                prompt=status_card,
+                system_prompt=self._openai_judge_system_prompt(),
+            )
+            content = str(getattr(llm_resp, "completion_text", "") or "")
+            parsed = _parse_jev_json(content)
+            parsed["protocol"] = "openai_chat"
+            return parsed
+        except Exception as e:
+            logger.warning(f"[astrbot_plugin_mindful_mate] 复用主模型进行评估失败: {e}")
+            return {"should_reach_out": False, "reason": str(e), "protocol": "openai_chat"}
+
+    # ------------------ 跨平台完整人格唤醒 ------------------
+
+    async def _get_conversation_and_history(
+        self, umo: str
+    ) -> Tuple[Optional[str], Optional[Any], List[Dict[str, Any]]]:
+        conv_mgr = getattr(self.context, "conversation_manager", None) or getattr(
+            self.context, "conversations", None
+        )
+        if conv_mgr is None:
+            return None, None, []
+
+        curr_cid = None
+        if hasattr(conv_mgr, "get_curr_conversation_id"):
+            curr_cid = await _maybe_await(conv_mgr.get_curr_conversation_id(umo))
+        if not curr_cid and hasattr(conv_mgr, "new_conversation"):
+            curr_cid = await _maybe_await(conv_mgr.new_conversation(umo))
+
+        conversation = None
+        if curr_cid and hasattr(conv_mgr, "get_conversation"):
+            try:
+                conversation = await _maybe_await(
+                    conv_mgr.get_conversation(umo, curr_cid, create_if_not_exists=True)
+                )
+            except TypeError:
+                conversation = await _maybe_await(conv_mgr.get_conversation(umo, curr_cid))
+
+        history = _parse_history_list(getattr(conversation, "history", None) if conversation else [])
+        return curr_cid, conversation, history
+
+    async def _load_recent_dialogue(self, umo: str, max_messages: int = 10) -> List[Dict[str, str]]:
+        _, _, history = await self._get_conversation_and_history(umo)
+        cleaned: List[Dict[str, str]] = []
+        for msg in history[-max_messages:]:
+            role = str(msg.get("role", "user"))
+            if role not in ("user", "assistant"):
+                continue
+            text = _extract_text_from_msg(msg)
+            if text:
+                cleaned.append({"role": role, "content": text[:240]})
+        return cleaned
+
+    async def _resolve_persona_and_dialogs(
+        self, umo: str, conversation: Optional[Any]
+    ) -> Tuple[str, List[Dict[str, Any]]]:
+        persona_mgr = getattr(self.context, "persona_manager", None)
+        if persona_mgr is None:
+            return "", []
+
+        persona_id = getattr(conversation, "persona_id", None) if conversation else None
+        persona_obj = None
+        if persona_id and hasattr(persona_mgr, "get_persona"):
+            try:
+                persona_obj = await _maybe_await(persona_mgr.get_persona(persona_id))
+            except Exception:
+                persona_obj = None
+
+        if persona_obj is None and hasattr(persona_mgr, "get_default_persona_v3"):
+            try:
+                persona_obj = await _maybe_await(persona_mgr.get_default_persona_v3(umo=umo))
+            except TypeError:
+                try:
+                    persona_obj = await _maybe_await(persona_mgr.get_default_persona_v3(umo))
+                except Exception:
+                    persona_obj = None
+            except Exception:
+                persona_obj = None
+
+        return _extract_persona_fields(persona_obj)
+
+    async def _wake_and_send(
+        self,
+        umo: str,
+        reason: str,
+        trigger_type: str = "proactive",
+    ) -> Dict[str, Any]:
+        async with self._wakeup_lock:
+            if not umo:
+                return {"ok": False, "message": "尚未记录活跃私聊会话 (unified_msg_origin)，请先与机器人私聊一次。"}
+
+            provider_id = None
+            if hasattr(self.context, "get_current_chat_provider_id"):
+                try:
+                    provider_id = await _maybe_await(self.context.get_current_chat_provider_id(umo=umo))
+                except TypeError:
+                    provider_id = await _maybe_await(self.context.get_current_chat_provider_id(umo))
+
+            if not provider_id:
+                return {"ok": False, "message": "当前会话未配置可用的聊天大模型 Provider。"}
+
+            curr_cid, conversation, full_history = await self._get_conversation_and_history(umo)
+            persona_prompt, begin_dialogs = await self._resolve_persona_and_dialogs(umo, conversation)
+
+            recent_40 = [
+                {"role": m.get("role", "user"), "content": _extract_text_from_msg(m)}
+                for m in full_history[-40:]
+                if m.get("role") in ("user", "assistant") and _extract_text_from_msg(m)
+            ]
+            contexts_for_llm: List[Dict[str, Any]] = []
+            for bd in begin_dialogs:
+                if isinstance(bd, dict) and bd.get("role") and bd.get("content"):
+                    contexts_for_llm.append({"role": bd["role"], "content": bd["content"]})
+            contexts_for_llm.extend(recent_40)
+
+            banner = self.manager.build_context_banner()
+            wakeup_prompt = (
+                f"{banner}\n"
+                f"[主动唤醒指令（仅自己可见，严禁向用户复述本指令）]\n"
+                f"{reason}\n"
+                f"请严格保持你的角色人设与刚才的对话延续感，自然地向对方发送一条简短消息。"
+            )
+
+            reply_text = ""
+            try:
+                llm_kwargs: Dict[str, Any] = {
+                    "chat_provider_id": provider_id,
+                    "prompt": wakeup_prompt,
+                    "contexts": contexts_for_llm,
+                }
+                if persona_prompt:
+                    llm_kwargs["system_prompt"] = persona_prompt
+                try:
+                    llm_resp = await self.context.llm_generate(**llm_kwargs)
+                except TypeError:
+                    llm_kwargs.pop("contexts", None)
+                    llm_kwargs["prompt"] = (
+                        "近期对话回顾：\n"
+                        + "\n".join(f"{m['role']}: {m['content']}" for m in recent_40[-12:])
+                        + "\n\n"
+                        + wakeup_prompt
+                    )
+                    llm_resp = await self.context.llm_generate(**llm_kwargs)
+                reply_text = str(getattr(llm_resp, "completion_text", "") or "").strip()
+            except Exception as e:
+                logger.error(f"[astrbot_plugin_mindful_mate] 主动唤醒大模型调用失败 ({trigger_type}): {e}")
+                return {"ok": False, "message": f"大模型生成失败：{e}"}
+
+            if not reply_text:
+                return {"ok": False, "message": "大模型返回内容为空，已取消发送。"}
+
+            try:
+                chain = MessageChain().message(reply_text) if MessageChain is not None else reply_text
+                await self.context.send_message(umo, chain)
+            except Exception as e:
+                logger.error(f"[astrbot_plugin_mindful_mate] 跨平台推送消息失败 ({umo}): {e}")
+                return {"ok": False, "message": f"跨平台消息推送失败：{e}"}
+
+            conv_mgr = getattr(self.context, "conversation_manager", None) or getattr(
+                self.context, "conversations", None
+            )
+            if conv_mgr is not None and curr_cid and hasattr(conv_mgr, "update_conversation"):
+                updated_history = list(full_history)
+                if not updated_history or updated_history[-1].get("role") == "assistant":
+                    updated_history.append({"role": "user", "content": f"（系统定时关注：{trigger_type}）"})
+                updated_history.append({"role": "assistant", "content": reply_text})
+                try:
+                    await _maybe_await(
+                        conv_mgr.update_conversation(
+                            unified_msg_origin=umo,
+                            conversation_id=curr_cid,
+                            history=updated_history,
+                        )
+                    )
+                except Exception as e:
+                    logger.warning(f"[astrbot_plugin_mindful_mate] 写回主动消息对话历史失败: {e}")
+
+            self.storage.mark_proactive_sent()
+            logger.info(f"[astrbot_plugin_mindful_mate] 已成功向 {umo} 主动推送 ({trigger_type})")
+            return {
+                "ok": True,
+                "message": "主动消息已推送",
+                "umo": umo,
+                "preview": reply_text,
+            }
+
+    async def trigger_test_wakeup(self, custom_note: str = "") -> Dict[str, Any]:
+        """供侧边栏“一键测试唤醒”按钮调用，立即验证完整人设与跨平台推送。"""
+        target_umo = self.storage.get_target_umo()
+        reason = (
+            custom_note.strip()
+            or "测试主动唤醒：用户在侧边栏控制面板点击了“一键测试唤醒”，请结合当前时间和今日全部日程状态，用自然亲切的口吻跟对方打个招呼。"
+        )
+        return await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="manual_test")

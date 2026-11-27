@@ -1,0 +1,3439 @@
+/**
+ * 智能课表与日程管家 - 前端视图脚本 (views/schedule-manager/app.js)
+ * 严格遵循 AstrBot 插件可视化视图安全与主题规范：
+ * 1. 通过 window.AstrBotPluginView Bridge SDK 与后端 API 通信，禁止直接访问父窗口 DOM。
+ * 2. 监听 window.AstrBotPluginView.onContext() 动态切换亮/暗色 CSS 变量。
+ */
+
+const PALETTE = [
+  "#4F46E5",
+  "#0EA5E9",
+  "#10B981",
+  "#F59E0B",
+  "#EC4899",
+  "#8B5CF6",
+  "#EF4444",
+  "#14B8A6",
+  "#F97316",
+  "#3B82F6",
+];
+
+const WEEKDAY_NAMES = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+
+const DEFAULT_PERIOD_TIMES = {
+  "1": { start: "08:00", end: "08:45" },
+  "2": { start: "08:55", end: "09:40" },
+  "3": { start: "10:00", end: "10:45" },
+  "4": { start: "10:55", end: "11:40" },
+  "5": { start: "14:00", end: "14:45" },
+  "6": { start: "14:55", end: "15:40" },
+  "7": { start: "16:00", end: "16:45" },
+  "8": { start: "16:55", end: "17:40" },
+  "9": { start: "19:00", end: "19:45" },
+  "10": { start: "19:55", end: "20:40" },
+  "11": { start: "20:50", end: "21:35" },
+  "12": { start: "21:45", end: "22:30" },
+};
+
+// 全局状态
+const state = {
+  config: {
+    semester_name: "2026-2027第一学期",
+    start_date: "2026-09-07",
+    total_weeks: 20,
+    enable_reminder: false,
+    remind_advance_minutes: 15,
+    period_times: { ...DEFAULT_PERIOD_TIMES },
+  },
+  courses: [],
+  events: [],
+  currentWeek: 1,
+  selectedWeek: 1,
+  eventsSortDesc: true,
+  editingPeriodsDraft: {},
+  activeProfileId: "default",
+  profiles: [{ id: "default", name: "默认课表", course_count: 0, is_active: true }],
+  slotFocusedCourseId: {},
+  todayDate: formatDateYMD(new Date()),
+  dayOverview: null,
+  memos: [],
+  dailyTasks: [],
+  availableProviders: [],
+  settings: {
+    enable_proactive_reminder: false,
+    enable_context_banner: true,
+    enable_course_reminders: true,
+    enable_schedule_reminders: true,
+    enable_daily_task_reminders: true,
+    default_course_advance_min: 30,
+    default_schedule_advance_min: 30,
+    quiet_hours: "00:30-08:00",
+    mute_hard_reminders_in_quiet: false,
+    pause_jev_during_busy: true,
+    enable_jev_sentinel: true,
+    jev_provider_id: "",
+    jev_protocol: "auto",
+    jev_threshold: 0.65,
+    jev_fallback_to_main_llm: false,
+    jev_api_base: "",
+    jev_model: "",
+    has_jev_api_key: false,
+    jev_api_key_masked: "",
+    jev_check_interval_min: 45,
+    chat_cooldown_hours: 3.0,
+  },
+  clearJevKeyPending: false,
+  sessionState: { active_umo: "", pinned_umo: "", target_umo: "", sessions: {}, jev_logs: [] },
+  proactiveRunning: false,
+  jevMode: { mode: "unconfigured", label: "检测中..." },
+  advanceSync: null,
+  eventFilter: "all",
+};
+
+function parseAdvanceMinutes(raw, fallback = 30) {
+  const num = parseInt(String(raw ?? "").trim(), 10);
+  if (isNaN(num)) return fallback;
+  return Math.max(0, Math.min(180, num));
+}
+
+// ==================== Bridge SDK 封装 ====================
+
+const PLUGIN_NAME = "astrbot_plugin_mindful_mate";
+
+function getBridge() {
+  return window.AstrBotPluginView || window.AstrBotPluginPage || null;
+}
+
+/**
+ * 等待 Bridge SDK 注入就绪（最多等待 800ms）
+ */
+async function waitForBridge(timeoutMs = 800) {
+  let b = getBridge();
+  if (b) return b;
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    await new Promise((r) => setTimeout(r, 40));
+    b = getBridge();
+    if (b) return b;
+  }
+  return null;
+}
+
+/**
+ * 统一通过 window.AstrBotPluginView 调用后端 API
+ * 1. 优先使用 window.AstrBotPluginView / window.AstrBotPluginPage Bridge SDK
+ * 2. 若宿主环境未及时暴露 Bridge 对象，自动回退到同源 Dashboard 插件网关 (/api/plug/astrbot_plugin_mindful_mate/<endpoint>)
+ */
+async function callBridgeApi(endpoint, method = "GET", payload = null) {
+  const bridge = await waitForBridge(400);
+  const cleanEndpoint = String(endpoint).replace(/^\/+/, "");
+  const upperMethod = String(method).toUpperCase();
+
+  if (bridge) {
+    if (upperMethod === "GET" && typeof bridge.apiGet === "function") {
+      return await bridge.apiGet(cleanEndpoint, payload || undefined);
+    }
+    if (upperMethod === "POST" && typeof bridge.apiPost === "function") {
+      return await bridge.apiPost(cleanEndpoint, payload || {});
+    }
+    if (typeof bridge.request === "function") {
+      return await bridge.request(cleanEndpoint, {
+        method: upperMethod,
+        body: payload,
+        data: payload,
+      });
+    }
+  }
+
+  // 同源 HTTP 网关回退（兼容直接访问或 Bridge 延迟挂载场景）
+  const fallbackUrls = [
+    `/api/plug/${PLUGIN_NAME}/${cleanEndpoint}`,
+    `/api/v1/plugins/extensions/${PLUGIN_NAME}/${cleanEndpoint}`,
+    `/${PLUGIN_NAME}/${cleanEndpoint}`,
+  ];
+
+  const headers = { "Content-Type": "application/json" };
+  try {
+    const token = localStorage.getItem("token") || localStorage.getItem("astrbot_token");
+    if (token) {
+      headers["Authorization"] = token.startsWith("Bearer ") ? token : `Bearer ${token}`;
+    }
+  } catch (_) {
+    // 受限 sandbox iframe 下忽略 localStorage 访问异常
+  }
+
+  let lastError = null;
+  for (const url of fallbackUrls) {
+    try {
+      const fetchOpts = {
+        method: upperMethod,
+        headers,
+        credentials: "include",
+      };
+      if (upperMethod !== "GET" && payload !== null) {
+        fetchOpts.body = JSON.stringify(payload);
+      }
+      const resp = await fetch(url, fetchOpts);
+      if (resp.status === 404) {
+        continue;
+      }
+      const data = await resp.json();
+      if (!resp.ok || data?.status === "error") {
+        throw new Error(data?.message || `HTTP ${resp.status}`);
+      }
+      return data;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  throw lastError || new Error("请求后端接口失败，请确认插件已在 AstrBot 中启用");
+}
+
+function applyThemeFromContext(ctx) {
+  if (!ctx || typeof ctx !== "object") return;
+  let theme = ctx.theme || ctx.colorMode || ctx.mode || "";
+  if (typeof ctx.isDark === "boolean") {
+    theme = ctx.isDark ? "dark" : "light";
+  }
+  const normalized = String(theme).toLowerCase().includes("dark") ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", normalized);
+}
+
+// ==================== 工具函数 ====================
+
+function showToast(message, type = "info") {
+  const container = document.getElementById("toastContainer");
+  if (!container) return;
+  const item = document.createElement("div");
+  item.className = `toast-item ${type}`;
+  item.textContent = message;
+  container.appendChild(item);
+  setTimeout(() => {
+    item.remove();
+  }, 3200);
+}
+
+function formatDateYMD(dateObj) {
+  const y = dateObj.getFullYear();
+  const m = String(dateObj.getMonth() + 1).padStart(2, "0");
+  const d = String(dateObj.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function parseDateYMD(ymdStr) {
+  if (!ymdStr) return new Date();
+  const parts = String(ymdStr).split("-").map(Number);
+  if (parts.length !== 3 || parts.some(isNaN)) return new Date();
+  return new Date(parts[0], parts[1] - 1, parts[2]);
+}
+
+function getSortedPeriodNumbers(periodTimesObj) {
+  const pt = periodTimesObj || state.config.period_times || DEFAULT_PERIOD_TIMES;
+  const nums = Object.keys(pt)
+    .map((k) => parseInt(k, 10))
+    .filter((n) => !isNaN(n) && n >= 1);
+  nums.sort((a, b) => a - b);
+  return nums.length ? nums : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+}
+
+function formatWeeksSummary(weeks) {
+  if (!Array.isArray(weeks) || weeks.length === 0) return "";
+  const sorted = [...new Set(weeks.map(Number))].sort((a, b) => a - b);
+  if (sorted.length === 1) return `第${sorted[0]}周`;
+
+  const minW = sorted[0];
+  const maxW = sorted[sorted.length - 1];
+  const isAllOdd = sorted.every((w) => w % 2 === 1);
+  const isAllEven = sorted.every((w) => w % 2 === 0);
+
+  const expectedOddCount = Math.floor((maxW - minW) / 2) + 1;
+  if (isAllOdd && sorted.length === expectedOddCount && sorted.length >= 3) {
+    return `${minW}-${maxW}单周`;
+  }
+  if (isAllEven && sorted.length === expectedOddCount && sorted.length >= 3) {
+    return `${minW}-${maxW}双周`;
+  }
+
+  // 合并连续区间
+  const ranges = [];
+  let start = sorted[0];
+  let prev = sorted[0];
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i] === prev + 1) {
+      prev = sorted[i];
+    } else {
+      ranges.push(start === prev ? `${start}` : `${start}-${prev}`);
+      start = sorted[i];
+      prev = sorted[i];
+    }
+  }
+  ranges.push(start === prev ? `${start}` : `${start}-${prev}`);
+  return `${ranges.join(",")}周`;
+}
+
+// ==================== 数据加载与同步 ====================
+
+async function loadOverview(preserveSelectedWeek = false) {
+  try {
+    const res = await callBridgeApi("overview", "GET");
+    const payload = res?.data && res.data.config ? res.data : res;
+    if (payload && payload.config) {
+      state.config = payload.config;
+    }
+    if (payload && Array.isArray(payload.courses)) {
+      state.courses = payload.courses;
+    }
+    if (payload && typeof payload.current_week === "number") {
+      state.currentWeek = payload.current_week;
+    }
+    if (payload && Array.isArray(payload.profiles)) {
+      state.profiles = payload.profiles;
+    }
+    if (payload && payload.active_profile_id) {
+      state.activeProfileId = payload.active_profile_id;
+    }
+    if (payload && payload.today_overview) {
+      if (state.todayDate === formatDateYMD(new Date())) {
+        state.dayOverview = payload.today_overview;
+      }
+    }
+    if (payload && Array.isArray(payload.memos)) {
+      state.memos = payload.memos;
+    }
+    if (payload && Array.isArray(payload.daily_tasks)) {
+      state.dailyTasks = payload.daily_tasks;
+    }
+    if (payload && Array.isArray(payload.available_providers)) {
+      state.availableProviders = payload.available_providers;
+    }
+    if (payload && payload.settings) {
+      state.settings = { ...state.settings, ...payload.settings };
+    }
+    if (payload && payload.session_state) {
+      state.sessionState = payload.session_state;
+    }
+    if (payload && typeof payload.proactive_running === "boolean") {
+      state.proactiveRunning = payload.proactive_running;
+    }
+    if (payload && payload.jev_mode) {
+      state.jevMode = payload.jev_mode;
+    }
+    if (payload && payload.advance_sync) {
+      state.advanceSync = payload.advance_sync;
+    }
+    const totalW = Math.max(1, Number(state.config.total_weeks) || 20);
+    if (!preserveSelectedWeek) {
+      state.selectedWeek = Math.min(Math.max(1, state.currentWeek), totalW);
+    } else {
+      state.selectedWeek = Math.min(Math.max(1, state.selectedWeek), totalW);
+    }
+
+    renderTopbar();
+    renderProfilesList();
+    renderScheduleGrid();
+    renderAllCoursesList();
+    renderTodayView();
+    renderMemosLists();
+    renderDailyTasksLists();
+    renderProactiveTab();
+    populateTargetCoursesSelect();
+  } catch (err) {
+    console.error("加载 overview 失败:", err);
+    showToast(`加载课表数据失败: ${err.message || err}`, "error");
+    renderTopbar();
+    renderScheduleGrid();
+    renderAllCoursesList();
+  }
+}
+
+async function loadEvents() {
+  try {
+    const res = await callBridgeApi("events", "GET");
+    const payload = res?.data && Array.isArray(res.data.events) ? res.data : res;
+    if (payload && Array.isArray(payload.events)) {
+      state.events = payload.events;
+    }
+    if (payload && payload.advance_sync) {
+      state.advanceSync = payload.advance_sync;
+    }
+    renderEventsList();
+    renderAdvanceSyncStatus();
+  } catch (err) {
+    console.error("加载 events 失败:", err);
+    showToast(`加载临时日程失败: ${err.message || err}`, "error");
+    renderEventsList();
+  }
+}
+
+// ==================== 顶部栏渲染 ====================
+
+function renderTopbar() {
+  const semesterTitleEl = document.getElementById("semesterTitle");
+  const currentWeekBadgeEl = document.getElementById("currentWeekBadge");
+  const courseCountBadgeEl = document.getElementById("courseCountBadge");
+  const weekSelectEl = document.getElementById("weekSelect");
+
+  if (semesterTitleEl) {
+    semesterTitleEl.textContent = state.config.semester_name || "未命名学期";
+  }
+
+  const uniqueCourseCount = new Set(
+    state.courses.map((c) => (c.name || "").trim()).filter(Boolean)
+  ).size;
+
+  // 渲染课表档案切换下拉框
+  const profileSelectEl = document.getElementById("profileSelect");
+  if (profileSelectEl && Array.isArray(state.profiles)) {
+    profileSelectEl.innerHTML = "";
+    for (const p of state.profiles) {
+      const isCurProf = p.id === state.activeProfileId || p.is_active;
+      const pCount = isCurProf ? uniqueCourseCount : p.course_count ?? 0;
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = `🗂️ ${p.name} (${pCount}门课)`;
+      if (isCurProf) {
+        opt.selected = true;
+      }
+      profileSelectEl.appendChild(opt);
+    }
+  }
+
+  const totalW = Math.max(1, Number(state.config.total_weeks) || 20);
+  const cw = state.currentWeek;
+  const parity = cw % 2 === 1 ? "单周" : "双周";
+  if (currentWeekBadgeEl) {
+    if (cw < 1) {
+      currentWeekBadgeEl.textContent = `未开学`;
+    } else if (cw > totalW) {
+      currentWeekBadgeEl.textContent = `已结课 (${cw}/${totalW}周)`;
+    } else {
+      currentWeekBadgeEl.textContent = `第 ${cw} 周 (${parity})`;
+    }
+  }
+
+  if (courseCountBadgeEl) {
+    courseCountBadgeEl.textContent =
+      uniqueCourseCount !== state.courses.length
+        ? `${uniqueCourseCount} 门课 / ${state.courses.length} 时段`
+        : `${uniqueCourseCount} 门课程`;
+  }
+
+  const syncModPill = (inputId, enabled) => {
+    const inp = document.getElementById(inputId);
+    if (!inp) return;
+    inp.checked = Boolean(enabled);
+    inp.closest(".module-toggle-pill")?.classList.toggle("is-off", !enabled);
+  };
+  syncModPill("ttCourseRemindToggle", state.settings?.enable_course_reminders !== false);
+  syncModPill("evtScheduleRemindToggle", state.settings?.enable_schedule_reminders !== false);
+  syncModPill("evtDailyRemindToggle", state.settings?.enable_daily_task_reminders !== false);
+
+  // 同步顶部主动陪伴快捷开关与判断模型状态徽章
+  const topReminderToggle = document.getElementById("topReminderToggle");
+  const topReminderLabel = document.getElementById("topReminderLabel");
+  const isRemindOn = Boolean(state.settings?.enable_proactive_reminder || state.proactiveRunning);
+  if (topReminderToggle) {
+    topReminderToggle.checked = isRemindOn;
+  }
+  if (topReminderLabel) {
+    topReminderLabel.textContent = state.proactiveRunning
+      ? "🔔 陪伴：运行"
+      : isRemindOn
+      ? "🔔 陪伴：启用"
+      : "🔕 陪伴：关";
+  }
+
+  const judgeBadge = document.getElementById("topJudgeBadgeBtn");
+  if (judgeBadge) {
+    const jm = state.jevMode || {};
+    judgeBadge.classList.remove("is-ready", "is-warn");
+    if (jm.configured) {
+      judgeBadge.classList.add("is-ready");
+      const shortModel = String(jm.model || jm.protocol || "已就绪").split("/").pop();
+      judgeBadge.textContent = `🧠 ${shortModel}`;
+    } else {
+      judgeBadge.classList.add("is-warn");
+      judgeBadge.textContent = "⚠️ 未配判断模型";
+    }
+  }
+
+  // 渲染 1~total_weeks 下拉选项
+  if (weekSelectEl) {
+    weekSelectEl.innerHTML = "";
+    for (let w = 1; w <= totalW; w++) {
+      const opt = document.createElement("option");
+      opt.value = String(w);
+      const wParity = w % 2 === 1 ? "单" : "双";
+      const isCur = w === cw ? " · 本周" : "";
+      opt.textContent = `第 ${w} 周 (${wParity}${isCur})`;
+      if (w === state.selectedWeek) {
+        opt.selected = true;
+      }
+      weekSelectEl.appendChild(opt);
+    }
+  }
+}
+
+// ==================== Tab 1：周课表 7列网格渲染 ====================
+
+function renderWeekDatesHeader() {
+  const startMonday = parseDateYMD(state.config.start_date);
+  const weekOffsetDays = (state.selectedWeek - 1) * 7;
+  const todayStr = formatDateYMD(new Date());
+
+  for (let day = 1; day <= 7; day++) {
+    const cellDate = new Date(startMonday);
+    cellDate.setDate(startMonday.getDate() + weekOffsetDays + (day - 1));
+    const m = cellDate.getMonth() + 1;
+    const d = cellDate.getDate();
+    const dateSpan = document.getElementById(`thDate${day}`);
+    const thEl = dateSpan ? dateSpan.closest("th") : null;
+    if (dateSpan) {
+      dateSpan.textContent = `${m}/${d}`;
+    }
+    if (thEl) {
+      const cellYmd = formatDateYMD(cellDate);
+      if (cellYmd === todayStr) {
+        thEl.classList.add("today-col");
+      } else {
+        thEl.classList.remove("today-col");
+      }
+    }
+  }
+}
+
+function renderScheduleGrid() {
+  renderWeekDatesHeader();
+
+  const tbody = document.getElementById("scheduleGridBody");
+  tbody.innerHTML = "";
+
+  const periodNums = getSortedPeriodNumbers(state.config.period_times);
+  const maxPeriod = periodNums[periodNums.length - 1] || 12;
+  const selWeek = state.selectedWeek;
+
+  // 构建 [day][period] 的课程映射与被跨行占用的标记
+  const skipMap = {}; // key: `${day}-${period}` -> true
+  const slotCoursesMap = {}; // key: `${day}-${period}` -> { span, courses: [] }
+
+  // 仅展示当前选中周生效的课程（非本周课程直接不显示）
+  const relevantCourses = state.courses.filter((c) => {
+    return Array.isArray(c.weeks) && c.weeks.map(Number).includes(selWeek);
+  });
+
+  relevantCourses.sort((a, b) => {
+    return (a.start_period || 1) - (b.start_period || 1);
+  });
+
+  for (const course of relevantCourses) {
+    const day = Math.min(7, Math.max(1, Number(course.day_of_week) || 1));
+    const sp = Math.max(1, Number(course.start_period) || 1);
+    const ep = Math.min(maxPeriod, Math.max(sp, Number(course.end_period) || sp));
+
+    // 检查该区间是否已被之前的卡片跨行覆盖
+    let conflictWithSpan = false;
+    for (let p = sp; p <= ep; p++) {
+      if (skipMap[`${day}-${p}`]) {
+        conflictWithSpan = true;
+        break;
+      }
+    }
+
+    const slotKey = `${day}-${sp}`;
+    if (!slotCoursesMap[slotKey]) {
+      if (!conflictWithSpan) {
+        const span = ep - sp + 1;
+        slotCoursesMap[slotKey] = { span, courses: [course] };
+        for (let p = sp + 1; p <= ep; p++) {
+          skipMap[`${day}-${p}`] = true;
+        }
+      } else {
+        // 如果部分节次冲突，降级为单节显示
+        if (!skipMap[slotKey]) {
+          slotCoursesMap[slotKey] = { span: 1, courses: [course] };
+        }
+      }
+    } else {
+      // 同一大节起始位置有多门课程（如单双周同位置不同课）
+      slotCoursesMap[slotKey].courses.push(course);
+    }
+  }
+
+  for (const pNum of periodNums) {
+    const tr = document.createElement("tr");
+
+    // 左侧节次时间列
+    const pInfo = (state.config.period_times && state.config.period_times[String(pNum)]) || {
+      start: "08:00",
+      end: "08:45",
+    };
+    const tdPeriod = document.createElement("td");
+    tdPeriod.className = "period-cell";
+    tdPeriod.innerHTML = `
+      <div class="period-num">第 ${pNum} 节</div>
+      <div class="period-time">${pInfo.start} - ${pInfo.end}</div>
+    `;
+    tr.appendChild(tdPeriod);
+
+    // 周一至周日 7 列
+    for (let day = 1; day <= 7; day++) {
+      const key = `${day}-${pNum}`;
+      if (skipMap[key]) {
+        continue;
+      }
+
+      const td = document.createElement("td");
+      td.className = "grid-slot-cell";
+      const slotData = slotCoursesMap[key];
+
+      if (slotData && slotData.courses.length > 0) {
+        if (slotData.span > 1) {
+          td.rowSpan = slotData.span;
+          td.style.height = `${slotData.span * 64}px`;
+        }
+
+        const totalInSlot = slotData.courses.length;
+        const stack = document.createElement("div");
+        stack.className =
+          totalInSlot > 1 ? "slot-cards-stack multi-course-drawer" : "slot-cards-stack";
+
+        // 确定哪一门课作为主卡展开（优先用户手动切换选中的课，否则默认第 1 门即本周生效课）
+        const savedFocusId = state.slotFocusedCourseId[key];
+        let focusedIdx = 0;
+        if (savedFocusId) {
+          const foundIdx = slotData.courses.findIndex((c) => c.id === savedFocusId);
+          if (foundIdx !== -1) focusedIdx = foundIdx;
+        }
+
+        slotData.courses.forEach((course, idx) => {
+          const isActive =
+            Array.isArray(course.weeks) && course.weeks.map(Number).includes(selWeek);
+          const isPrimary = totalInSlot === 1 || idx === focusedIdx;
+          const weeksText = formatWeeksSummary(course.weeks);
+
+          // 规避旧数据中 teacher 与 location 错位或重复显示的问题
+          const { cleanLoc, cleanTeacher } = normalizeLocationAndTeacher(
+            course.location,
+            course.teacher
+          );
+
+          const card = document.createElement("div");
+          card.style.backgroundColor = course.color || "#4F46E5";
+
+          if (isPrimary) {
+            card.className = `course-card primary-card ${
+              isActive ? "active-week" : "inactive-week"
+            }`;
+            const teacherHtml = cleanTeacher ? `<span>👤 ${escapeHtml(cleanTeacher)}</span>` : "";
+            const locHtml = cleanLoc ? `<span>📍 ${escapeHtml(cleanLoc)}</span>` : "";
+            const badgeLabel = isActive ? weeksText : `[非本周] ${weeksText}`;
+            const switchPillHtml =
+              totalInSlot > 1
+                ? `<span class="drawer-switch-hint" title="点击切换到同一时间段的另一门课">⇄ ${
+                    idx + 1
+                  }/${totalInSlot}</span>`
+                : "";
+
+            const advMin = course.advance_min !== undefined && course.advance_min !== null ? Number(course.advance_min) : 30;
+            const advLabel = advMin === 0 ? "准点 (0分钟)" : `提前 ${advMin} 分钟`;
+            const remindCornerHtml =
+              course.remind === false
+                ? `<span class="course-remind-corner" title="此课程闹钟已关闭（AI 仍知晓）">🔕</span>`
+                : `<span class="course-remind-corner" title="${advLabel}提醒">🔔</span>`;
+
+            card.innerHTML = `
+              ${remindCornerHtml}
+              ${switchPillHtml}
+              <div>
+                <div class="course-card-title">${escapeHtml(course.name)}</div>
+                <div class="course-card-meta">
+                  ${locHtml}
+                  ${teacherHtml}
+                </div>
+              </div>
+              <span class="course-card-badge">${escapeHtml(badgeLabel)}</span>
+            `;
+
+            if (totalInSlot > 1) {
+              const switchBtn = card.querySelector(".drawer-switch-hint");
+              if (switchBtn) {
+                switchBtn.addEventListener("click", (e) => {
+                  e.stopPropagation();
+                  const nextCourse = slotData.courses[(idx + 1) % totalInSlot];
+                  state.slotFocusedCourseId[key] = nextCourse.id;
+                  renderScheduleGrid();
+                });
+              }
+            }
+
+            card.addEventListener("click", (e) => {
+              e.stopPropagation();
+              openCourseModal(course);
+            });
+          } else {
+            // 底部折叠抽屉窄条：悬停或点击第 1 下即可展开为主卡，展开后再点可编辑
+            card.className = `course-card drawer-strip ${
+              isActive ? "active-week" : "inactive-week"
+            }`;
+            card.title = `点击展开查看《${course.name}》(${weeksText})`;
+            card.innerHTML = `
+              <span class="drawer-strip-title">▸ ${escapeHtml(course.name)}</span>
+              <span class="drawer-strip-week">${escapeHtml(weeksText)}</span>
+            `;
+
+            card.addEventListener("click", (e) => {
+              e.stopPropagation();
+              state.slotFocusedCourseId[key] = course.id;
+              renderScheduleGrid();
+            });
+          }
+
+          stack.appendChild(card);
+        });
+
+        td.appendChild(stack);
+      } else {
+        td.classList.add("empty-slot");
+        td.title = `点击添加 ${WEEKDAY_NAMES[day]} 第${pNum}节 课程`;
+        td.addEventListener("click", () => {
+          const defaultEnd = Math.min(maxPeriod, pNum + 1);
+          openCourseModal(null, {
+            day_of_week: day,
+            start_period: pNum,
+            end_period: defaultEnd,
+          });
+        });
+      }
+
+      tr.appendChild(td);
+    }
+
+    tbody.appendChild(tr);
+  }
+}
+
+function normalizeLocationAndTeacher(rawLoc, rawTeacher) {
+  let cleanLoc = String(rawLoc || "").trim();
+  let cleanTeacher = String(rawTeacher || "").trim();
+
+  // 如果 location 是 "天工南212 王新蕾"，而 teacher 为空或误存成了 "天工南212"
+  if (cleanLoc && /\s+/.test(cleanLoc)) {
+    const parts = cleanLoc.split(/\s+/).filter(Boolean);
+    if (parts.length === 2) {
+      const [p0, p1] = parts;
+      const p0IsRoom = /(\d|楼|室|馆|区|场|教|院|堂|实验室|中心)/.test(p0);
+      const p1IsRoom = /(\d|楼|室|馆|区|场|教|院|堂|实验室|中心)/.test(p1);
+      if (p0IsRoom && !p1IsRoom) {
+        if (!cleanTeacher || cleanTeacher === p0 || cleanTeacher === cleanLoc) {
+          return { cleanLoc: p0, cleanTeacher: p1 };
+        }
+      } else if (p1IsRoom && !p0IsRoom) {
+        if (!cleanTeacher || cleanTeacher === p1 || cleanTeacher === cleanLoc) {
+          return { cleanLoc: p1, cleanTeacher: p0 };
+        }
+      } else if (!cleanTeacher || cleanTeacher === p0) {
+        return { cleanLoc: p0, cleanTeacher: p1 };
+      }
+    }
+  }
+
+  // 如果 teacher 和 location 完全颠倒（例如 teacher="天工南212" 含数字/楼宇，而 location="王新蕾" 不含数字）
+  if (cleanLoc && cleanTeacher) {
+    if (cleanTeacher === cleanLoc) {
+      return { cleanLoc, cleanTeacher: "" };
+    }
+    const locLooksLikeRoom = /(\d|楼|室|馆|区|场|实验室|中心)/.test(cleanLoc);
+    const teacherLooksLikeRoom = /(\d|楼|室|馆|区|场|实验室|中心)/.test(cleanTeacher);
+    if (teacherLooksLikeRoom && !locLooksLikeRoom && cleanLoc.length <= 6) {
+      return { cleanLoc: cleanTeacher, cleanTeacher: cleanLoc };
+    }
+  }
+
+  return { cleanLoc, cleanTeacher };
+}
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+// ==================== 课程新增/编辑弹窗 ====================
+
+function renderColorPresets(selectedColor) {
+  const container = document.getElementById("colorPresets");
+  const colorInput = document.getElementById("courseColorInput");
+  container.innerHTML = "";
+  for (const hex of PALETTE) {
+    const swatch = document.createElement("button");
+    swatch.type = "button";
+    swatch.className = `color-swatch ${
+      hex.toLowerCase() === String(selectedColor).toLowerCase() ? "active" : ""
+    }`;
+    swatch.style.backgroundColor = hex;
+    swatch.addEventListener("click", () => {
+      colorInput.value = hex;
+      container.querySelectorAll(".color-swatch").forEach((el) => el.classList.remove("active"));
+      swatch.classList.add("active");
+    });
+    container.appendChild(swatch);
+  }
+}
+
+function populatePeriodSelects(startVal = 1, endVal = 2) {
+  const startSel = document.getElementById("courseStartPeriodSelect");
+  const endSel = document.getElementById("courseEndPeriodSelect");
+  const periodNums = getSortedPeriodNumbers(state.config.period_times);
+
+  startSel.innerHTML = "";
+  endSel.innerHTML = "";
+
+  for (const p of periodNums) {
+    const opt1 = document.createElement("option");
+    opt1.value = String(p);
+    opt1.textContent = `第 ${p} 节`;
+    if (p === Number(startVal)) opt1.selected = true;
+    startSel.appendChild(opt1);
+
+    const opt2 = document.createElement("option");
+    opt2.value = String(p);
+    opt2.textContent = `第 ${p} 节`;
+    if (p === Number(endVal)) opt2.selected = true;
+    endSel.appendChild(opt2);
+  }
+}
+
+function renderWeekPills(selectedWeeks = []) {
+  const container = document.getElementById("weekPillsContainer");
+  container.innerHTML = "";
+  const totalW = Math.max(1, Number(state.config.total_weeks) || 20);
+  const selectedSet = new Set(selectedWeeks.map(Number));
+
+  for (let w = 1; w <= totalW; w++) {
+    const pill = document.createElement("div");
+    pill.className = `week-pill ${selectedSet.has(w) ? "selected" : ""}`;
+    pill.dataset.week = String(w);
+    pill.textContent = `${w}周`;
+    pill.addEventListener("click", () => {
+      pill.classList.toggle("selected");
+    });
+    container.appendChild(pill);
+  }
+}
+
+function getSelectedWeekPills() {
+  const pills = document.querySelectorAll("#weekPillsContainer .week-pill.selected");
+  return Array.from(pills)
+    .map((el) => parseInt(el.dataset.week, 10))
+    .filter((n) => !isNaN(n))
+    .sort((a, b) => a - b);
+}
+
+function openCourseModal(course = null, prefill = {}) {
+  const modal = document.getElementById("courseModal");
+  const titleEl = document.getElementById("courseModalTitle");
+  const deleteBtn = document.getElementById("deleteCourseBtn");
+
+  const totalW = Math.max(1, Number(state.config.total_weeks) || 20);
+  const allWeeks = Array.from({ length: totalW }, (_, i) => i + 1);
+
+  if (course) {
+    titleEl.textContent = "编辑固定课程";
+    const { cleanLoc, cleanTeacher } = normalizeLocationAndTeacher(
+      course.location,
+      course.teacher
+    );
+    document.getElementById("courseIdInput").value = course.id || "";
+    document.getElementById("courseNameInput").value = course.name || "";
+    document.getElementById("courseTeacherInput").value = cleanTeacher;
+    document.getElementById("courseLocationInput").value = cleanLoc;
+    document.getElementById("courseDaySelect").value = String(course.day_of_week || 1);
+    const color = course.color || PALETTE[0];
+    document.getElementById("courseColorInput").value = color;
+    renderColorPresets(color);
+    populatePeriodSelects(course.start_period || 1, course.end_period || course.start_period || 2);
+    document.getElementById("courseRemindInput").checked = course.remind !== false;
+    document.getElementById("courseAdvanceSelect").value = String(
+      course.advance_min !== undefined && course.advance_min !== null ? course.advance_min : 30
+    );
+    renderWeekPills(Array.isArray(course.weeks) ? course.weeks : allWeeks);
+    deleteBtn.style.display = "inline-flex";
+  } else {
+    titleEl.textContent = prefill.name ? `为《${prefill.name}》增加上课时段` : "添加固定课程";
+    document.getElementById("courseIdInput").value = "";
+    document.getElementById("courseNameInput").value = prefill.name || "";
+    document.getElementById("courseTeacherInput").value = prefill.teacher || "";
+    document.getElementById("courseLocationInput").value = prefill.location || "";
+    document.getElementById("courseDaySelect").value = String(prefill.day_of_week || 1);
+    const randomColor = prefill.color || PALETTE[state.courses.length % PALETTE.length];
+    document.getElementById("courseColorInput").value = randomColor;
+    renderColorPresets(randomColor);
+    populatePeriodSelects(prefill.start_period || 1, prefill.end_period || 2);
+    document.getElementById("courseRemindInput").checked = true;
+    document.getElementById("courseAdvanceSelect").value = String(state.settings?.default_course_advance_min ?? 30);
+    renderWeekPills(allWeeks);
+    deleteBtn.style.display = "none";
+  }
+
+  modal.style.display = "flex";
+}
+
+async function handleSaveCourse(e) {
+  e.preventDefault();
+  const id = document.getElementById("courseIdInput").value.trim();
+  const name = document.getElementById("courseNameInput").value.trim();
+  const teacher = document.getElementById("courseTeacherInput").value.trim();
+  const location = document.getElementById("courseLocationInput").value.trim();
+  const day_of_week = parseInt(document.getElementById("courseDaySelect").value, 10) || 1;
+  const start_period = parseInt(document.getElementById("courseStartPeriodSelect").value, 10) || 1;
+  const end_period = parseInt(document.getElementById("courseEndPeriodSelect").value, 10) || start_period;
+  const color = document.getElementById("courseColorInput").value || "#4F46E5";
+  const remind = document.getElementById("courseRemindInput").checked;
+  const advance_min = parseAdvanceMinutes(
+    document.getElementById("courseAdvanceSelect").value,
+    state.settings?.default_course_advance_min ?? 30
+  );
+  const weeks = getSelectedWeekPills();
+
+  if (!name) {
+    showToast("请输入课程名称", "error");
+    return;
+  }
+  if (end_period < start_period) {
+    showToast("结束节次不能小于起始节次", "error");
+    return;
+  }
+  if (weeks.length === 0) {
+    showToast("请至少选择一个上课教学周次", "error");
+    return;
+  }
+
+  const coursePayload = {
+    name,
+    teacher,
+    location,
+    day_of_week,
+    start_period,
+    end_period,
+    weeks,
+    color,
+    remind,
+    advance_min,
+  };
+  if (id) {
+    coursePayload.id = id;
+  }
+
+  try {
+    await callBridgeApi("course/save", "POST", coursePayload);
+    showToast(`课程《${name}》已保存`, "success");
+    closeModal("courseModal");
+    await loadOverview(true);
+  } catch (err) {
+    showToast(`保存课程失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleDeleteCourse() {
+  const id = document.getElementById("courseIdInput").value.trim();
+  const name = document.getElementById("courseNameInput").value.trim();
+  if (!id) return;
+
+  try {
+    await callBridgeApi("course/delete", "POST", { id });
+    showToast(`已删除课程《${name}》`, "success");
+    closeModal("courseModal");
+    await loadOverview(true);
+  } catch (err) {
+    showToast(`删除课程失败: ${err.message || err}`, "error");
+  }
+}
+
+let clearConfirmTimer = null;
+
+async function handleClearAllCourses(triggerBtnId = "clearAllCoursesBtn") {
+  const btn = document.getElementById(triggerBtnId) || document.getElementById("clearAllCoursesBtn");
+  if (!state.courses.length) {
+    showToast("当前课表已经是空的", "info");
+    return;
+  }
+
+  // 采用按钮二次点击确认（兼容受限 iframe 禁用 window.confirm 的情况）
+  if (btn && btn.dataset.confirming !== "true") {
+    btn.dataset.confirming = "true";
+    const origText = btn.textContent;
+    btn.textContent = `⚠️ 确认清空 ${state.courses.length} 门课？`;
+    if (clearConfirmTimer) clearTimeout(clearConfirmTimer);
+    clearConfirmTimer = setTimeout(() => {
+      btn.dataset.confirming = "false";
+      btn.textContent = origText;
+    }, 3500);
+    return;
+  }
+
+  if (btn) {
+    btn.dataset.confirming = "false";
+    btn.textContent = "🗑️ 清空当前课表";
+  }
+
+  try {
+    const res = await callBridgeApi("course/delete", "POST", { clear_all: true });
+    const msg = res?.message || res?.data?.message || "已清空全部固定课程";
+    showToast(msg, "success");
+    await loadOverview(true);
+  } catch (err) {
+    showToast(`清空课表失败: ${err.message || err}`, "error");
+  }
+}
+
+// ==================== 全部固定课程总表（筛选、聚合卡片、弹窗添加/编辑） ====================
+
+function parseWeeksStringJS(expr, maxWeek = 20) {
+  const text = String(expr || "").trim();
+  if (!text) return Array.from({ length: Math.min(16, maxWeek) }, (_, i) => i + 1);
+  const weeksSet = new Set();
+  const segments = text.split(/[,，;；、\s]+/);
+  for (const seg of segments) {
+    if (!seg) continue;
+    const isOdd = seg.includes("单");
+    const isEven = seg.includes("双");
+    const rangeMatch = seg.match(/(\d+)\s*[-~至到]\s*(\d+)/);
+    if (rangeMatch) {
+      let s = parseInt(rangeMatch[1], 10);
+      let e = parseInt(rangeMatch[2], 10);
+      if (s > e) [s, e] = [e, s];
+      for (let w = Math.max(1, s); w <= Math.min(40, e); w++) {
+        if (isOdd && w % 2 === 0) continue;
+        if (isEven && w % 2 === 1) continue;
+        weeksSet.add(w);
+      }
+    } else {
+      const nums = seg.match(/\d+/g);
+      if (nums) {
+        nums.forEach((n) => {
+          const w = parseInt(n, 10);
+          if (w >= 1 && w <= 40) weeksSet.add(w);
+        });
+      }
+    }
+  }
+  const arr = Array.from(weeksSet).sort((a, b) => a - b);
+  return arr.length ? arr : Array.from({ length: Math.min(16, maxWeek) }, (_, i) => i + 1);
+}
+
+function renderAllCoursesList() {
+  const container = document.getElementById("allCoursesListContainer");
+  const counterEl = document.getElementById("coursesCounter");
+  const uniqueCourseCount = new Set(state.courses.map((c) => (c.name || "").trim())).size;
+  if (counterEl) {
+    counterEl.textContent =
+      uniqueCourseCount !== state.courses.length
+        ? `${uniqueCourseCount}门 / ${state.courses.length}时段`
+        : String(state.courses.length);
+  }
+  if (!container) return;
+
+  const keyword = (document.getElementById("courseSearchInput")?.value || "").trim().toLowerCase();
+  const dayFilter = parseInt(document.getElementById("courseDayFilterSelect")?.value || "0", 10);
+
+  const filtered = state.courses
+    .filter((c) => {
+      if (dayFilter >= 1 && dayFilter <= 7 && Number(c.day_of_week) !== dayFilter) {
+        return false;
+      }
+      if (keyword) {
+        const hay = `${c.name || ""} ${c.teacher || ""} ${c.location || ""}`.toLowerCase();
+        return hay.includes(keyword);
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      if (a.day_of_week !== b.day_of_week) return a.day_of_week - b.day_of_week;
+      if (a.start_period !== b.start_period) return a.start_period - b.start_period;
+      return String(a.name).localeCompare(String(b.name));
+    });
+
+  if (filtered.length === 0) {
+    container.innerHTML = `<div class="empty-state">${
+      state.courses.length === 0
+        ? "当前还没有添加任何固定课程。可以在上方表单直接添加，或点击顶部「📥 导入课表 (.ics/.json)」！"
+        : "没有匹配筛选条件的课程。"
+    }</div>`;
+    return;
+  }
+
+  // 按课程名称聚合同一门课的所有时段（方案 A：聚合卡片 + 内嵌全部时段列表）
+  const groupedMap = new Map();
+  for (const c of filtered) {
+    const keyName = (c.name || "未命名课程").trim();
+    if (!groupedMap.has(keyName)) {
+      groupedMap.set(keyName, []);
+    }
+    groupedMap.get(keyName).push(c);
+  }
+
+  container.innerHTML = "";
+  const pt = state.config.period_times || DEFAULT_PERIOD_TIMES;
+
+  for (const [courseName, slots] of groupedMap.entries()) {
+    const firstSlot = slots[0];
+    const color = firstSlot.color || "#4F46E5";
+
+    // 提取这门课汇总的教师与总周次范围
+    const teachersSet = new Set();
+    const locationsSet = new Set();
+    const allWeeksSet = new Set();
+
+    slots.forEach((s) => {
+      const { cleanLoc, cleanTeacher } = normalizeLocationAndTeacher(s.location, s.teacher);
+      if (cleanTeacher) teachersSet.add(cleanTeacher);
+      if (cleanLoc) locationsSet.add(cleanLoc);
+      if (Array.isArray(s.weeks)) s.weeks.forEach((w) => allWeeksSet.add(Number(w)));
+    });
+
+    const teachersStr = Array.from(teachersSet).join("、") || "未填";
+    const defaultLoc = Array.from(locationsSet)[0] || "";
+    const defaultTeacher = Array.from(teachersSet)[0] || "";
+    const totalWeeksSummary = formatWeeksSummary(Array.from(allWeeksSet));
+
+    const groupCard = document.createElement("div");
+    groupCard.className = "course-group-card";
+    groupCard.style.borderLeft = `4px solid ${color}`;
+
+    groupCard.innerHTML = `
+      <div class="course-group-header">
+        <div class="course-group-title-area">
+          <span class="course-color-dot" style="background-color: ${escapeHtml(color)};"></span>
+          <span class="event-title-text">${escapeHtml(courseName)}</span>
+          <span class="course-slot-count-badge">共 ${slots.length} 个时段</span>
+          <span class="course-total-weeks-badge">📅 总周次：${escapeHtml(totalWeeksSummary)}</span>
+          <span class="course-teacher-summary">👤 教师：${escapeHtml(teachersStr)}</span>
+        </div>
+        <div class="course-group-actions">
+          <button type="button" class="btn btn-outline btn-xs add-slot-for-course-btn" title="为该课程新增一个上课时段/不同周次">
+            ＋ 增加时段/周次
+          </button>
+          <button type="button" class="btn btn-danger btn-xs delete-whole-course-btn" title="删除该课程下的全部时段">
+            🗑️ 整门删除
+          </button>
+        </div>
+      </div>
+      <div class="course-group-slots-list"></div>
+    `;
+
+    // 点击「＋ 增加时段/周次」预填该课程名、教师、地点和颜色
+    groupCard.querySelector(".add-slot-for-course-btn").addEventListener("click", () => {
+      openCourseModal(null, {
+        name: courseName,
+        teacher: defaultTeacher,
+        location: defaultLoc,
+        color,
+        day_of_week: firstSlot.day_of_week || 1,
+        start_period: firstSlot.start_period || 1,
+        end_period: firstSlot.end_period || 2,
+      });
+    });
+
+    // 点击「🗑️ 整门删除」二次确认删除该门课的所有时段
+    const delWholeBtn = groupCard.querySelector(".delete-whole-course-btn");
+    delWholeBtn.addEventListener("click", async () => {
+      if (slots.length > 1 && delWholeBtn.dataset.confirming !== "true") {
+        delWholeBtn.dataset.confirming = "true";
+        delWholeBtn.textContent = `⚠️ 确认删 ${slots.length} 个时段？`;
+        setTimeout(() => {
+          delWholeBtn.dataset.confirming = "false";
+          delWholeBtn.textContent = "🗑️ 整门删除";
+        }, 3000);
+        return;
+      }
+      try {
+        const ids = slots.map((s) => s.id);
+        await callBridgeApi("course/delete", "POST", { ids });
+        showToast(`已删除《${courseName}》的全部 ${slots.length} 个时段`, "success");
+        await loadOverview(true);
+      } catch (err) {
+        showToast(`删除失败: ${err.message || err}`, "error");
+      }
+    });
+
+    // 渲染该门课程下属的每一个时段胶囊行
+    const slotsContainer = groupCard.querySelector(".course-group-slots-list");
+    for (const c of slots) {
+      const dayName = WEEKDAY_NAMES[c.day_of_week] || `周${c.day_of_week}`;
+      const pText =
+        c.start_period === c.end_period
+          ? `第 ${c.start_period} 节`
+          : `第 ${c.start_period}-${c.end_period} 节`;
+      const startT = pt[String(c.start_period)]?.start || "08:00";
+      const endT = pt[String(c.end_period)]?.end || "09:40";
+      const weeksText = formatWeeksSummary(c.weeks);
+      const isCurWeekActive =
+        Array.isArray(c.weeks) && c.weeks.map(Number).includes(state.selectedWeek);
+      const { cleanLoc, cleanTeacher } = normalizeLocationAndTeacher(c.location, c.teacher);
+
+      const slotItem = document.createElement("div");
+      slotItem.className = "course-slot-subrow";
+      slotItem.innerHTML = `
+        <div class="course-slot-left">
+          <span class="slot-time-badge">
+            <strong>${escapeHtml(dayName)} · ${escapeHtml(pText)}</strong>
+            <span class="slot-clock-sub">(${escapeHtml(startT)}-${escapeHtml(endT)})</span>
+          </span>
+          <span class="event-type-tag ${isCurWeekActive ? "custom" : ""}" style="${
+        !isCurWeekActive
+          ? "background: var(--bg-surface); color: var(--text-muted); border: 1px solid var(--border-color);"
+          : ""
+      }">
+            📅 ${escapeHtml(weeksText)}${isCurWeekActive ? " (本周上课)" : ""}
+          </span>
+          <span class="slot-meta-text">📍 地点：${escapeHtml(cleanLoc || "未填")}</span>
+          ${
+            teachersSet.size > 1 && cleanTeacher
+              ? `<span class="slot-meta-text">👤 教师：${escapeHtml(cleanTeacher)}</span>`
+              : ""
+          }
+        </div>
+        <div class="course-slot-actions">
+          <div class="adv-custom-wrap" title="${c.custom_advance ? "已单独定制提前分钟（不随全局设置改变）" : "当前跟随设置页全局默认提前分钟"}">
+            <span>提前</span>
+            <input type="number" class="form-input adv-min-input slot-advance-input" min="0" max="180" value="${
+              c.advance_min !== undefined && c.advance_min !== null ? Number(c.advance_min) : 30
+            }" list="advMinPresets" />
+            <span>分</span>
+          </div>
+          ${
+            c.custom_advance
+              ? `<span class="custom-adv-badge" title="单独定制，不随全局默认变化">自定义</span>
+                 <button type="button" class="btn btn-ghost btn-xs btn-reset-adv slot-reset-adv-btn" title="恢复跟随全局默认">↺</button>`
+              : ""
+          }
+          <label class="switch-pill" title="长期课表默认闹钟开关">
+            <input type="checkbox" class="slot-remind-switch" ${c.remind !== false ? "checked" : ""} />
+            <span class="slider"></span>
+          </label>
+          <button type="button" class="btn btn-outline btn-xs edit-slot-btn">
+            ✏️ 编辑时段/周次
+          </button>
+          <button type="button" class="btn btn-ghost btn-xs delete-slot-btn" title="仅删除这一个时段">
+            ✕ 移除时段
+          </button>
+        </div>
+      `;
+
+      slotItem.querySelector(".slot-remind-switch").addEventListener("change", (ev) => {
+        toggleCourseRemind(c.id, ev.target.checked, null, "course");
+      });
+      slotItem.querySelector(".slot-advance-input").addEventListener("change", (ev) => {
+        const val = parseAdvanceMinutes(ev.target.value, 30);
+        ev.target.value = String(val);
+        toggleCourseRemind(c.id, null, val, "course");
+      });
+      slotItem.querySelector(".slot-reset-adv-btn")?.addEventListener("click", () => {
+        resetCourseAdvanceToDefault(c.id);
+      });
+      slotItem.querySelector(".edit-slot-btn").addEventListener("click", () => {
+        openCourseModal(c);
+      });
+
+      slotItem.querySelector(".delete-slot-btn").addEventListener("click", async () => {
+        try {
+          await callBridgeApi("course/delete", "POST", { id: c.id });
+          showToast(`已移除《${courseName}》的 ${dayName}${pText} 时段`, "success");
+          await loadOverview(true);
+        } catch (err) {
+          showToast(`删除失败: ${err.message || err}`, "error");
+        }
+      });
+
+      slotsContainer.appendChild(slotItem);
+    }
+
+    container.appendChild(groupCard);
+  }
+}
+
+// ==================== 课表导入 (.ics / .json) ====================
+
+function handleLocalFileSelected(file) {
+  if (!file) return;
+  const nameEl = document.getElementById("selectedFileName");
+  const typeSelect = document.getElementById("importFileTypeSelect");
+  const textarea = document.getElementById("importContentTextarea");
+
+  nameEl.textContent = `已选择文件：${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
+
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith(".json")) {
+    typeSelect.value = "json";
+  } else if (lower.endsWith(".ics")) {
+    typeSelect.value = "ics";
+  }
+
+  const reader = new FileReader();
+  reader.onload = (ev) => {
+    textarea.value = String(ev.target?.result || "");
+  };
+  reader.onerror = () => {
+    showToast("读取本地文件失败", "error");
+  };
+  reader.readAsText(file, "utf-8");
+}
+
+async function handleConfirmImport() {
+  const file_type = document.getElementById("importFileTypeSelect").value;
+  const mode = document.getElementById("importModeSelect").value;
+  const content = document.getElementById("importContentTextarea").value.trim();
+
+  if (!content) {
+    showToast("请先选择本地 .ics / .json 文件或粘贴课表内容", "error");
+    return;
+  }
+
+  const btn = document.getElementById("confirmImportBtn");
+  const origText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "⏳ 正在解析导入...";
+
+  try {
+    const res = await callBridgeApi("import", "POST", {
+      file_type,
+      content,
+      mode,
+    });
+    const msg = res?.message || res?.data?.message || "课表导入成功";
+    showToast(msg, "success");
+    closeModal("importModal");
+    await loadOverview(true);
+  } catch (err) {
+    showToast(`导入失败: ${err.message || err}`, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = origText;
+  }
+}
+
+// ==================== 学期与作息时间设置 ====================
+
+function openConfigModal() {
+  document.getElementById("cfgSemesterName").value = state.config.semester_name || "";
+  document.getElementById("cfgStartDate").value = state.config.start_date || "2026-09-07";
+  document.getElementById("cfgTotalWeeks").value = String(state.config.total_weeks || 20);
+  document.getElementById("cfgEnableReminder").checked = Boolean(state.config.enable_reminder);
+  document.getElementById("cfgRemindMinutes").value = String(
+    state.config.remind_advance_minutes || 15
+  );
+
+  // 深拷贝一份当前 period_times 到草稿
+  state.editingPeriodsDraft = JSON.parse(
+    JSON.stringify(state.config.period_times || DEFAULT_PERIOD_TIMES)
+  );
+  renderPeriodsConfigInputs();
+
+  document.getElementById("configModal").style.display = "flex";
+}
+
+function renderPeriodsConfigInputs() {
+  const container = document.getElementById("periodsConfigList");
+  container.innerHTML = "";
+
+  const nums = getSortedPeriodNumbers(state.editingPeriodsDraft);
+  for (const p of nums) {
+    const item = state.editingPeriodsDraft[String(p)] || { start: "08:00", end: "08:45" };
+    const row = document.createElement("div");
+    row.className = "period-config-item";
+    row.dataset.period = String(p);
+    row.innerHTML = `
+      <div class="period-config-label">第 ${p} 节</div>
+      <input type="time" class="form-input period-start-input" value="${item.start}" required />
+      <span>~</span>
+      <input type="time" class="form-input period-end-input" value="${item.end}" required />
+    `;
+    container.appendChild(row);
+  }
+}
+
+function syncPeriodsDraftFromInputs() {
+  const rows = document.querySelectorAll("#periodsConfigList .period-config-item");
+  const updated = {};
+  rows.forEach((row) => {
+    const p = row.dataset.period;
+    const start = row.querySelector(".period-start-input")?.value || "08:00";
+    const end = row.querySelector(".period-end-input")?.value || "08:45";
+    updated[String(p)] = { start, end };
+  });
+  state.editingPeriodsDraft = updated;
+}
+
+async function handleSaveConfig(e) {
+  e.preventDefault();
+  syncPeriodsDraftFromInputs();
+
+  const semester_name = document.getElementById("cfgSemesterName").value.trim();
+  const start_date = document.getElementById("cfgStartDate").value;
+  const total_weeks = parseInt(document.getElementById("cfgTotalWeeks").value, 10) || 20;
+  const enable_reminder = document.getElementById("cfgEnableReminder").checked;
+  const remind_advance_minutes =
+    parseInt(document.getElementById("cfgRemindMinutes").value, 10) || 15;
+
+  if (!semester_name || !start_date) {
+    showToast("请完整填写学期名称与第一周周一日期", "error");
+    return;
+  }
+
+  try {
+    await callBridgeApi("config/save", "POST", {
+      semester_name,
+      start_date,
+      total_weeks,
+      enable_reminder,
+      remind_advance_minutes,
+      period_times: state.editingPeriodsDraft,
+    });
+    showToast("学期与作息时间已保存", "success");
+    closeModal("configModal");
+    await loadOverview(false);
+  } catch (err) {
+    showToast(`保存配置失败: ${err.message || err}`, "error");
+  }
+}
+
+// ==================== Tab 2：临时日程与调课管理 ====================
+
+function populateTargetCoursesSelect() {
+  const sel = document.getElementById("evtTargetCourse");
+  if (!sel) return;
+  sel.innerHTML = `<option value="">-- 选择要标记停课的固定课程 --</option>`;
+
+  for (const c of state.courses) {
+    const opt = document.createElement("option");
+    opt.value = c.id;
+    opt.dataset.name = c.name;
+    opt.dataset.location = c.location || "";
+    opt.textContent = `${c.name} (${WEEKDAY_NAMES[c.day_of_week]} 第${c.start_period}-${c.end_period}节)`;
+    sel.appendChild(opt);
+  }
+}
+
+function calculateWeekFromDateStr(ymdStr) {
+  const target = parseDateYMD(ymdStr);
+  const start = parseDateYMD(state.config.start_date);
+  const diffDays = Math.floor((target.getTime() - start.getTime()) / (1000 * 3600 * 24));
+  const weekNum = Math.floor(diffDays / 7) + 1;
+  const jsDay = target.getDay();
+  const isoDay = jsDay === 0 ? 7 : jsDay;
+  return { weekNum, weekdayName: WEEKDAY_NAMES[isoDay] };
+}
+
+function renderEventsList() {
+  const container = document.getElementById("eventsListContainer");
+  const counterEl = document.getElementById("eventsCounter");
+  const pendingCount = state.events.filter((e) => e.type !== "cancel_course" && !e.done).length;
+  counterEl.textContent = String(pendingCount || state.events.length);
+
+  const todayStr = formatDateYMD(new Date());
+  const filtered = state.events.filter((e) => {
+    if (state.eventFilter === "today") return e.date === todayStr;
+    if (state.eventFilter === "pending") return e.type !== "cancel_course" && !e.done && e.date >= todayStr;
+    if (state.eventFilter === "done") return e.type !== "cancel_course" && Boolean(e.done);
+    if (state.eventFilter === "cancel") return e.type === "cancel_course";
+    return true;
+  });
+
+  if (!filtered.length) {
+    container.innerHTML = `<div class="empty-state">当前筛选下暂无日程或调课记录。可在上方添加，或在聊天中随口对 AI 说出你的安排！</div>`;
+    return;
+  }
+
+  const sorted = [...filtered].sort((a, b) => {
+    const keyA = `${a.date || ""} ${a.start_time || "00:00"}`;
+    const keyB = `${b.date || ""} ${b.start_time || "00:00"}`;
+    return state.eventsSortDesc ? keyB.localeCompare(keyA) : keyA.localeCompare(keyB);
+  });
+
+  container.innerHTML = "";
+  for (const evt of sorted) {
+    const { weekNum, weekdayName } = calculateWeekFromDateStr(evt.date);
+    const isCancel = evt.type === "cancel_course";
+    const tagClass = isCancel ? "cancel" : "custom";
+    const tagLabel = isCancel ? "🚫 停课标记" : evt.done ? "✅ 已完成" : "📌 单次日程";
+
+    const timePart =
+      evt.start_time && evt.end_time
+        ? `🕒 ${escapeHtml(evt.start_time)} - ${escapeHtml(evt.end_time)}`
+        : evt.start_time
+        ? `🕒 ${escapeHtml(evt.start_time)}`
+        : "🕒 全天";
+    const locPart = evt.location ? `📍 ${escapeHtml(evt.location)}` : "";
+    const notePart = evt.note ? `💬 ${escapeHtml(evt.note)}` : "";
+
+    const row = document.createElement("div");
+    row.className = `event-row ${evt.done ? "is-muted-done" : ""}`;
+    row.innerHTML = `
+      <div class="event-row-left">
+        <div class="event-date-pill">
+          ${escapeHtml(evt.date)}
+          <span class="event-week-sub">${weekdayName} · 第${weekNum}周</span>
+        </div>
+        <div class="event-info-main">
+          <div class="event-title-line">
+            <span class="event-type-tag ${tagClass}">${tagLabel}</span>
+            <span class="event-title-text">${escapeHtml(evt.title)}</span>
+          </div>
+          <div class="event-meta-line">
+            ${timePart ? `<span>${timePart}</span>` : ""}
+            ${locPart ? `<span>${locPart}</span>` : ""}
+            ${notePart ? `<span>${notePart}</span>` : ""}
+          </div>
+        </div>
+      </div>
+      <div class="timeline-controls">
+        ${
+          !isCancel
+            ? `
+          <div class="adv-custom-wrap" title="${evt.custom_advance ? "已单独定制提前分钟" : "跟随设置页全局默认提前分钟"}">
+            <span>提前</span>
+            <input type="number" class="form-input adv-min-input evt-adv-input" min="0" max="180" value="${
+              evt.advance_min !== undefined && evt.advance_min !== null ? Number(evt.advance_min) : 30
+            }" list="advMinPresets" />
+            <span>分</span>
+          </div>
+          ${
+            evt.custom_advance
+              ? `<span class="custom-adv-badge" title="单独定制，不随全局默认变化">自定义</span>
+                 <button type="button" class="btn btn-ghost btn-xs btn-reset-adv evt-reset-adv-btn" title="恢复跟随全局默认">↺</button>`
+              : ""
+          }
+          <label class="switch-pill" title="该日程独立提醒开关">
+            <input type="checkbox" class="evt-remind-switch" ${evt.remind !== false ? "checked" : ""} />
+            <span class="slider"></span>
+          </label>
+          <button type="button" class="btn btn-outline btn-xs toggle-done-evt-btn">
+            ${evt.done ? "恢复待办" : "✓ 完成"}
+          </button>
+        `
+            : ""
+        }
+        <button type="button" class="btn btn-danger btn-sm delete-evt-btn" data-id="${escapeHtml(evt.id)}">
+          删除
+        </button>
+      </div>
+    `;
+
+    if (!isCancel) {
+      row.querySelector(".evt-remind-switch").addEventListener("change", (ev) => {
+        toggleScheduleItem(evt.id, { remind: ev.target.checked });
+      });
+      row.querySelector(".evt-adv-input").addEventListener("change", (ev) => {
+        const val = parseAdvanceMinutes(ev.target.value, 30);
+        ev.target.value = String(val);
+        toggleScheduleItem(evt.id, { advance_min: val });
+      });
+      row.querySelector(".evt-reset-adv-btn")?.addEventListener("click", () => {
+        toggleScheduleItem(evt.id, { reset_advance: true });
+      });
+      row.querySelector(".toggle-done-evt-btn").addEventListener("click", () => {
+        toggleScheduleItem(evt.id, { done: !evt.done });
+      });
+    }
+
+    row.querySelector(".delete-evt-btn").addEventListener("click", async () => {
+      try {
+        await callBridgeApi("events/save", "POST", {
+          action: "delete",
+          event: { id: evt.id },
+        });
+        showToast(`已删除记录：${evt.title}`, "success");
+        await Promise.all([loadEvents(), loadDayOverview()]);
+      } catch (err) {
+        showToast(`删除失败: ${err.message || err}`, "error");
+      }
+    });
+
+    container.appendChild(row);
+  }
+}
+
+async function handleQuickEventSubmit(e) {
+  e.preventDefault();
+  const date = document.getElementById("evtDate").value;
+  const type = document.getElementById("evtType").value;
+  const target_course_id = document.getElementById("evtTargetCourse").value || null;
+  const title = document.getElementById("evtTitle").value.trim();
+  const start_time = document.getElementById("evtStartTime").value.trim();
+  const end_time = document.getElementById("evtEndTime").value.trim();
+  const location = document.getElementById("evtLocation").value.trim();
+  const note = document.getElementById("evtNote").value.trim();
+  const remind = document.getElementById("evtRemind") ? document.getElementById("evtRemind").checked : true;
+  const advance_min = document.getElementById("evtAdvance")
+    ? parseAdvanceMinutes(document.getElementById("evtAdvance").value, state.settings?.default_schedule_advance_min ?? 30)
+    : 30;
+
+  if (!date || !title) {
+    showToast("请填写生效日期与标题", "error");
+    return;
+  }
+
+  try {
+    await callBridgeApi("events/save", "POST", {
+      action: "save",
+      event: {
+        date,
+        type,
+        target_course_id: type === "cancel_course" ? target_course_id : null,
+        title,
+        start_time,
+        end_time,
+        location,
+        note,
+        remind: type === "cancel_course" ? false : remind,
+        advance_min,
+      },
+    });
+    showToast("日程/调课记录已保存", "success");
+    document.getElementById("evtTitle").value = "";
+    document.getElementById("evtNote").value = "";
+    await Promise.all([loadEvents(), loadDayOverview()]);
+  } catch (err) {
+    showToast(`保存日程失败: ${err.message || err}`, "error");
+  }
+}
+
+// ==================== 模态框与事件绑定 ====================
+
+// ==================== 多份课表档案管理 (Profiles) ====================
+
+function applyProfilesResponse(res) {
+  const payload = res?.data && res.data.profiles ? res.data : res;
+  if (payload && Array.isArray(payload.profiles)) {
+    state.profiles = payload.profiles;
+  }
+  if (payload && payload.active_profile_id) {
+    state.activeProfileId = payload.active_profile_id;
+  }
+  if (payload && payload.config) {
+    state.config = payload.config;
+  }
+  if (payload && Array.isArray(payload.courses)) {
+    state.courses = payload.courses;
+  }
+  if (payload && Array.isArray(payload.events)) {
+    state.events = payload.events;
+  }
+  if (payload && typeof payload.current_week === "number") {
+    state.currentWeek = payload.current_week;
+  }
+  if (payload && payload.advance_sync) {
+    state.advanceSync = payload.advance_sync;
+  }
+  const totalW = Math.max(1, Number(state.config.total_weeks) || 20);
+  state.selectedWeek = Math.min(Math.max(1, state.currentWeek), totalW);
+
+  renderTopbar();
+  renderProfilesList();
+  renderScheduleGrid();
+  renderAllCoursesList();
+  populateTargetCoursesSelect();
+  renderEventsList();
+  renderAdvanceSyncStatus();
+}
+
+async function handleSwitchProfile(profileId) {
+  if (!profileId || profileId === state.activeProfileId) return;
+  try {
+    const res = await callBridgeApi("profiles", "POST", {
+      action: "switch",
+      id: profileId,
+    });
+    const msg = res?.message || res?.data?.message || "已切换课表";
+    showToast(msg, "success");
+    applyProfilesResponse(res);
+  } catch (err) {
+    showToast(`切换课表失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleCreateProfileSubmit(e) {
+  e.preventDefault();
+  const name = document.getElementById("newProfileName").value.trim();
+  const start_date = document.getElementById("newProfileStartDate").value || "2026-09-07";
+  const total_weeks = parseInt(document.getElementById("newProfileTotalWeeks").value, 10) || 20;
+  const copy_from_current = document.getElementById("newProfileCopyCurrent").checked;
+
+  if (!name) {
+    showToast("请输入新课表的名称", "error");
+    return;
+  }
+
+  try {
+    const res = await callBridgeApi("profiles", "POST", {
+      action: "create",
+      name,
+      semester_name: name,
+      start_date,
+      total_weeks,
+      copy_from_current,
+    });
+    const msg = res?.message || res?.data?.message || `已新建并切换到课表《${name}》`;
+    showToast(msg, "success");
+    document.getElementById("newProfileName").value = "";
+    document.getElementById("newProfileCopyCurrent").checked = false;
+    applyProfilesResponse(res);
+  } catch (err) {
+    showToast(`新建课表失败: ${err.message || err}`, "error");
+  }
+}
+
+function renderProfilesList() {
+  const container = document.getElementById("profilesListContainer");
+  if (!container) return;
+
+  container.innerHTML = "";
+  for (const p of state.profiles) {
+    const isActive = p.id === state.activeProfileId || p.is_active;
+    const row = document.createElement("div");
+    row.className = "event-row";
+    row.innerHTML = `
+      <div class="event-row-left" style="align-items: center;">
+        <div class="event-date-pill" style="border-left: 4px solid ${
+          isActive ? "var(--primary)" : "var(--border-strong)"
+        };">
+          ${isActive ? "✅ 当前使用" : "🗂️ 课表档案"}
+          <span class="event-week-sub">${p.course_count ?? 0} 门课程</span>
+        </div>
+        <div class="event-info-main" style="flex: 1;">
+          <div class="event-title-line">
+            <input
+              type="text"
+              class="form-input profile-rename-input"
+              value="${escapeHtml(p.name)}"
+              style="max-width: 220px; font-weight: 700;"
+              title="修改课表名称后点击右侧「保存名称」"
+            />
+            <button type="button" class="btn btn-ghost btn-xs save-profile-name-btn">
+              💾 保存名称
+            </button>
+          </div>
+          <div class="event-meta-line">
+            <span>学期标识：${escapeHtml(p.semester_name || p.name)}</span>
+          </div>
+        </div>
+      </div>
+      <div style="display: flex; gap: 6px; align-items: center;">
+        ${
+          !isActive
+            ? `<button type="button" class="btn btn-primary btn-sm switch-profile-btn">切换使用</button>`
+            : `<span class="week-badge">正在使用中</span>`
+        }
+        ${
+          state.profiles.length > 1
+            ? `<button type="button" class="btn btn-danger btn-sm delete-profile-btn">🗑️ 删除</button>`
+            : ""
+        }
+      </div>
+    `;
+
+    const renameInput = row.querySelector(".profile-rename-input");
+    row.querySelector(".save-profile-name-btn").addEventListener("click", async () => {
+      const newName = renameInput.value.trim();
+      if (!newName) {
+        showToast("课表名称不能为空", "error");
+        return;
+      }
+      try {
+        const res = await callBridgeApi("profiles", "POST", {
+          action: "rename",
+          id: p.id,
+          name: newName,
+        });
+        showToast(`已重命名为《${newName}》`, "success");
+        applyProfilesResponse(res);
+      } catch (err) {
+        showToast(`重命名失败: ${err.message || err}`, "error");
+      }
+    });
+
+    const switchBtn = row.querySelector(".switch-profile-btn");
+    if (switchBtn) {
+      switchBtn.addEventListener("click", () => handleSwitchProfile(p.id));
+    }
+
+    const delBtn = row.querySelector(".delete-profile-btn");
+    if (delBtn) {
+      delBtn.addEventListener("click", async () => {
+        if (delBtn.dataset.confirming !== "true") {
+          delBtn.dataset.confirming = "true";
+          delBtn.textContent = "⚠️ 确认删除？";
+          setTimeout(() => {
+            delBtn.dataset.confirming = "false";
+            delBtn.textContent = "🗑️ 删除";
+          }, 3000);
+          return;
+        }
+        try {
+          const res = await callBridgeApi("profiles", "POST", {
+            action: "delete",
+            id: p.id,
+          });
+          showToast(`已删除课表《${p.name}》`, "success");
+          applyProfilesResponse(res);
+        } catch (err) {
+          showToast(`删除课表失败: ${err.message || err}`, "error");
+        }
+      });
+    }
+
+    container.appendChild(row);
+  }
+}
+
+// ==================== 导出课表 (.ics / .json) ====================
+
+async function fetchExportData(profileId = "") {
+  const file_type = document.getElementById("exportFormatSelect")?.value || "ics";
+  const include_events = document.getElementById("exportIncludeEvents")?.checked ?? true;
+  const res = await callBridgeApi("export", "POST", {
+    file_type,
+    profile_id: profileId || state.activeProfileId,
+    include_events,
+  });
+  return res?.data && res.data.content !== undefined ? res.data : res;
+}
+
+function triggerBrowserDownload(filename, content, mime = "text/plain;charset=utf-8") {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, 200);
+}
+
+async function handleGenerateExportPreview() {
+  const textarea = document.getElementById("exportPreviewTextarea");
+  if (!textarea) return null;
+  try {
+    textarea.value = "正在生成导出内容...";
+    const data = await fetchExportData();
+    textarea.value = data.content || "";
+    return data;
+  } catch (err) {
+    textarea.value = "";
+    showToast(`生成导出内容失败: ${err.message || err}`, "error");
+    return null;
+  }
+}
+
+async function handleDownloadExportFile() {
+  const data = await handleGenerateExportPreview();
+  if (!data || !data.content) return;
+  triggerBrowserDownload(
+    data.filename || "schedule.ics",
+    data.content,
+    data.mime || "text/plain;charset=utf-8"
+  );
+  showToast(`已生成并开始下载：${data.filename}`, "success");
+}
+
+async function handleCopyExportContent() {
+  const textarea = document.getElementById("exportPreviewTextarea");
+  if (!textarea.value || textarea.value === "正在生成导出内容...") {
+    await handleGenerateExportPreview();
+  }
+  const text = textarea.value;
+  if (!text) return;
+
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast("导出内容已复制到剪贴板！", "success");
+  } catch (_) {
+    textarea.select();
+    document.execCommand("copy");
+    showToast("导出内容已复制到剪贴板！", "success");
+  }
+}
+
+function closeModal(modalId) {
+  const el = document.getElementById(modalId);
+  if (el) el.style.display = "none";
+}
+
+function switchMainTab(tabId) {
+  document.querySelectorAll(".tab-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === tabId);
+  });
+  document.querySelectorAll(".tab-panel").forEach((p) => {
+    p.classList.toggle("active", p.id === tabId);
+  });
+}
+
+function bindUIEvents() {
+  // 关闭模态框按钮
+  document.querySelectorAll("[data-close]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      closeModal(btn.dataset.close);
+    });
+  });
+
+  // 顶部主导航 Tab 切换（今日 / 日程 / 课表 / 设置）
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      switchMainTab(btn.dataset.tab);
+    });
+  });
+
+  document.getElementById("topJudgeBadgeBtn")?.addEventListener("click", () => {
+    switchMainTab("tab-proactive");
+  });
+
+  // 日程中心二级切换（单次日程 / 每日任务 / 备忘录）
+  document.querySelectorAll(".evt-subtab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const subId = btn.dataset.subtab;
+      document.querySelectorAll(".evt-subtab-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".evt-subpanel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById(subId)?.classList.add("active");
+    });
+  });
+
+  // 课表中心二级切换（周课表网格 / 全部课程）
+  document.querySelectorAll(".tt-subtab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const subId = btn.dataset.ttSubtab;
+      document.querySelectorAll(".tt-subtab-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tt-subpanel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById(subId)?.classList.add("active");
+      const weekGrp = document.getElementById("weekSelectorGroup");
+      if (weekGrp) {
+        weekGrp.style.display = subId === "sub-tt-grid" ? "flex" : "none";
+      }
+    });
+  });
+
+  // 课表工具下拉菜单
+  const toolsBtn = document.getElementById("timetableToolsBtn");
+  const toolsMenu = document.getElementById("timetableToolsMenu");
+  if (toolsBtn && toolsMenu) {
+    toolsBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toolsMenu.style.display = toolsMenu.style.display === "none" ? "flex" : "none";
+    });
+    toolsMenu.querySelectorAll(".dropdown-item").forEach((item) => {
+      item.addEventListener("click", () => {
+        toolsMenu.style.display = "none";
+      });
+    });
+    document.addEventListener("click", () => {
+      toolsMenu.style.display = "none";
+    });
+  }
+
+  // 今日极简工具：记日程弹窗 & AI视角抽屉 & 今日全部静音
+  document.getElementById("openQuickScheduleModalBtn")?.addEventListener("click", () => {
+    const tqsAdv = document.getElementById("tqsAdvance");
+    if (tqsAdv) tqsAdv.value = String(state.settings?.default_schedule_advance_min ?? 30);
+    document.getElementById("quickScheduleModal").style.display = "flex";
+    document.getElementById("tqsTitle")?.focus();
+  });
+
+  document.getElementById("toggleMuteDayBtn")?.addEventListener("click", handleToggleMuteDay);
+
+  // 分模块独立提醒开关（课程 / 日程 / 每日任务）
+  document.getElementById("ttCourseRemindToggle")?.addEventListener("change", (e) => {
+    saveModuleToggleSetting("enable_course_reminders", e.target.checked, "固定课程提醒");
+  });
+  document.getElementById("evtScheduleRemindToggle")?.addEventListener("change", (e) => {
+    saveModuleToggleSetting("enable_schedule_reminders", e.target.checked, "单次日程提醒");
+  });
+  document.getElementById("evtDailyRemindToggle")?.addEventListener("change", (e) => {
+    saveModuleToggleSetting("enable_daily_task_reminders", e.target.checked, "每日任务必达提醒");
+  });
+
+  // 批量管理全部课程提醒弹窗
+  document.getElementById("openBatchCourseRemindBtn")?.addEventListener("click", () => {
+    const inp = document.getElementById("batchCourseAdvanceInput");
+    if (inp) inp.value = String(state.settings?.default_course_advance_min ?? 30);
+    document.getElementById("batchCourseRemindModal").style.display = "flex";
+  });
+  document.getElementById("batchCourseAllOnBtn")?.addEventListener("click", () => {
+    handleBatchCourseRemind({ remind: true });
+  });
+  document.getElementById("batchCourseAllOffBtn")?.addEventListener("click", () => {
+    handleBatchCourseRemind({ remind: false });
+  });
+  document.getElementById("batchCourseApplyAdvBtn")?.addEventListener("click", () => {
+    const val = parseAdvanceMinutes(document.getElementById("batchCourseAdvanceInput")?.value, 30);
+    handleBatchCourseRemind({ advance_min: val });
+  });
+  document.getElementById("batchCourseResetDefaultBtn")?.addEventListener("click", () => {
+    handleBatchCourseRemind({ reset_advance: true });
+  });
+  document.getElementById("resetAllCourseAdvBtn")?.addEventListener("click", () => {
+    handleBatchCourseRemind({ reset_advance: true });
+  });
+  document.getElementById("resetAllSchedAdvBtn")?.addEventListener("click", handleBatchResetSchedulesAdvance);
+
+  document.getElementById("toggleAiBannerBtn")?.addEventListener("click", () => {
+    const drawer = document.getElementById("aiBannerDrawer");
+    if (drawer) {
+      drawer.style.display = drawer.style.display === "none" ? "block" : "none";
+    }
+  });
+
+  document.getElementById("toggleQuickEventFormBtn")?.addEventListener("click", () => {
+    const box = document.getElementById("quickEventFormCard");
+    if (box) {
+      box.style.display = box.style.display === "none" ? "block" : "none";
+    }
+  });
+
+  // 周次切换
+  document.getElementById("weekSelect").addEventListener("change", (e) => {
+    state.selectedWeek = parseInt(e.target.value, 10) || 1;
+    state.slotFocusedCourseId = {};
+    renderScheduleGrid();
+  });
+
+  document.getElementById("prevWeekBtn").addEventListener("click", () => {
+    if (state.selectedWeek > 1) {
+      state.selectedWeek -= 1;
+      state.slotFocusedCourseId = {};
+      document.getElementById("weekSelect").value = String(state.selectedWeek);
+      renderScheduleGrid();
+    }
+  });
+
+  document.getElementById("nextWeekBtn").addEventListener("click", () => {
+    const totalW = Math.max(1, Number(state.config.total_weeks) || 20);
+    if (state.selectedWeek < totalW) {
+      state.selectedWeek += 1;
+      state.slotFocusedCourseId = {};
+      document.getElementById("weekSelect").value = String(state.selectedWeek);
+      renderScheduleGrid();
+    }
+  });
+
+  document.getElementById("jumpCurrentWeekBtn").addEventListener("click", () => {
+    const totalW = Math.max(1, Number(state.config.total_weeks) || 20);
+    state.selectedWeek = Math.min(Math.max(1, state.currentWeek), totalW);
+    state.slotFocusedCourseId = {};
+    document.getElementById("weekSelect").value = String(state.selectedWeek);
+    renderScheduleGrid();
+  });
+
+  // 顶部“启用主动陪伴与提醒引擎”热切换开关
+  const topReminderToggle = document.getElementById("topReminderToggle");
+  if (topReminderToggle) {
+    topReminderToggle.addEventListener("change", async (e) => {
+      const enable_proactive_reminder = e.target.checked;
+      try {
+        const res = await callBridgeApi("proactive/settings", "POST", {
+          action: "save",
+          enable_proactive_reminder,
+        });
+        const payload = res?.data || res;
+        if (payload?.settings) state.settings = { ...state.settings, ...payload.settings };
+        if (typeof payload?.proactive_running === "boolean") state.proactiveRunning = payload.proactive_running;
+        renderTopbar();
+        renderProactiveTab();
+        showToast(
+          enable_proactive_reminder
+            ? "已启动主动提醒与判断模型陪伴引擎"
+            : "已关闭主动提醒引擎（日常对话仍可知晓课表日程）",
+          "success"
+        );
+      } catch (err) {
+        e.target.checked = !enable_proactive_reminder;
+        showToast(`切换主动引擎状态失败: ${err.message || err}`, "error");
+      }
+    });
+  }
+
+  // 课表中心工具按钮
+  document.getElementById("profileSelect").addEventListener("change", (e) => {
+    handleSwitchProfile(e.target.value);
+  });
+
+  document.getElementById("openProfilesModalBtn").addEventListener("click", () => {
+    document.getElementById("newProfileStartDate").value =
+      state.config.start_date || "2026-09-07";
+    document.getElementById("newProfileTotalWeeks").value = String(
+      state.config.total_weeks || 20
+    );
+    renderProfilesList();
+    document.getElementById("profilesModal").style.display = "flex";
+  });
+
+  document
+    .getElementById("createProfileForm")
+    .addEventListener("submit", handleCreateProfileSubmit);
+
+  document.getElementById("openAddCourseModalBtn").addEventListener("click", () => {
+    openCourseModal(null);
+  });
+
+  document.getElementById("openImportModalBtn").addEventListener("click", () => {
+    document.getElementById("importModal").style.display = "flex";
+  });
+
+  document.getElementById("openExportModalBtn").addEventListener("click", () => {
+    document.getElementById("exportModal").style.display = "flex";
+    handleGenerateExportPreview();
+  });
+
+  document.getElementById("exportFormatSelect").addEventListener("change", () => {
+    handleGenerateExportPreview();
+  });
+
+  document.getElementById("exportIncludeEvents").addEventListener("change", () => {
+    handleGenerateExportPreview();
+  });
+
+  document
+    .getElementById("generateExportPreviewBtn")
+    .addEventListener("click", handleGenerateExportPreview);
+  document
+    .getElementById("downloadExportFileBtn")
+    .addEventListener("click", handleDownloadExportFile);
+  document
+    .getElementById("copyExportContentBtn")
+    .addEventListener("click", handleCopyExportContent);
+
+  document.getElementById("openConfigModalBtn").addEventListener("click", () => {
+    openConfigModal();
+  });
+
+  document.getElementById("clearAllCoursesBtn").addEventListener("click", () => {
+    handleClearAllCourses("clearAllCoursesBtn");
+  });
+
+  // 全部课程筛选与弹窗添加
+  document
+    .getElementById("addCourseInListBtn")
+    .addEventListener("click", () => openCourseModal(null));
+  document.getElementById("courseSearchInput").addEventListener("input", renderAllCoursesList);
+  document.getElementById("courseDayFilterSelect").addEventListener("change", renderAllCoursesList);
+
+  // 课程弹窗内周次快捷选择按钮
+  document.getElementById("weeksAllBtn").addEventListener("click", () => {
+    document
+      .querySelectorAll("#weekPillsContainer .week-pill")
+      .forEach((el) => el.classList.add("selected"));
+  });
+
+  document.getElementById("weeksOddBtn").addEventListener("click", () => {
+    document.querySelectorAll("#weekPillsContainer .week-pill").forEach((el) => {
+      const w = parseInt(el.dataset.week, 10);
+      el.classList.toggle("selected", w % 2 === 1);
+    });
+  });
+
+  document.getElementById("weeksEvenBtn").addEventListener("click", () => {
+    document.querySelectorAll("#weekPillsContainer .week-pill").forEach((el) => {
+      const w = parseInt(el.dataset.week, 10);
+      el.classList.toggle("selected", w % 2 === 0);
+    });
+  });
+
+  document.getElementById("weeksClearBtn").addEventListener("click", () => {
+    document
+      .querySelectorAll("#weekPillsContainer .week-pill")
+      .forEach((el) => el.classList.remove("selected"));
+  });
+
+  // 课程保存与删除
+  document.getElementById("courseForm").addEventListener("submit", handleSaveCourse);
+  document.getElementById("deleteCourseBtn").addEventListener("click", handleDeleteCourse);
+
+  // 本地文件导入 (.ics / .json)
+  const fileInput = document.getElementById("hiddenFileInput");
+  const dropzone = document.getElementById("fileDropzone");
+
+  document.getElementById("triggerFileSelectBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    fileInput.value = "";
+    fileInput.click();
+  });
+
+  dropzone.addEventListener("click", () => {
+    fileInput.value = "";
+    fileInput.click();
+  });
+
+  fileInput.addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    if (file) handleLocalFileSelected(file);
+  });
+
+  dropzone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dropzone.classList.add("dragover");
+  });
+
+  dropzone.addEventListener("dragleave", () => {
+    dropzone.classList.remove("dragover");
+  });
+
+  dropzone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dropzone.classList.remove("dragover");
+    const file = e.dataTransfer?.files?.[0];
+    if (file) handleLocalFileSelected(file);
+  });
+
+  document.getElementById("confirmImportBtn").addEventListener("click", handleConfirmImport);
+
+  // 学期与作息配置弹窗操作
+  document.getElementById("addPeriodRowBtn").addEventListener("click", () => {
+    syncPeriodsDraftFromInputs();
+    const nums = getSortedPeriodNumbers(state.editingPeriodsDraft);
+    const nextNum = (nums[nums.length - 1] || 0) + 1;
+    state.editingPeriodsDraft[String(nextNum)] = { start: "20:00", end: "20:45" };
+    renderPeriodsConfigInputs();
+  });
+
+  document.getElementById("removePeriodRowBtn").addEventListener("click", () => {
+    syncPeriodsDraftFromInputs();
+    const nums = getSortedPeriodNumbers(state.editingPeriodsDraft);
+    if (nums.length <= 1) return;
+    const lastNum = nums[nums.length - 1];
+    delete state.editingPeriodsDraft[String(lastNum)];
+    renderPeriodsConfigInputs();
+  });
+
+  document.getElementById("configForm").addEventListener("submit", handleSaveConfig);
+
+  // 临时日程与调课表单
+  document.getElementById("evtDate").value = formatDateYMD(new Date());
+
+  document.getElementById("evtType").addEventListener("change", (e) => {
+    const isCancel = e.target.value === "cancel_course";
+    document.getElementById("evtTargetCourseGroup").style.display = isCancel ? "flex" : "none";
+    document.getElementById("evtTitleLabel").textContent = isCancel
+      ? "停课课程名称 *"
+      : "日程标题 *";
+  });
+
+  document.getElementById("evtTargetCourse").addEventListener("change", (e) => {
+    const opt = e.target.selectedOptions?.[0];
+    if (opt && opt.dataset.name) {
+      document.getElementById("evtTitle").value = opt.dataset.name;
+      if (opt.dataset.location) {
+        document.getElementById("evtLocation").value = opt.dataset.location;
+      }
+    }
+  });
+
+  document.getElementById("quickEventForm").addEventListener("submit", handleQuickEventSubmit);
+
+  document.getElementById("toggleEventSortBtn").addEventListener("click", (e) => {
+    state.eventsSortDesc = !state.eventsSortDesc;
+    e.currentTarget.textContent = state.eventsSortDesc
+      ? "⇅ 排序：按日期倒序"
+      : "⇅ 排序：按日期正序";
+    renderEventsList();
+  });
+
+  document.getElementById("refreshEventsBtn").addEventListener("click", () => {
+    loadEvents();
+    loadDayOverview();
+  });
+
+  // v2.1.0 今日总览、独立备忘与主动陪伴策略事件绑定
+  document.getElementById("todayPrevBtn")?.addEventListener("click", () => shiftTodayDate(-1));
+  document.getElementById("todayNextBtn")?.addEventListener("click", () => shiftTodayDate(1));
+  document.getElementById("todayJumpBtn")?.addEventListener("click", () => {
+    state.todayDate = formatDateYMD(new Date());
+    loadDayOverview();
+  });
+  document.getElementById("todayDatePicker")?.addEventListener("change", (e) => {
+    if (e.target.value) {
+      state.todayDate = e.target.value;
+      loadDayOverview();
+    }
+  });
+  document.getElementById("todayQuickScheduleForm")?.addEventListener("submit", handleTodayQuickScheduleSubmit);
+  document.getElementById("todayMemoForm")?.addEventListener("submit", (e) => handleMemoAddSubmit(e, "todayMemoInput"));
+  document.getElementById("tabMemoForm")?.addEventListener("submit", (e) => handleMemoAddSubmit(e, "tabMemoInput"));
+  document.getElementById("todayDailyTaskForm")?.addEventListener("submit", handleTodayDailyTaskSubmit);
+  document.getElementById("tabDailyTaskForm")?.addEventListener("submit", handleTabDailyTaskSubmit);
+
+  document.querySelectorAll(".evt-filter-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.eventFilter = btn.dataset.filter || "all";
+      document.querySelectorAll(".evt-filter-btn").forEach((b) => {
+        b.classList.remove("btn-primary");
+        b.classList.add("btn-outline");
+      });
+      btn.classList.remove("btn-outline");
+      btn.classList.add("btn-primary");
+      renderEventsList();
+    });
+  });
+
+  document.getElementById("proactiveSettingsForm")?.addEventListener("submit", handleSaveProactiveSettings);
+  document.getElementById("saveSettingsTopBtn")?.addEventListener("click", () => {
+    const form = document.getElementById("proactiveSettingsForm");
+    if (form && typeof form.requestSubmit === "function") {
+      form.requestSubmit();
+    } else if (form) {
+      form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+    }
+  });
+  document.getElementById("proactiveSettingsForm")?.addEventListener("input", () => setSettingsDirty(true));
+  document.getElementById("proactiveSettingsForm")?.addEventListener("change", () => setSettingsDirty(true));
+
+  document.querySelectorAll(".set-subtab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const subId = btn.dataset.setSubtab;
+      document.querySelectorAll(".set-subtab-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".set-subpanel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById(subId)?.classList.add("active");
+    });
+  });
+
+  document.getElementById("presetQuietNightBtn")?.addEventListener("click", () => {
+    const inp = document.getElementById("psQuietHours");
+    if (inp) {
+      inp.value = "00:00-07:30";
+      setSettingsDirty(true);
+    }
+  });
+  document.getElementById("presetQuietNapBtn")?.addEventListener("click", () => {
+    const inp = document.getElementById("psQuietHours");
+    if (inp) {
+      inp.value = "00:30-08:00, 12:30-14:00";
+      setSettingsDirty(true);
+    }
+  });
+  document.getElementById("refreshLogsBtn")?.addEventListener("click", async () => {
+    await loadOverview(true);
+    showToast("已刷新评估记录", "success");
+  });
+
+  document.getElementById("presetJevBtn")?.addEventListener("click", () => applyJudgePreset("jev"));
+  document.getElementById("presetKevBtn")?.addEventListener("click", () => applyJudgePreset("kev"));
+  document.getElementById("rescanJudgeBtn")?.addEventListener("click", handleRescanJudgeSources);
+  document.getElementById("clearJevKeyBtn")?.addEventListener("click", handleClearJevKey);
+  document.getElementById("pinSessionBtn")?.addEventListener("click", () => handlePinSession(true));
+  document.getElementById("unpinSessionBtn")?.addEventListener("click", () => handlePinSession(false));
+  document.getElementById("testJudgeBtn")?.addEventListener("click", handleTestJudge);
+  document.getElementById("testWakeupBtn")?.addEventListener("click", handleTestWakeup);
+}
+
+// ==================== v2.1.0 今日总览、独立开关、备忘与策略控制 ====================
+
+async function loadDayOverview() {
+  try {
+    const res = await callBridgeApi(`day?date=${encodeURIComponent(state.todayDate)}`, "GET");
+    const payload = res?.data && res.data.day_overview ? res.data : res;
+    if (payload && payload.day_overview) {
+      state.dayOverview = payload.day_overview;
+      renderTodayView();
+    }
+  } catch (err) {
+    console.error("加载当日时间轴失败:", err);
+  }
+}
+
+function shiftTodayDate(deltaDays) {
+  const dt = parseDateYMD(state.todayDate);
+  dt.setDate(dt.getDate() + deltaDays);
+  state.todayDate = formatDateYMD(dt);
+  loadDayOverview();
+}
+
+async function saveModuleToggleSetting(settingKey, enabled, label) {
+  try {
+    const res = await callBridgeApi("proactive/settings", "POST", {
+      action: "save",
+      [settingKey]: Boolean(enabled),
+    });
+    const data = res?.data || res;
+    if (data?.settings) state.settings = { ...state.settings, ...data.settings };
+    renderTopbar();
+    renderTodayView();
+    renderProactiveTab();
+    showToast(`${label}已${enabled ? "开启" : "关闭"}`, "success");
+  } catch (err) {
+    await loadOverview(true);
+    showToast(`切换${label}失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleToggleMuteDay() {
+  const curMuted = Boolean(state.dayOverview?.is_muted_day);
+  try {
+    const res = await callBridgeApi("day/mute", "POST", {
+      date: state.todayDate,
+      muted: !curMuted,
+    });
+    const data = res?.data || res;
+    if (data.day_overview) {
+      state.dayOverview = data.day_overview;
+    } else {
+      await loadDayOverview();
+    }
+    syncAdvanceStatsFromPayload(data);
+    renderTodayView();
+    showToast(data.message || (!curMuted ? "已静音当日全部闹钟" : "已恢复当日闹钟"), "success");
+  } catch (err) {
+    showToast(`操作失败: ${err.message || err}`, "error");
+  }
+}
+
+function syncAdvanceStatsFromPayload(data) {
+  if (data && data.advance_sync) {
+    state.advanceSync = data.advance_sync;
+  }
+  renderAdvanceSyncStatus();
+}
+
+function renderAdvanceSyncStatus() {
+  const courseStatusEl = document.getElementById("courseAdvSyncStatus");
+  const courseResetBtn = document.getElementById("resetAllCourseAdvBtn");
+  const schedStatusEl = document.getElementById("schedAdvSyncStatus");
+  const schedResetBtn = document.getElementById("resetAllSchedAdvBtn");
+
+  let courseUnfollowed = 0;
+  let schedUnfollowed = 0;
+  if (state.advanceSync && typeof state.advanceSync.course_unfollowed_count === "number") {
+    courseUnfollowed = state.advanceSync.course_unfollowed_count;
+    schedUnfollowed = Number(state.advanceSync.custom_schedule_count || 0);
+  } else {
+    const customCourses = (state.courses || []).filter((c) => Boolean(c.custom_advance)).length;
+    const todayOverrides = (state.dayOverview?.timeline || []).filter(
+      (item) => item.kind === "course" && Boolean(item.day_override_has_advance)
+    ).length;
+    courseUnfollowed = customCourses + todayOverrides;
+    schedUnfollowed = (state.events || []).filter(
+      (e) => e.type === "custom_event" && Boolean(e.custom_advance)
+    ).length;
+  }
+
+  if (courseStatusEl) {
+    courseStatusEl.textContent = courseUnfollowed === 0 ? "✓ 全部已跟随" : `有 ${courseUnfollowed} 项未跟随`;
+    courseStatusEl.className = `adv-sync-status ${courseUnfollowed === 0 ? "is-synced" : "is-pending"}`;
+  }
+  if (courseResetBtn) {
+    courseResetBtn.style.display = courseUnfollowed === 0 ? "none" : "inline-flex";
+  }
+
+  if (schedStatusEl) {
+    schedStatusEl.textContent = schedUnfollowed === 0 ? "✓ 全部已跟随" : `有 ${schedUnfollowed} 项未跟随`;
+    schedStatusEl.className = `adv-sync-status ${schedUnfollowed === 0 ? "is-synced" : "is-pending"}`;
+  }
+  if (schedResetBtn) {
+    schedResetBtn.style.display = schedUnfollowed === 0 ? "none" : "inline-flex";
+  }
+}
+
+async function clearDayCourseOverride(courseId) {
+  try {
+    const res = await callBridgeApi("course/toggle", "POST", {
+      id: courseId,
+      scope: "day",
+      date: state.todayDate,
+      clear_override: true,
+    });
+    const data = res?.data || res;
+    if (data.day_overview) {
+      state.dayOverview = data.day_overview;
+    } else if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    } else {
+      await loadDayOverview();
+    }
+    syncAdvanceStatsFromPayload(data);
+    renderTodayView();
+    showToast(data.message || "已撤回今日临时修改，恢复跟随课表", "success");
+  } catch (err) {
+    showToast(`撤回失败: ${err.message || err}`, "error");
+  }
+}
+
+async function clearDayScheduleOverride(eventId) {
+  try {
+    const res = await callBridgeApi("schedule/toggle", "POST", {
+      id: eventId,
+      scope: "day",
+      date: state.todayDate,
+      clear_override: true,
+    });
+    const data = res?.data || res;
+    if (data.day_overview) {
+      state.dayOverview = data.day_overview;
+    } else if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    } else {
+      await loadDayOverview();
+    }
+    syncAdvanceStatsFromPayload(data);
+    renderTodayView();
+    showToast(data.message || "已撤回今日临时修改，恢复跟随总开关", "success");
+  } catch (err) {
+    showToast(`撤回失败: ${err.message || err}`, "error");
+  }
+}
+
+async function toggleDayScheduleRemind(eventId, remind) {
+  try {
+    const res = await callBridgeApi("schedule/toggle", "POST", {
+      id: eventId,
+      scope: "day",
+      date: state.todayDate,
+      remind: Boolean(remind),
+    });
+    const data = res?.data || res;
+    if (data.day_overview) {
+      state.dayOverview = data.day_overview;
+    } else if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    } else {
+      await loadDayOverview();
+    }
+    syncAdvanceStatsFromPayload(data);
+    renderTodayView();
+    showToast(data.message || "已更新今日日程提醒状态", "success");
+  } catch (err) {
+    showToast(`更新日程失败: ${err.message || err}`, "error");
+    await loadDayOverview();
+  }
+}
+
+async function resetCourseAdvanceToDefault(courseId) {
+  try {
+    const res = await callBridgeApi("course/toggle", "POST", {
+      id: courseId,
+      scope: "course",
+      reset_advance: true,
+    });
+    const data = res?.data || res;
+    if (Array.isArray(data.courses)) state.courses = data.courses;
+    if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    } else {
+      await loadDayOverview();
+    }
+    syncAdvanceStatsFromPayload(data);
+    renderScheduleGrid();
+    renderAllCoursesList();
+    renderTodayView();
+    showToast(data.message || "已恢复跟随全局默认提前时间", "success");
+  } catch (err) {
+    showToast(`恢复失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleBatchResetSchedulesAdvance() {
+  try {
+    const res = await callBridgeApi("schedule/toggle", "POST", {
+      scope: "all_schedules",
+      reset_advance: true,
+    });
+    const data = res?.data || res;
+    if (Array.isArray(data.events)) state.events = data.events;
+    if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    } else {
+      await loadDayOverview();
+    }
+    syncAdvanceStatsFromPayload(data);
+    renderEventsList();
+    renderTodayView();
+    showToast(data.message || "已重置全部日程跟随全局默认", "success");
+  } catch (err) {
+    showToast(`重置失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleBatchCourseRemind(patch) {
+  try {
+    const res = await callBridgeApi("course/toggle", "POST", {
+      scope: "all_courses",
+      date: state.todayDate,
+      ...patch,
+    });
+    const data = res?.data || res;
+    if (Array.isArray(data.courses)) state.courses = data.courses;
+    if (data.day_overview) {
+      state.dayOverview = data.day_overview;
+    } else if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    } else {
+      await loadDayOverview();
+    }
+    syncAdvanceStatsFromPayload(data);
+    renderScheduleGrid();
+    renderAllCoursesList();
+    renderTodayView();
+    closeModal("batchCourseRemindModal");
+    showToast(data.message || "已批量更新全部课程提醒", "success");
+  } catch (err) {
+    showToast(`批量更新失败: ${err.message || err}`, "error");
+  }
+}
+
+async function toggleCourseRemind(courseId, remind, advanceMin, scope = "course") {
+  const payload = { id: courseId, scope };
+  if (scope === "day") payload.date = state.todayDate;
+  if (remind !== null && remind !== undefined) payload.remind = Boolean(remind);
+  if (advanceMin !== null && advanceMin !== undefined) payload.advance_min = Number(advanceMin);
+  try {
+    const res = await callBridgeApi("course/toggle", "POST", payload);
+    const data = res?.data || res;
+    if (Array.isArray(data.courses)) state.courses = data.courses;
+    if (data.day_overview) {
+      state.dayOverview = data.day_overview;
+    } else if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    } else {
+      await loadDayOverview();
+    }
+    syncAdvanceStatsFromPayload(data);
+    if (scope !== "day") {
+      renderScheduleGrid();
+      renderAllCoursesList();
+    }
+    renderTodayView();
+    showToast(
+      scope === "day"
+        ? data.message || `已仅更新 ${state.todayDate} 这节课提醒（不影响下周课表）`
+        : "已更新课表长期默认提醒",
+      "success"
+    );
+  } catch (err) {
+    showToast(`更新课程提醒失败: ${err.message || err}`, "error");
+    await loadOverview(true);
+  }
+}
+
+async function toggleScheduleItem(eventId, patch) {
+  try {
+    const res = await callBridgeApi("schedule/toggle", "POST", { id: eventId, ...patch });
+    const data = res?.data || res;
+    if (Array.isArray(data.events)) state.events = data.events;
+    if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    } else {
+      await loadDayOverview();
+    }
+    syncAdvanceStatsFromPayload(data);
+    renderEventsList();
+    renderTodayView();
+    showToast("日程状态已更新", "success");
+  } catch (err) {
+    showToast(`更新日程失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleTodayQuickScheduleSubmit(e) {
+  e.preventDefault();
+  const title = document.getElementById("tqsTitle").value.trim();
+  const start_time = document.getElementById("tqsStartTime").value.trim();
+  const end_time = document.getElementById("tqsEndTime").value.trim();
+  const location = document.getElementById("tqsLocation").value.trim();
+  const note = document.getElementById("tqsNote").value.trim();
+  const remind = document.getElementById("tqsRemind").checked;
+  const advance_min = parseAdvanceMinutes(
+    document.getElementById("tqsAdvance").value,
+    state.settings?.default_schedule_advance_min ?? 30
+  );
+  if (!title) return showToast("请填写日程内容", "error");
+
+  try {
+    await callBridgeApi("events/save", "POST", {
+      action: "save",
+      event: {
+        date: state.todayDate,
+        type: "custom_event",
+        title,
+        start_time,
+        end_time,
+        location,
+        note,
+        remind,
+        advance_min,
+      },
+    });
+    document.getElementById("tqsTitle").value = "";
+    document.getElementById("tqsLocation").value = "";
+    document.getElementById("tqsNote").value = "";
+    closeModal("quickScheduleModal");
+    showToast("已记入当日日程", "success");
+    await Promise.all([loadEvents(), loadDayOverview()]);
+  } catch (err) {
+    showToast(`添加日程失败: ${err.message || err}`, "error");
+  }
+}
+
+function renderTodayView() {
+  const picker = document.getElementById("todayDatePicker");
+  if (picker) picker.value = state.todayDate;
+
+  const ov = state.dayOverview;
+  const timelineEl = document.getElementById("todayTimelineContainer");
+  const counterEl = document.getElementById("todayCounter");
+  const metaBadgeEl = document.getElementById("todayMetaBadge");
+  const statsRowEl = document.getElementById("todayStatsRow");
+  const bannerEl = document.getElementById("todayBannerPreview");
+
+  if (!ov || !timelineEl) return;
+
+  const isMutedDay = Boolean(ov.is_muted_day);
+  const muteBtn = document.getElementById("toggleMuteDayBtn");
+  const mutedNotice = document.getElementById("todayMutedNotice");
+  if (muteBtn) {
+    muteBtn.textContent = isMutedDay ? "🔔 恢复今日提醒" : "🔕 今日全部静音";
+    muteBtn.classList.toggle("btn-danger", isMutedDay);
+    muteBtn.classList.toggle("btn-outline", !isMutedDay);
+  }
+  if (mutedNotice) {
+    mutedNotice.style.display = isMutedDay ? "block" : "none";
+  }
+
+  const items = Array.isArray(ov.timeline) ? ov.timeline : [];
+  if (counterEl) {
+    const activeCnt = items.filter((x) => x.status !== "cancelled").length;
+    counterEl.textContent = String(activeCnt);
+  }
+  if (metaBadgeEl) {
+    const dayTag = ov.is_today ? "今天 · " : "";
+    metaBadgeEl.textContent = `${dayTag}${ov.weekday} · 第 ${ov.week_num} 教学周`;
+  }
+  if (statsRowEl && ov.stats) {
+    statsRowEl.innerHTML = `
+      <span class="stat-chip">📚 课程 ${ov.stats.course_count} 节</span>
+      <span class="stat-chip">📌 日程 ${ov.stats.schedule_count} 项</span>
+      <span class="stat-chip">🔁 每日 ${ov.stats.daily_done_count ?? 0}/${ov.stats.daily_total_count ?? 0}</span>
+      <span class="stat-chip">🔔 必达闹钟 ${ov.stats.alarm_on_count} 项</span>
+      <span class="stat-chip">📝 备忘 ${ov.stats.unfinished_memo_count} 条</span>
+    `;
+  }
+  if (bannerEl) {
+    bannerEl.textContent = ov.context_banner || "（切换到今天可预览实时状态看板）";
+  }
+
+  if (!items.length) {
+    timelineEl.innerHTML = `<div class="empty-state">当天暂无固定课程、日程或定时每日任务。可在上方快速记一条，或在聊天中直接跟 AI 说！</div>`;
+    return;
+  }
+
+  timelineEl.innerHTML = "";
+  for (const item of items) {
+    const isCourse = item.kind === "course";
+    const isDaily = item.kind === "daily_task";
+    const isCancelled = item.status === "cancelled";
+    const isDone = Boolean(item.done);
+    const timeMain =
+      item.start_time && item.start_time !== "00:00"
+        ? item.end_time
+          ? `${item.start_time}-${item.end_time}`
+          : item.start_time
+        : "全天";
+    const subClock = isCourse
+      ? `第${item.start_period}-${item.end_period}节`
+      : isDaily
+      ? `每日习惯 · 🔥${item.streak || 0}天`
+      : "单次日程";
+    const typeTagHtml = isCourse ? "📚 课程" : isDaily ? "🔁 每日" : "📌 日程";
+    const locTxt = item.location ? `📍 ${escapeHtml(item.location)}` : "";
+    const teacherTxt = item.teacher ? `👤 ${escapeHtml(item.teacher)}` : "";
+    const noteTxt = item.note ? `💬 ${escapeHtml(item.note)}` : "";
+
+    const row = document.createElement("div");
+    row.className = `timeline-row ${item.status === "ongoing" ? "is-ongoing" : ""} ${
+      isDone || isCancelled ? "is-muted-done" : ""
+    }`;
+
+    const courseModOn = state.settings?.enable_course_reminders !== false;
+    const schedModOn = state.settings?.enable_schedule_reminders !== false;
+    const dailyModOn = state.settings?.enable_daily_task_reminders !== false;
+    const isModuleOff =
+      (isCourse && !courseModOn) || (!isCourse && !isDaily && !schedModOn) || (isDaily && !dailyModOn);
+    const effectiveRemind =
+      typeof item.effective_remind === "boolean" ? item.effective_remind : Boolean(item.remind) && !isModuleOff;
+    const showModuleOffBadge = isModuleOff && !item.bypass_module_off;
+
+    const overrideParts = [];
+    if (item.bypass_module_off) {
+      overrideParts.push("单独开启（不受模块总开关关闭影响）");
+    } else {
+      if (item.day_override_has_remind) overrideParts.push("开关");
+      if (item.day_override_has_advance) overrideParts.push("提前时间");
+    }
+    const overrideDetail = overrideParts.length ? `仅今日修改了${overrideParts.join("与")}` : "仅今日临时修改";
+    const overrideTitle = item.bypass_module_off
+      ? `已仅今日单独开启（不受模块总开关关闭影响），点击撤回今日临时修改并恢复跟随总开关`
+      : `${overrideDetail}（不影响下周课表），点击撤回今日临时修改并恢复跟随课表`;
+
+    const switchTitle = item.bypass_module_off
+      ? "已仅今日单独开启（不受模块总开关关闭影响）"
+      : showModuleOffBadge
+      ? "该分类总开关已关闭（拨开可仅今日单独开启，不影响总开关）"
+      : isCourse
+      ? effectiveRemind
+        ? "仅切换今天这节课提醒（不影响课表）"
+        : "仅今天已静音（不影响课表）"
+      : effectiveRemind
+      ? "已开启准点提醒"
+      : "已静音（仅让 AI 知道）";
+
+    row.innerHTML = `
+      <div class="timeline-left">
+        <div class="timeline-clock">
+          <span>${escapeHtml(timeMain)}</span>
+          <span class="timeline-clock-sub">${escapeHtml(subClock)}</span>
+        </div>
+        <div class="event-info-main">
+          <div class="event-title-line">
+            <span class="event-type-tag ${isCourse ? "custom" : ""}">${typeTagHtml}</span>
+            <span class="event-title-text">${escapeHtml(item.title)}</span>
+            ${
+              item.status_label
+                ? `<span class="phase-badge ${escapeHtml(item.status || "")}">${escapeHtml(item.status_label)}</span>`
+                : ""
+            }
+            ${
+              item.is_day_override
+                ? `<button type="button" class="day-override-badge day-override-btn" title="${escapeHtml(
+                    overrideTitle
+                  )}">仅今日 ×</button>`
+                : ""
+            }
+            ${!item.is_day_override && item.custom_advance ? `<span class="custom-adv-badge" title="该项单独定制了提前分钟">自定义</span>` : ""}
+            ${showModuleOffBadge ? `<span class="module-off-badge" title="该分类总开关已关闭，拨开右侧开关可仅今日单独开启">模块已关</span>` : ""}
+          </div>
+          <div class="event-meta-line">
+            ${locTxt ? `<span>${locTxt}</span>` : ""}
+            ${teacherTxt ? `<span>${teacherTxt}</span>` : ""}
+            ${noteTxt ? `<span>${noteTxt}</span>` : ""}
+          </div>
+        </div>
+      </div>
+      <div class="timeline-controls">
+        ${
+          !isCancelled
+            ? `
+          <div class="adv-custom-wrap" title="自定义提前提醒分钟（0=准点，0~180）">
+            <span>提前</span>
+            <input type="number" class="form-input adv-min-input tl-adv-input" min="0" max="180" value="${
+              item.advance_min !== undefined && item.advance_min !== null ? Number(item.advance_min) : 30
+            }" list="advMinPresets" />
+            <span>分</span>
+          </div>
+          <label class="switch-pill" title="${escapeHtml(switchTitle)}">
+            <input type="checkbox" class="tl-remind-switch" ${effectiveRemind ? "checked" : ""} />
+            <span class="slider"></span>
+          </label>
+          ${
+            !isCourse
+              ? `<button type="button" class="btn btn-outline btn-xs tl-done-btn">${isDone ? "恢复" : isDaily ? "✓ 打卡" : "✓ 完成"}</button>`
+              : ""
+          }
+        `
+            : `<span class="slot-meta-text">已停课</span>`
+        }
+      </div>
+    `;
+
+    if (!isCancelled) {
+      row.querySelector(".day-override-btn")?.addEventListener("click", () => {
+        if (isCourse) {
+          clearDayCourseOverride(item.id);
+        } else {
+          clearDayScheduleOverride(item.id);
+        }
+      });
+      row.querySelector(".tl-remind-switch").addEventListener("change", (ev) => {
+        if (isCourse) {
+          toggleCourseRemind(item.id, ev.target.checked, null, "day");
+        } else if (isDaily) {
+          handleDailyTaskOp("toggle_remind", item.id, { remind: ev.target.checked });
+        } else if (!schedModOn || item.is_day_override) {
+          toggleDayScheduleRemind(item.id, ev.target.checked);
+        } else {
+          toggleScheduleItem(item.id, { remind: ev.target.checked });
+        }
+      });
+      row.querySelector(".tl-adv-input").addEventListener("change", (ev) => {
+        const val = parseAdvanceMinutes(ev.target.value, 30);
+        ev.target.value = String(val);
+        if (isCourse) {
+          toggleCourseRemind(item.id, null, val, "day");
+        } else if (isDaily) {
+          handleDailyTaskOp("update", item.id, { advance_min: val });
+        } else {
+          toggleScheduleItem(item.id, { advance_min: val });
+        }
+      });
+      if (!isCourse) {
+        row.querySelector(".tl-done-btn").addEventListener("click", () => {
+          if (isDaily) {
+            handleDailyTaskOp("toggle_done", item.id, { done: !isDone, date: state.todayDate });
+          } else {
+            toggleScheduleItem(item.id, { done: !isDone });
+          }
+        });
+      }
+    }
+
+    timelineEl.appendChild(row);
+  }
+}
+
+async function handleMemoAddSubmit(e, inputId) {
+  e.preventDefault();
+  const input = document.getElementById(inputId);
+  const content = input.value.trim();
+  if (!content) return;
+  try {
+    const res = await callBridgeApi("memos", "POST", { action: "add", content });
+    const data = res?.data || res;
+    if (Array.isArray(data.memos)) state.memos = data.memos;
+    if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    }
+    input.value = "";
+    renderMemosLists();
+    renderTodayView();
+    showToast("已记入备忘录", "success");
+  } catch (err) {
+    showToast(`添加备忘失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleMemoOp(action, id, done = null) {
+  try {
+    const payload = { action, id };
+    if (done !== null) payload.done = done;
+    const res = await callBridgeApi("memos", "POST", payload);
+    const data = res?.data || res;
+    if (Array.isArray(data.memos)) state.memos = data.memos;
+    if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    }
+    renderMemosLists();
+    renderTodayView();
+  } catch (err) {
+    showToast(`备忘操作失败: ${err.message || err}`, "error");
+  }
+}
+
+function renderMemosLists() {
+  const todayListEl = document.getElementById("todayMemoList");
+  const tabListEl = document.getElementById("tabMemosList");
+  const counterEl = document.getElementById("memosCounter");
+  const unfinished = state.memos.filter((m) => !m.done);
+  if (counterEl) counterEl.textContent = String(unfinished.length);
+
+  const renderInto = (el, items, emptyTip) => {
+    if (!el) return;
+    if (!items.length) {
+      el.innerHTML = `<div class="empty-state">${emptyTip}</div>`;
+      return;
+    }
+    el.innerHTML = "";
+    for (const m of items) {
+      const row = document.createElement("div");
+      row.className = `event-row ${m.done ? "is-muted-done" : ""}`;
+      row.innerHTML = `
+        <div class="event-info-main">
+          <div class="event-title-line">
+            <span class="event-title-text" style="${m.done ? "text-decoration:line-through" : ""}">${escapeHtml(m.content)}</span>
+          </div>
+          <div class="event-meta-line"><span>🕒 ${escapeHtml(m.created_at || "")}</span></div>
+        </div>
+        <div class="timeline-controls">
+          <button type="button" class="btn btn-outline btn-xs memo-toggle-btn">${m.done ? "恢复" : "✓ 完成"}</button>
+          <button type="button" class="btn btn-ghost btn-xs memo-del-btn">删</button>
+        </div>
+      `;
+      row.querySelector(".memo-toggle-btn").addEventListener("click", () => handleMemoOp("toggle", m.id, !m.done));
+      row.querySelector(".memo-del-btn").addEventListener("click", () => handleMemoOp("delete", m.id));
+      el.appendChild(row);
+    }
+  };
+
+  renderInto(todayListEl, unfinished, "暂无未完成备忘");
+  renderInto(tabListEl, state.memos, "暂无备忘录记录");
+}
+
+async function handleTodayDailyTaskSubmit(e) {
+  e.preventDefault();
+  const title = document.getElementById("todayDailyTitle").value.trim();
+  const timeVal = document.getElementById("todayDailyTime").value.trim();
+  const remind = document.getElementById("todayDailyRemind").checked;
+  if (!title) return;
+  await addDailyTaskReq({ title, time: timeVal, remind, advance_min: 15 });
+  document.getElementById("todayDailyTitle").value = "";
+}
+
+async function handleTabDailyTaskSubmit(e) {
+  e.preventDefault();
+  const title = document.getElementById("dtTitle").value.trim();
+  const timeVal = document.getElementById("dtTime").value.trim();
+  const remind = document.getElementById("dtRemind").checked;
+  const advance_min = parseAdvanceMinutes(document.getElementById("dtAdvance").value, 15);
+  const note = document.getElementById("dtNote").value.trim();
+  if (!title) return;
+  await addDailyTaskReq({ title, time: timeVal, remind, advance_min, note });
+  document.getElementById("dtTitle").value = "";
+  document.getElementById("dtNote").value = "";
+}
+
+async function addDailyTaskReq(payload) {
+  try {
+    const res = await callBridgeApi("daily_tasks", "POST", { action: "add", ...payload });
+    const data = res?.data || res;
+    if (Array.isArray(data.daily_tasks)) state.dailyTasks = data.daily_tasks;
+    if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    } else {
+      await loadDayOverview();
+    }
+    renderDailyTasksLists();
+    renderTodayView();
+    showToast("已添加每日任务", "success");
+  } catch (err) {
+    showToast(`添加每日任务失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleDailyTaskOp(action, id, extra = {}) {
+  try {
+    const res = await callBridgeApi("daily_tasks", "POST", { action, id, ...extra });
+    const data = res?.data || res;
+    if (Array.isArray(data.daily_tasks)) state.dailyTasks = data.daily_tasks;
+    if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    } else {
+      await loadDayOverview();
+    }
+    renderDailyTasksLists();
+    renderTodayView();
+  } catch (err) {
+    showToast(`每日任务操作失败: ${err.message || err}`, "error");
+  }
+}
+
+function renderDailyTasksLists() {
+  const todayEl = document.getElementById("todayDailyTaskList");
+  const tabEl = document.getElementById("tabDailyTasksList");
+  const counterEl = document.getElementById("dailyTasksCounter");
+
+  const tasks = Array.isArray(state.dayOverview?.daily_tasks) && state.todayDate !== formatDateYMD(new Date())
+    ? state.dayOverview.daily_tasks
+    : state.dailyTasks;
+  if (counterEl) {
+    const pendingCnt = (state.dailyTasks || []).filter((t) => !t.done_today).length;
+    counterEl.textContent = String(pendingCnt || (state.dailyTasks || []).length);
+  }
+
+  const renderInto = (el, list, compact) => {
+    if (!el) return;
+    if (!list || !list.length) {
+      el.innerHTML = `<div class="empty-state">暂无每日任务。可记每天必做的习惯（定时必达或弹性关心）。</div>`;
+      return;
+    }
+    el.innerHTML = "";
+    for (const t of list) {
+      const isDone = Boolean(t.done_today);
+      const hasAlarm = Boolean(t.remind && t.time);
+      const modeBadge = hasAlarm
+        ? `<span class="phase-badge upcoming">🔔 准点必达 ${escapeHtml(t.time)}</span>`
+        : `<span class="phase-badge">🌿 弹性关心${t.time ? " · " + escapeHtml(t.time) : ""}</span>`;
+      const row = document.createElement("div");
+      row.className = `event-row ${isDone ? "is-muted-done" : ""}`;
+      row.innerHTML = `
+        <div class="event-info-main">
+          <div class="event-title-line">
+            <span class="event-title-text" style="${isDone ? "text-decoration:line-through" : ""}">${escapeHtml(t.title)}</span>
+            ${modeBadge}
+            <span class="stat-chip">🔥 ${t.streak || 0}天</span>
+          </div>
+          ${t.note ? `<div class="event-meta-line"><span>💬 ${escapeHtml(t.note)}</span></div>` : ""}
+        </div>
+        <div class="timeline-controls">
+          ${
+            !compact && t.time
+              ? `<label class="switch-pill" title="切换准点必达闹钟开关">
+                   <input type="checkbox" class="dt-remind-switch" ${t.remind ? "checked" : ""} />
+                   <span class="slider"></span>
+                 </label>`
+              : ""
+          }
+          <button type="button" class="btn btn-outline btn-xs dt-done-btn">${isDone ? "已打卡" : "✓ 打卡"}</button>
+          ${!compact ? `<button type="button" class="btn btn-ghost btn-xs dt-del-btn">删</button>` : ""}
+        </div>
+      `;
+      row.querySelector(".dt-done-btn").addEventListener("click", () =>
+        handleDailyTaskOp("toggle_done", t.id, { done: !isDone, date: state.todayDate })
+      );
+      if (!compact && t.time) {
+        row.querySelector(".dt-remind-switch")?.addEventListener("change", (ev) =>
+          handleDailyTaskOp("toggle_remind", t.id, { remind: ev.target.checked })
+        );
+      }
+      if (!compact) {
+        row.querySelector(".dt-del-btn")?.addEventListener("click", () => handleDailyTaskOp("delete", t.id));
+      }
+      el.appendChild(row);
+    }
+  };
+
+  renderInto(todayEl, tasks, true);
+  renderInto(tabEl, state.dailyTasks, false);
+}
+
+function renderProactiveTab() {
+  const badge = document.getElementById("proactiveEngineBadge");
+  if (badge) {
+    badge.textContent = state.proactiveRunning ? "🟢 后台巡检运行中" : "⚪ 后台引擎已关闭";
+  }
+
+  const ss = state.sessionState || {};
+  const sessSelect = document.getElementById("proactiveSessionSelect");
+  const sessHint = document.getElementById("proactiveSessionHint");
+  if (sessSelect) {
+    const sessions = ss.sessions || {};
+    const entries = Object.entries(sessions);
+    if (!entries.length) {
+      sessSelect.innerHTML = `<option value="">（暂无私聊记录，请先给机器人发送一条私聊）</option>`;
+    } else {
+      const currentTarget = ss.pinned_umo || ss.active_umo || "";
+      sessSelect.innerHTML = entries
+        .map(([umo, info]) => {
+          const label = [info.platform, info.sender_name, umo].filter(Boolean).join(" · ");
+          const sel = umo === currentTarget ? "selected" : "";
+          return `<option value="${escapeHtml(umo)}" ${sel}>${escapeHtml(label)}</option>`;
+        })
+        .join("");
+    }
+  }
+  if (sessHint) {
+    if (ss.pinned_umo) {
+      sessHint.textContent = `🔒 已锁定目标会话：${ss.pinned_umo}（其他好友私聊不会覆盖）`;
+    } else if (ss.active_umo) {
+      sessHint.textContent = `🔓 当前未锁定，自动跟随最近私聊：${ss.active_umo}（建议点右侧按钮锁定，防其他好友私聊劫持）`;
+    } else {
+      sessHint.textContent = "尚未绑定私聊会话：请先用 QQ / Telegram / 微信给机器人发一条私聊消息。";
+    }
+  }
+
+  const st = state.settings || {};
+  const jm = state.jevMode || {};
+  const provSel = document.getElementById("psJevProviderSelect");
+  if (provSel) {
+    const curPid = st.jev_provider_id || "";
+    const allSources = Array.isArray(state.availableProviders) ? state.availableProviders : [];
+    const dmSources = allSources.filter((p) => p.group === "decision" || p.is_decision_model);
+    const llmSources = allSources.filter((p) => p.group !== "decision" && !p.is_decision_model);
+
+    let html = `<option value="">✨ 自动识别（优先直配 / 专用判断模型 / 插件配置）</option>`;
+    if (dmSources.length) {
+      html += `<optgroup label="🧠 已检测到的专用判断模型 (${dmSources.length})">`;
+      html += dmSources
+        .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`)
+        .join("");
+      html += `</optgroup>`;
+    }
+    if (llmSources.length) {
+      html += `<optgroup label="💬 AstrBot 大语言模型（兼容模式 ${llmSources.length}）">`;
+      html += llmSources
+        .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`)
+        .join("");
+      html += `</optgroup>`;
+    }
+    html += `<option value="manual">✏️ 强制使用下方手动直配接口</option>`;
+    provSel.innerHTML = html;
+    provSel.value = curPid;
+  }
+
+  const baseEl = document.getElementById("psJevApiBase");
+  const modelEl = document.getElementById("psJevModel");
+  const keyInputEl = document.getElementById("psJevApiKey");
+  const keyStatusEl = document.getElementById("psJevKeyStatus");
+  if (baseEl) baseEl.value = st.jev_api_base || jm.manual_api_base || "";
+  if (modelEl) modelEl.value = st.jev_model || jm.manual_model || "";
+  if (keyInputEl) keyInputEl.value = "";
+  const hasKey = Boolean(st.has_jev_api_key || jm.has_manual_key);
+  const masked = st.jev_api_key_masked || jm.manual_key_masked || "";
+  if (keyStatusEl) {
+    keyStatusEl.textContent = hasKey ? `✓ 已保存 (${masked})` : "";
+  }
+  state.clearJevKeyPending = false;
+
+  if (document.getElementById("psJevProtocol")) document.getElementById("psJevProtocol").value = st.jev_protocol || "auto";
+  if (document.getElementById("psJevThreshold")) document.getElementById("psJevThreshold").value = String(st.jev_threshold ?? 0.65);
+  if (document.getElementById("psQuietHours")) document.getElementById("psQuietHours").value = st.quiet_hours || "";
+  if (document.getElementById("psJevInterval")) document.getElementById("psJevInterval").value = String(st.jev_check_interval_min ?? 45);
+  if (document.getElementById("psCooldownHours")) document.getElementById("psCooldownHours").value = String(st.chat_cooldown_hours ?? 3.0);
+  if (document.getElementById("psEnableProactive")) document.getElementById("psEnableProactive").checked = Boolean(st.enable_proactive_reminder);
+  if (document.getElementById("psEnableCourseRem")) document.getElementById("psEnableCourseRem").checked = st.enable_course_reminders !== false;
+  if (document.getElementById("psEnableSchedRem")) document.getElementById("psEnableSchedRem").checked = st.enable_schedule_reminders !== false;
+  if (document.getElementById("psEnableDailyRem")) document.getElementById("psEnableDailyRem").checked = st.enable_daily_task_reminders !== false;
+  if (document.getElementById("psDefaultCourseAdv")) document.getElementById("psDefaultCourseAdv").value = String(st.default_course_advance_min ?? 30);
+  if (document.getElementById("psDefaultSchedAdv")) document.getElementById("psDefaultSchedAdv").value = String(st.default_schedule_advance_min ?? 30);
+  if (document.getElementById("psEnableBanner")) document.getElementById("psEnableBanner").checked = st.enable_context_banner !== false;
+  if (document.getElementById("psMuteHardQuiet")) document.getElementById("psMuteHardQuiet").checked = Boolean(st.mute_hard_reminders_in_quiet);
+  if (document.getElementById("psPauseBusy")) document.getElementById("psPauseBusy").checked = st.pause_jev_during_busy !== false;
+  if (document.getElementById("psEnableJev")) document.getElementById("psEnableJev").checked = st.enable_jev_sentinel !== false;
+  if (document.getElementById("psJevFallback")) document.getElementById("psJevFallback").checked = Boolean(st.jev_fallback_to_main_llm);
+  renderAdvanceSyncStatus();
+
+  const modeHint = document.getElementById("psJevModeHint");
+  if (modeHint && state.jevMode) {
+    modeHint.textContent = `当前命中：${state.jevMode.label || "未检测"}（已发现 ${jm.decision_source_count ?? 0} 个专用判断模型 · ${jm.llm_source_count ?? 0} 个大语言模型）`;
+  }
+
+  const logsEl = document.getElementById("jevLogsContainer");
+  if (logsEl) {
+    const logs = Array.isArray(ss.jev_logs) ? ss.jev_logs : [];
+    if (!logs.length) {
+      logsEl.innerHTML = `<div class="empty-state">暂无判断模型评估日志。开启主动引擎或点击上方“立即测一次判别打分”即可查看。</div>`;
+    } else {
+      logsEl.innerHTML = logs
+        .map((log) => {
+          const probStr = typeof log.probability === "number" ? ` · 概率 ${log.probability.toFixed(2)}` : "";
+          const protoStr = log.protocol ? ` · ${log.protocol}` : "";
+          return `
+          <div class="event-row">
+            <div class="event-info-main">
+              <div class="event-title-line">
+                <span class="event-type-tag ${log.should_reach_out ? "custom" : ""}">
+                  ${log.should_reach_out ? "✅ 放行搭话" : "⏸️ 暂不打扰"}
+                </span>
+                <span class="event-title-text">${escapeHtml(log.topic_hint || log.reason || "评估完成")}</span>
+              </div>
+              <div class="event-meta-line">
+                <span>🕒 ${escapeHtml(log.time || "")}${escapeHtml(probStr)}${escapeHtml(protoStr)}</span>
+                <span>💬 ${escapeHtml(log.reason || "")}</span>
+              </div>
+            </div>
+          </div>`;
+        })
+        .join("");
+    }
+  }
+}
+
+function setSettingsDirty(isDirty) {
+  const el = document.getElementById("settingsDirtyBadge");
+  if (el) el.style.display = isDirty ? "inline-flex" : "none";
+}
+
+function applyJudgePreset(preset) {
+  const baseEl = document.getElementById("psJevApiBase");
+  const modelEl = document.getElementById("psJevModel");
+  const protoEl = document.getElementById("psJevProtocol");
+  const provEl = document.getElementById("psJevProviderSelect");
+  const keyEl = document.getElementById("psJevApiKey");
+  if (preset === "kev") {
+    if (baseEl) baseEl.value = "https://api.siliconflow.cn/v1";
+    if (modelEl) modelEl.value = "jaredpalmer/kev-4b";
+    if (protoEl) protoEl.value = "systemone";
+    if (provEl) provEl.value = "manual";
+    showToast("已填充硅基流动 Kev-4B 参数，请填入 API Key 后点击保存", "info");
+  } else {
+    if (baseEl) baseEl.value = "https://api.typesafe.ai/v1";
+    if (modelEl) modelEl.value = "jev-latest";
+    if (protoEl) protoEl.value = "systemone";
+    if (provEl) provEl.value = "manual";
+    showToast("已填充 TypeSafe Jev 参数，请填入 API Key 后点击保存", "info");
+  }
+  setSettingsDirty(true);
+  keyEl?.focus();
+}
+
+function handleClearJevKey() {
+  state.clearJevKeyPending = true;
+  const keyEl = document.getElementById("psJevApiKey");
+  const statusEl = document.getElementById("psJevKeyStatus");
+  if (keyEl) keyEl.value = "";
+  if (statusEl) statusEl.textContent = "（将在保存后清空）";
+  setSettingsDirty(true);
+  showToast("已标记清空独立 API Key，点击“保存设置”生效", "info");
+}
+
+async function handleRescanJudgeSources() {
+  try {
+    const res = await callBridgeApi("proactive/settings", "POST", { action: "rescan" });
+    const data = res?.data || res;
+    if (data.jev_mode) state.jevMode = data.jev_mode;
+    if (Array.isArray(data.available_providers)) state.availableProviders = data.available_providers;
+    renderTopbar();
+    renderProactiveTab();
+    showToast(
+      `扫描完成：发现 ${data.jev_mode?.decision_source_count ?? 0} 个专用判断模型`,
+      "success"
+    );
+  } catch (err) {
+    showToast(`重新扫描失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleSaveProactiveSettings(e) {
+  e.preventDefault();
+  const rawKeyInput = document.getElementById("psJevApiKey")?.value.trim() || "";
+  const payload = {
+    action: "save",
+    enable_proactive_reminder: document.getElementById("psEnableProactive").checked,
+    enable_course_reminders: document.getElementById("psEnableCourseRem")?.checked ?? true,
+    enable_schedule_reminders: document.getElementById("psEnableSchedRem")?.checked ?? true,
+    enable_daily_task_reminders: document.getElementById("psEnableDailyRem")?.checked ?? true,
+    default_course_advance_min: parseAdvanceMinutes(document.getElementById("psDefaultCourseAdv")?.value, 30),
+    default_schedule_advance_min: parseAdvanceMinutes(document.getElementById("psDefaultSchedAdv")?.value, 30),
+    enable_context_banner: document.getElementById("psEnableBanner").checked,
+    jev_provider_id: document.getElementById("psJevProviderSelect")?.value || "",
+    jev_protocol: document.getElementById("psJevProtocol")?.value || "auto",
+    jev_threshold: parseFloat(document.getElementById("psJevThreshold")?.value || "0.65") || 0.65,
+    jev_api_base: document.getElementById("psJevApiBase")?.value.trim() || "",
+    jev_model: document.getElementById("psJevModel")?.value.trim() || "",
+    quiet_hours: document.getElementById("psQuietHours").value.trim(),
+    mute_hard_reminders_in_quiet: document.getElementById("psMuteHardQuiet").checked,
+    pause_jev_during_busy: document.getElementById("psPauseBusy").checked,
+    enable_jev_sentinel: document.getElementById("psEnableJev").checked,
+    jev_fallback_to_main_llm: document.getElementById("psJevFallback").checked,
+    jev_check_interval_min: parseInt(document.getElementById("psJevInterval").value, 10) || 45,
+    chat_cooldown_hours: parseFloat(document.getElementById("psCooldownHours").value) || 3.0,
+  };
+  if (state.clearJevKeyPending) {
+    payload.clear_jev_api_key = true;
+  } else if (rawKeyInput) {
+    payload.jev_api_key = rawKeyInput;
+  }
+  try {
+    const res = await callBridgeApi("proactive/settings", "POST", payload);
+    const data = res?.data || res;
+    if (data.settings) state.settings = { ...state.settings, ...data.settings };
+    if (data.session_state) state.sessionState = data.session_state;
+    if (typeof data.proactive_running === "boolean") state.proactiveRunning = data.proactive_running;
+    if (data.jev_mode) state.jevMode = data.jev_mode;
+    if (Array.isArray(data.available_providers)) state.availableProviders = data.available_providers;
+    if (Array.isArray(data.courses)) state.courses = data.courses;
+    if (Array.isArray(data.events)) state.events = data.events;
+    if (data.advance_sync) state.advanceSync = data.advance_sync;
+    if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    } else {
+      await loadDayOverview();
+    }
+    state.clearJevKeyPending = false;
+    setSettingsDirty(false);
+    renderTopbar();
+    renderScheduleGrid();
+    renderAllCoursesList();
+    renderEventsList();
+    renderTodayView();
+    renderProactiveTab();
+    showToast("全部设置已保存并已联动刷新课表、日程与今日时间轴", "success");
+  } catch (err) {
+    showToast(`保存设置失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleTestJudge() {
+  const box = document.getElementById("testJudgeResult");
+  showToast("正在调用判断模型评估当前状态...", "info");
+  try {
+    const res = await callBridgeApi("proactive/test_judge", "POST", {});
+    const data = res?.data || res;
+    if (box) {
+      box.style.display = "block";
+      const probTxt = typeof data.probability === "number" ? `${(data.probability * 100).toFixed(1)}%` : "N/A";
+      const verdict = data.should_reach_out ? "✅ 达到阈值，建议主动搭话" : "⏸️ 未达阈值或暂不打扰";
+      box.innerHTML =
+        `<strong>🧪 判别试测结果：${verdict}</strong>\n` +
+        `来源：${escapeHtml(data.source_label || "")}｜耗时：${data.latency_ms ?? 0}ms\n` +
+        `概率 (noul)：<b>${probTxt}</b>（阈值 ${data.threshold}）｜方向：<code>${escapeHtml(
+          data.topic_category || "-"
+        )}</code>｜时机分：${data.score ?? "-"}\n` +
+        `说明：${escapeHtml(data.reason || "")}${data.topic_hint ? "\n切入建议：" + escapeHtml(data.topic_hint) : ""}`;
+    }
+    showToast("判断模型试测完成", "success");
+  } catch (err) {
+    if (box) {
+      box.style.display = "block";
+      box.innerHTML = `<strong>❌ 判别试测失败</strong>：${escapeHtml(err.message || String(err))}`;
+    }
+    showToast(`判别试测失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handlePinSession(pin) {
+  const umo = document.getElementById("proactiveSessionSelect")?.value || "";
+  try {
+    const res = await callBridgeApi("proactive/settings", "POST", {
+      action: pin ? "pin_session" : "unpin_session",
+      umo,
+    });
+    const data = res?.data || res;
+    if (data.session_state) state.sessionState = data.session_state;
+    renderProactiveTab();
+    showToast(pin ? "已锁定目标推送会话" : "已解除会话锁定", "success");
+  } catch (err) {
+    showToast(`操作失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleTestWakeup() {
+  const box = document.getElementById("testWakeupResult");
+  const noteInput = document.getElementById("testWakeupNoteInput");
+  const customNote = noteInput ? noteInput.value.trim() : "";
+  showToast("正在加载完整人设并推送测试消息...", "info");
+  try {
+    const res = await callBridgeApi("proactive/test_wakeup", "POST", customNote ? { note: customNote } : {});
+    const data = res?.data || res;
+    if (box) {
+      box.style.display = "block";
+      box.innerHTML = `<strong>✅ 推送成功</strong>（目标：<code>${escapeHtml(data.umo || "")}</code>）\n\n${escapeHtml(
+        data.preview || ""
+      )}`;
+    }
+    showToast("已成功发送测试唤醒消息", "success");
+  } catch (err) {
+    if (box) {
+      box.style.display = "block";
+      box.innerHTML = `<strong>❌ 唤醒失败</strong>：${escapeHtml(err.message || String(err))}`;
+    }
+    showToast(`唤醒失败: ${err.message || err}`, "error");
+  }
+}
+
+// ==================== 初始化入口 ====================
+
+async function initApp() {
+  bindUIEvents();
+
+  const bridge = await waitForBridge(600);
+  if (bridge) {
+    try {
+      if (typeof bridge.ready === "function") {
+        const ctx = await bridge.ready();
+        applyThemeFromContext(ctx);
+      }
+      if (typeof bridge.onContext === "function") {
+        bridge.onContext((ctx) => {
+          applyThemeFromContext(ctx);
+        });
+      }
+    } catch (err) {
+      console.warn("Bridge 初始化警告:", err);
+    }
+  }
+
+  await Promise.all([loadOverview(false), loadEvents()]);
+}
+
+initApp();
