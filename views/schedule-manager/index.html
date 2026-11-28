@@ -782,7 +782,7 @@
           <div class="card-header events-list-header">
             <div>
               <h2>📋 判断模型与推送评估记录 (<span id="jevLogsCount">0</span>)</h2>
-              <span class="muted-subtip">不设条数上限，按右侧自动清理周期静默过期（可设为关闭长期保留）</span>
+              <span class="muted-subtip">点击 ☆ 可加入 ⭐ 收藏夹（免疫自动过期与清空）；手动删除/清空先暂存 🗑️ 回收站保留 7 天</span>
             </div>
             <div class="logs-toolbar-row">
               <div class="filter-pills" id="jevLogFilterPills">
@@ -790,6 +790,8 @@
                 <button type="button" class="btn btn-xs btn-outline log-filter-btn" data-log-filter="sent">仅已推送</button>
                 <button type="button" class="btn btn-xs btn-outline log-filter-btn" data-log-filter="skip">暂不打扰</button>
                 <button type="button" class="btn btn-xs btn-outline log-filter-btn" data-log-filter="test">🧪 手动测试</button>
+                <button type="button" class="btn btn-xs btn-outline log-filter-btn" data-log-filter="starred">⭐ 收藏夹 (<span id="jevLogsStarredCount">0</span>)</button>
+                <button type="button" class="btn btn-xs btn-outline log-filter-btn" data-log-filter="trash">🗑️ 回收站 (<span id="jevLogsTrashCount">0</span>)</button>
               </div>
               <label class="adv-custom-wrap" for="jevLogRetentionSelect">
                 <span>自动清理</span>
@@ -801,8 +803,10 @@
                   <option value="0">关闭（长期保留）</option>
                 </select>
               </label>
-              <button type="button" class="btn btn-outline btn-xs" id="clearTestLogsBtn" title="仅清除手动测试推送记录">🧪 清测试</button>
+              <button type="button" class="btn btn-outline btn-xs" id="clearTestLogsBtn" title="仅将未收藏的手动测试记录移入回收站">🧪 清测试</button>
               <button type="button" class="btn btn-danger btn-xs" id="clearAllLogsBtn">🧹 清空日志</button>
+              <button type="button" class="btn btn-outline btn-xs" id="restoreAllLogsBtn" style="display: none;">↩️ 全部恢复</button>
+              <button type="button" class="btn btn-danger btn-xs" id="emptyLogTrashBtn" style="display: none;">🔥 清空回收站</button>
               <button type="button" class="btn btn-outline btn-xs" id="refreshLogsBtn">↻ 刷新</button>
             </div>
           </div>

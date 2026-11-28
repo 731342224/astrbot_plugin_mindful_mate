@@ -31,7 +31,7 @@ BANNER_PREFIX = "[实时状态看板 |"
     PLUGIN_NAME,
     "夜玄",
     "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生 Jev/Kev-4B 主动陪伴管家",
-    "2.7.7",
+    "2.7.8",
     "https://github.com/731342224/astrbot_plugin_schedule",
 )
 class SchedulePlugin(Star):
@@ -896,13 +896,41 @@ class SchedulePlugin(Star):
                     log_id=str(body.get("id") or body.get("log_id") or "").strip(),
                     index=body.get("index"),
                 )
-                msg = "已移除该条评估日志" if ok else "未找到该条评估日志"
+                msg = "已将该条评估日志移入日志回收站（保留 7 天）" if ok else "未找到该条评估日志"
+            elif action == "toggle_star_log":
+                ok, is_starred = self.storage.toggle_jev_log_star(
+                    log_id=str(body.get("id") or body.get("log_id") or "").strip(),
+                    index=body.get("index"),
+                    starred=body.get("starred"),
+                )
+                if not ok:
+                    msg = "未找到该条评估日志"
+                else:
+                    msg = "已加入收藏夹（免疫自动清理与清空日志）" if is_starred else "已移出收藏夹"
             elif action == "clear_test_logs":
                 removed_cnt = self.storage.clear_jev_logs(tests_only=True)
-                msg = f"已清理 {removed_cnt} 条手动测试记录"
+                msg = f"已将 {removed_cnt} 条未收藏手动测试记录移入日志回收站"
             elif action == "clear_logs":
                 removed_cnt = self.storage.clear_jev_logs(tests_only=False)
-                msg = f"已清空全部评估日志（共 {removed_cnt} 条）"
+                msg = f"已将 {removed_cnt} 条未收藏评估日志移入日志回收站（已收藏记录保持保留）"
+            elif action == "restore_log":
+                ok = self.storage.restore_jev_log_from_trash(
+                    log_id=str(body.get("id") or body.get("log_id") or "").strip(),
+                    index=body.get("index"),
+                )
+                msg = "已从回收站恢复该条评估日志" if ok else "未在回收站找到该条日志"
+            elif action == "restore_all_logs":
+                restored_cnt = self.storage.restore_all_jev_logs_from_trash()
+                msg = f"已全部恢复 {restored_cnt} 条评估日志"
+            elif action == "purge_log_trash_item":
+                ok = self.storage.delete_jev_log_from_trash(
+                    log_id=str(body.get("id") or body.get("log_id") or "").strip(),
+                    index=body.get("index"),
+                )
+                msg = "已彻底删除该条日志" if ok else "未在回收站找到该条日志"
+            elif action == "empty_log_trash":
+                purged_cnt = self.storage.empty_jev_logs_trash()
+                msg = f"已彻底清空日志回收站（共 {purged_cnt} 条）"
             elif action == "export_full_backup":
                 backup_data = self.storage.export_full_backup()
                 date_tag = self.manager.resolve_date_str("today").strftime("%Y-%m-%d")

@@ -2426,6 +2426,35 @@ body {
   flex-wrap: wrap;
 }
 
+.log-star-btn {
+  font-size: 13px;
+  line-height: 1;
+  color: var(--text-muted);
+}
+
+.log-star-btn.is-starred {
+  color: #f59e0b;
+}
+
+.log-card-starred {
+  border-left: 3px solid #f59e0b !important;
+  background: rgba(245, 158, 11, 0.04);
+}
+
+[data-theme="dark"] .log-card-starred {
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.log-trash-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: rgba(239, 68, 68, 0.12);
+  color: var(--danger);
+}
+
 
 
 

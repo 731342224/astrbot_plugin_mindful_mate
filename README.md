@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./logo.png" alt="心跳日程伴侣封面" width="220" />
   <h1>💓 心跳日程伴侣 (<code>astrbot_plugin_mindful_mate</code>)</h1>
-  <p><b>v2.7.7</b> · 适配 <code>AstrBot &gt;= 4.16</code></p>
+  <p><b>v2.7.8</b> · 适配 <code>AstrBot &gt;= 4.16</code></p>
   <p>集 <b>固定课表 · 单次日程 · 周期任务与详细要求 · 今日已完成清单 · 回收站 · 原生 Jev / Kev-4B 主动陪伴</b> 于一体的四模块全生命周期日程伴侣，采用极简四界面设计集成于 AstrBot 单侧边栏。</p>
 </div>
 
@@ -89,7 +89,7 @@
 ## 🚀 安装、无损迁移与首次使用建议
 
 ### 安装方式
-1. 在 AstrBot 管理后台「插件」页面上传发布压缩包 **`astrbot_plugin_mindful_mate_v2.7.7.zip`**（解压后顶层目录名为 `astrbot_plugin_mindful_mate`）。
+1. 在 AstrBot 管理后台「插件」页面上传发布压缩包 **`astrbot_plugin_mindful_mate_v2.7.8.zip`**（解压后顶层目录名为 `astrbot_plugin_mindful_mate`）。
 2. 如需导入导出 `.ics` 日历或使用原生网络依赖，请确保环境满足 `requirements.txt`：
    - `aiohttp>=3.9.0`
    - `icalendar>=5.0.0`
@@ -165,6 +165,10 @@
 ---
 
 ## 📑 更新日志
+
+### `v2.7.8` (2026-11-28)
+- **评估日志独立回收站（`jev_logs_trash.json`）**：在 **「⚙️ 设置 → 📋 评估日志」** 新增 **`🗑️ 回收站 (N)`** 标签页；手动删单条、`🧪 清测试` 与 `🧹 清空日志` 先暂存回收站保留 **7 天**（上限 `300` 条，独立于日程回收站），支持单条恢复、`↩️ 全部恢复` 与彻底清除，按天自动过期清理则仍直接清理。
+- **评估日志 ⭐ 收藏夹（防自动清理与清空误删）**：每条评估日志右侧新增 **`☆ / ⭐` 收藏按钮** 与 **`⭐ 收藏夹 (N)`** 筛选视图；已收藏日志永久免疫按天自动过期、清测试与清空日志，日常清理零顾虑。
 
 ### `v2.7.7` (2026-11-28)
 - **过滤 AstrBot `CronJob` 系统日志 + 临界概率精度修复**：`_load_recent_dialogue()` 过滤 `Output your last task result below.` 与 `[CronJob]` 任务日志并将回溯扫描深度扩至 6 倍；概率与阈值在两位小数相等时自动展开至 4 位小数（避免再出现 `0.65 < 0.65`）。
