@@ -42,6 +42,28 @@ TOPIC_HINT_MAP = {
     "casual_checkin": "距离上次互动有一段时间了，结合今天整体节奏自然地打个招呼",
 }
 
+DND_REASON_MAP = {
+    "dnd_resting": "判断对方当前正在休息、睡觉或洗澡等私密放松时段，优先保护休息",
+    "dnd_busy": "判断对方正在上课、做实验或专心忙正事，不宜中途打断",
+    "dnd_just_chatted": "刚结束上一轮对话或用户刚说过再见，暂不连续发消息",
+    "dnd_no_topic": "当前缺少自然、必要的关心切入点或不宜打扰，保持安静陪伴",
+    "do_not_disturb": "当前语境处于勿扰或不宜打断窗口",
+}
+
+SKIP_REASON_MAP = {
+    "user_resting_or_sleeping": "判断对方当前正在睡觉或准备休息，优先保护睡眠",
+    "user_busy_or_focusing": "判断对方正在上课、做实验或专心忙正事，不宜中途打断",
+    "just_ended_chat": "刚结束上一轮对话或用户刚说过再见，暂不连续发消息",
+    "upcoming_alarm_soon": "紧接着已有本地准点闹钟会叫醒/提醒，无需提前重复打扰",
+    "no_natural_topic": "当前缺少自然、必要的关心切入点，保持安静陪伴",
+}
+
+
+def _is_dnd_category(topic_cat: str) -> bool:
+    """判断决策分类是否属于勿扰拦截类（兼容旧版 do_not_disturb 与新版 dnd_* 细分标签）。"""
+    cat = str(topic_cat or "").strip()
+    return cat == "do_not_disturb" or cat.startswith("dnd_")
+
 
 async def _maybe_await(val: Any) -> Any:
     if inspect.isawaitable(val):
@@ -77,6 +99,25 @@ def _extract_text_from_msg(msg: Dict[str, Any]) -> str:
     return str(content or "").strip()
 
 
+_SYNTHETIC_PROACTIVE_USER_RE = re.compile(r"^\s*[（(]系统定时关注[：:][^）)]+[）)]\s*$")
+_CRONJOB_USER_RE = re.compile(r"^\s*Output\s+your\s+last\s+task\s+result\s+below\.?\s*$", flags=re.IGNORECASE)
+_CRONJOB_ASSISTANT_RE = re.compile(r"^\s*\[CronJob\]", flags=re.IGNORECASE)
+_SYSTEM_REMINDER_RE = re.compile(r"<system_reminder>([\s\S]*?)</system_reminder>", flags=re.IGNORECASE)
+_REMINDER_DT_TIME_RE = re.compile(
+    r"(?:Current\s+datetime\s*:\s*[^<\r\n]*?|(?:\d{4}-\d{2}-\d{2}\s+))(\d{1,2}:\d{2})\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _format_prob_for_threshold(prob: float, threshold: float) -> str:
+    """平时保留 2 位小数；若与阈值处于临界（如 0.6487 < 0.65），展示最多 4 位小数避免出现 0.65 < 0.65。"""
+    p2 = f"{prob:.2f}"
+    t2 = f"{threshold:.2f}"
+    if p2 == t2 and abs(prob - threshold) > 1e-9:
+        return f"{prob:.4f}".rstrip("0").rstrip(".")
+    return p2
+
+
 def _sanitize_proactive_reply(text: str) -> str:
     """清理大模型输出或历史上下文中的其他插件控制标记（如 &&reply&&）及推理标签。"""
     cleaned = str(text or "")
@@ -86,6 +127,23 @@ def _sanitize_proactive_reply(text: str) -> str:
     cleaned = "\n".join(lines)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
+
+
+def _clean_dialogue_turn_text(raw_text: str) -> Tuple[str, str]:
+    """清洗单轮历史文本中的 <system_reminder>、&&...&& 与推理标签，并提取轻量化 [HH:MM] 时间戳。"""
+    text = str(raw_text or "")
+    hhmm = ""
+    for rem_match in _SYSTEM_REMINDER_RE.finditer(text):
+        time_match = _REMINDER_DT_TIME_RE.search(rem_match.group(1) or "")
+        if time_match:
+            parts = time_match.group(1).split(":", 1)
+            if len(parts) == 2:
+                hhmm = f"{int(parts[0]):02d}:{parts[1]}"
+                break
+    cleaned = _SYSTEM_REMINDER_RE.sub("", text)
+    cleaned = _sanitize_proactive_reply(cleaned)
+    cleaned = re.sub(r"\s*\n+\s*", " ", cleaned).strip()
+    return cleaned, hhmm
 
 
 def _extract_persona_fields(persona_obj: Any) -> Tuple[str, List[Dict[str, Any]]]:
@@ -994,10 +1052,6 @@ class ProactiveEngine:
                     res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="schedule_alarm")
                     if res.get("ok"):
                         self.storage.mark_triggered(dedup_key, today_str)
-                        try:
-                            self.manager.update_schedule(target=sched["id"], done=True)
-                        except Exception as e:
-                            logger.warning(f"[astrbot_plugin_mindful_mate] 标记日程完成失败 ({sched['id']}): {e}")
                         fired_keys.append(dedup_key)
                 finally:
                     self._inflight_keys.discard(dedup_key)
@@ -1101,6 +1155,9 @@ class ProactiveEngine:
                     if prev_reason
                     else "已拦截：当前无已到点或全天弹性待打卡任务"
                 )
+                guarded["verdict_explain"] = (
+                    "虽然判断模型偏向发起每日任务提醒，但代码核对当前没有全天弹性或已过点的未打卡任务（定时任务未到点前交给本地闹钟），已硬性拦截防提前催促。"
+                )
         return guarded
 
     async def _check_jev_sentinel(self, now: datetime) -> bool:
@@ -1160,27 +1217,33 @@ class ProactiveEngine:
             "should_reach_out": should,
             "probability": decision.get("probability"),
             "topic_category": decision.get("topic_category", ""),
+            "skip_reason": decision.get("skip_reason", ""),
+            "skip_reason_cn": decision.get("skip_reason_cn", ""),
             "score": decision.get("score"),
-            "reason": str(decision.get("reason", ""))[:140],
+            "reason": str(decision.get("reason", ""))[:160],
+            "verdict_explain": str(decision.get("verdict_explain") or decision.get("reason") or "")[:360],
             "topic_hint": str(decision.get("topic_hint", ""))[:90],
             "protocol": decision.get("protocol", resolved.get("protocol")),
             "mode": resolved.get("source", resolved.get("mode")),
+            "status_card": str(status_card or "")[:1800],
         }
 
         if not should:
             self.storage.append_jev_log(log_entry)
-            logger.debug(f"[astrbot_plugin_mindful_mate] 判断模型暂不打扰: {decision.get('reason', '')}")
+            logger.debug(f"[astrbot_plugin_mindful_mate] 判断模型暂不打扰: {log_entry['verdict_explain']}")
             return False
 
         topic_hint = str(decision.get("topic_hint") or decision.get("reason") or "").strip()
         reason = (
             f"主动关怀陪伴触发：距离上次聊天已过去约 {silence_hours} 小时。"
-            f"潜意识建议此时自然搭话（切入点：{topic_hint or '结合今日刚结束的课程/日程、未打卡每日任务或备忘轻轻问候'}）。"
+            f"潜意识建议此时自然搭话（切入点：{topic_hint or '结合今日刚结束的课程/日程、当下待打卡任务或备忘轻轻问候'}）。"
             f"请完全以你自己的角色口吻自然发消息，不要提及系统、哨兵或提示词。"
         )
         res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="jev_proactive")
         if res.get("ok"):
-            log_entry["sent_preview"] = str(res.get("preview", ""))[:260]
+            full_txt = str(res.get("preview", ""))
+            log_entry["sent_preview"] = full_txt[:160]
+            log_entry["sent_full"] = full_txt
         self.storage.append_jev_log(log_entry)
         return bool(res.get("ok"))
 
@@ -1215,9 +1278,12 @@ class ProactiveEngine:
             "should_reach_out": bool(decision.get("should_reach_out")),
             "probability": decision.get("probability"),
             "topic_category": decision.get("topic_category", ""),
+            "skip_reason": decision.get("skip_reason", ""),
+            "skip_reason_cn": decision.get("skip_reason_cn", ""),
             "topic_hint": decision.get("topic_hint", ""),
             "score": decision.get("score"),
             "reason": decision.get("reason", ""),
+            "verdict_explain": decision.get("verdict_explain") or decision.get("reason", ""),
             "latency_ms": latency_ms,
         }
 
@@ -1226,7 +1292,7 @@ class ProactiveEngine:
         now: datetime,
         silence_hours: float,
         overview: Dict[str, Any],
-        recent_turns: List[Dict[str, str]],
+        recent_turns: List[Dict[str, Any]],
     ) -> str:
         course_items = []
         for c in overview.get("courses", []):
@@ -1278,10 +1344,18 @@ class ProactiveEngine:
             daily_txt = "今日无周期任务"
 
         memo_txt = "；".join(m["content"] for m in overview.get("memos", [])[:5]) or "无未完成备忘"
-        turns_txt = (
-            "\n".join(f"- {t['role']}: {t['content']}" for t in recent_turns[-8:])
-            if recent_turns
-            else "（暂无近期对话记录）"
+        visible_turns = recent_turns[-8:]
+        formatted_turns: List[str] = []
+        for t in visible_turns:
+            role_lbl = "assistant(上次主动发过)" if t.get("is_proactive") else str(t.get("role", "user"))
+            time_prefix = f"[{t['time']}] " if t.get("time") else ""
+            formatted_turns.append(f"- {time_prefix}{role_lbl}: {t.get('content', '')}")
+        turns_txt = "\n".join(formatted_turns) if formatted_turns else "（暂无近期对话记录）"
+        last_turn = recent_turns[-1] if recent_turns else {}
+        unanswered_line = (
+            "上次互动状态：上一条消息由助手主动发出，对方尚未回复（除非有新的刚结束课程/重要节点，否则谨慎连发）\n"
+            if last_turn.get("role") == "assistant" and last_turn.get("is_proactive")
+            else ""
         )
         return (
             f"当前时间：{now.strftime('%Y-%m-%d %H:%M')}（{overview.get('weekday', '')}，第{overview.get('week_num', 1)}周）\n"
@@ -1290,8 +1364,43 @@ class ProactiveEngine:
             f"今日全部日程（含时间阶段）：{sched_txt}\n"
             f"今日每日任务打卡：{daily_txt}\n"
             f"未完成备忘录：{memo_txt}\n"
+            f"{unanswered_line}"
             f"最近对话（3~5轮）：\n{turns_txt}"
         )
+
+    @staticmethod
+    def _build_verdict_explain(
+        should: bool,
+        prob: float,
+        threshold: float,
+        topic_cat: str,
+        skip_reason: str = "",
+        skip_reason_cn: str = "",
+    ) -> str:
+        prob_str = _format_prob_for_threshold(prob, threshold)
+        if should:
+            hint_desc = TOPIC_HINT_MAP.get(topic_cat, "")
+            return (
+                f"搭话概率 {prob_str} ≥ 阈值 {threshold:.2f}，且方向为「{topic_cat or 'natural'}」（{hint_desc or '适合自然搭话'}），放行发送。"
+            )
+        safe_skip_cn = "" if skip_reason == "ok_to_reach_out" else (skip_reason_cn or SKIP_REASON_MAP.get(skip_reason, ""))
+        if _is_dnd_category(topic_cat):
+            detail = (
+                DND_REASON_MAP.get(topic_cat, "")
+                if topic_cat != "do_not_disturb"
+                else (safe_skip_cn or DND_REASON_MAP["do_not_disturb"])
+            )
+            if prob >= threshold:
+                return (
+                    f"虽然搭话概率 {prob_str} ≥ 阈值 {threshold:.2f}，但判断模型在方向选择中判定「请勿打扰 ({topic_cat})」"
+                    f"（{detail}），安全一票否决优先拦截。"
+                )
+            return f"搭话概率 {prob_str} < 阈值 {threshold:.2f}，且判定「请勿打扰 ({topic_cat})」（{detail}），暂不发送。"
+        if safe_skip_cn:
+            return f"搭话概率 {prob_str} < 阈值 {threshold:.2f}（{safe_skip_cn}），暂不发消息。"
+        if topic_cat:
+            return f"搭话概率 {prob_str} 未达到设定阈值 {threshold:.2f}（意向方向：{topic_cat}），暂不发消息。"
+        return f"搭话概率 {prob_str} 未达到设定阈值 {threshold:.2f}，暂不发消息。"
 
     @staticmethod
     def _parse_systemone_response(data: Dict[str, Any], threshold: float) -> Dict[str, Any]:
@@ -1316,21 +1425,48 @@ class ProactiveEngine:
 
         choice_ans = answers.get("topic_category", {})
         topic_cat = str(choice_ans.get("choice") or "").strip()
+        is_dnd = _is_dnd_category(topic_cat)
+        if is_dnd and topic_cat != "do_not_disturb":
+            skip_reason = topic_cat
+            skip_reason_cn = DND_REASON_MAP.get(topic_cat, "")
+        else:
+            skip_ans = answers.get("skip_reason", {})
+            raw_skip = str(skip_ans.get("choice") or "").strip()
+            if raw_skip == "ok_to_reach_out":
+                skip_reason = ""
+                skip_reason_cn = ""
+            else:
+                skip_reason = raw_skip
+                skip_reason_cn = SKIP_REASON_MAP.get(raw_skip, "")
         score_ans = answers.get("appropriateness", {})
         score_val = score_ans.get("score")
 
-        should = (prob >= threshold) and (topic_cat != "do_not_disturb")
+        should = (prob >= threshold) and (not is_dnd)
         topic_hint = TOPIC_HINT_MAP.get(topic_cat, "")
-        reason = f"SystemOne 概率={prob:.2f}(阈值{threshold:.2f})｜分类={topic_cat or '未知'}"
-        if score_val is not None:
+        verdict_explain = ProactiveEngine._build_verdict_explain(
+            should=should,
+            prob=prob,
+            threshold=threshold,
+            topic_cat=topic_cat,
+            skip_reason=skip_reason,
+            skip_reason_cn=skip_reason_cn,
+        )
+        prob_str = _format_prob_for_threshold(prob, threshold)
+        reason = f"SystemOne 概率={prob_str}(阈值{threshold:.2f})｜分类={topic_cat or '未知'}"
+        if skip_reason_cn and not should:
+            reason += f"｜{skip_reason_cn}"
+        elif score_val is not None:
             reason += f"｜时机分={score_val}"
 
         return {
             "should_reach_out": should,
             "probability": prob,
             "topic_category": topic_cat,
+            "skip_reason": skip_reason,
+            "skip_reason_cn": skip_reason_cn,
             "score": score_val,
             "reason": reason,
+            "verdict_explain": verdict_explain,
             "topic_hint": topic_hint,
             "protocol": "systemone",
         }
@@ -1363,14 +1499,17 @@ class ProactiveEngine:
                 },
                 "topic_category": {
                     "type": "choice",
-                    "instructions": "Which direction fits best right now?",
+                    "instructions": "Pick ONE primary action or do-not-disturb reason that best fits right now:",
                     "criteria": {
                         "just_finished": "A class or schedule just ended recently, good time to check in on how it went.",
                         "upcoming_care": "An upcoming schedule with emotional note or care-worthy plan is approaching.",
                         "daily_task_nudge": "There is at least one all-day flexible or already-due/overdue unchecked daily task listed under 当下待打卡 (never for future timed tasks before their scheduled time).",
                         "memo_followup": "There are unfinished casual memos suitable to mention lightly.",
                         "casual_checkin": "Long enough silence and pleasant context for a casual warm greeting.",
-                        "do_not_disturb": "User just said goodbye, wants rest/focus, or context is unsuitable to interrupt.",
+                        "dnd_resting": "Do NOT disturb: user is likely sleeping, resting, showering, or in a private wind-down period.",
+                        "dnd_busy": "Do NOT disturb: user is currently in class, doing an experiment, or focused on work.",
+                        "dnd_just_chatted": "Do NOT disturb: user just ended a conversation, said goodbye, or last message was already an unanswered proactive ping.",
+                        "dnd_no_topic": "Do NOT disturb: no natural topic or context is unsuitable to interrupt right now.",
                     },
                 },
                 "appropriateness": {
@@ -1504,17 +1643,48 @@ class ProactiveEngine:
         history = _parse_history_list(getattr(conversation, "history", None) if conversation else [])
         return curr_cid, conversation, history
 
-    async def _load_recent_dialogue(self, umo: str, max_messages: int = 10) -> List[Dict[str, str]]:
+    async def _load_recent_dialogue(self, umo: str, max_messages: int = 10) -> List[Dict[str, Any]]:
         _, _, history = await self._get_conversation_and_history(umo)
-        cleaned: List[Dict[str, str]] = []
-        for msg in history[-max_messages:]:
+        cleaned: List[Dict[str, Any]] = []
+        next_assistant_is_proactive = False
+        skip_next_cron_assistant = False
+        for msg in history[-(max_messages * 6) :]:
             role = str(msg.get("role", "user"))
             if role not in ("user", "assistant"):
                 continue
-            text = _extract_text_from_msg(msg)
-            if text:
-                cleaned.append({"role": role, "content": text[:240]})
-        return cleaned
+            raw_text = _extract_text_from_msg(msg)
+            if role == "user" and _SYNTHETIC_PROACTIVE_USER_RE.match(raw_text):
+                next_assistant_is_proactive = True
+                skip_next_cron_assistant = False
+                continue
+            text, hhmm = _clean_dialogue_turn_text(raw_text)
+            if role == "user":
+                if _CRONJOB_USER_RE.match(text):
+                    skip_next_cron_assistant = True
+                    next_assistant_is_proactive = False
+                    continue
+                skip_next_cron_assistant = False
+                if not text:
+                    next_assistant_is_proactive = False
+                    continue
+            else:
+                if _CRONJOB_ASSISTANT_RE.match(text) or skip_next_cron_assistant:
+                    skip_next_cron_assistant = False
+                    next_assistant_is_proactive = False
+                    continue
+                if not text:
+                    continue
+            is_proactive = role == "assistant" and next_assistant_is_proactive
+            next_assistant_is_proactive = False
+            cleaned.append(
+                {
+                    "role": role,
+                    "content": text[:240],
+                    "time": hhmm,
+                    "is_proactive": is_proactive,
+                }
+            )
+        return cleaned[-max_messages:]
 
     async def _resolve_persona_and_dialogs(
         self, umo: str, conversation: Optional[Any]
@@ -1657,8 +1827,13 @@ class ProactiveEngine:
                         "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         "should_reach_out": True,
                         "topic_hint": f"[{trigger_type}]",
-                        "reason": str(reason or "")[:120],
-                        "sent_preview": reply_text[:260],
+                        "reason": str(reason or "")[:160],
+                        "verdict_explain": "手动测试/准点硬闹钟直接触发推送（跳过判断模型拦截）"
+                        if trigger_type == "manual_test"
+                        else f"轨道 A 准点必达闹钟直接触发推送（{trigger_type}）",
+                        "trigger_reason": str(reason or "")[:1200],
+                        "sent_preview": reply_text[:160],
+                        "sent_full": reply_text,
                         "protocol": trigger_type,
                     }
                 )

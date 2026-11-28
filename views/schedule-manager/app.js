@@ -62,6 +62,9 @@ const state = {
   todayCompletedExpanded: false,
   emptyTrashConfirmTimer: null,
   logFilter: "all",
+  logPage: 1,
+  logPageSize: 10,
+  expandedLogKeys: new Set(),
   clearLogsConfirmTimer: null,
   availableProviders: [],
   settings: {
@@ -1521,6 +1524,9 @@ function renderEventsList() {
             <input type="checkbox" class="evt-remind-switch" ${evt.remind !== false ? "checked" : ""} />
             <span class="slider"></span>
           </label>
+          <button type="button" class="btn btn-outline btn-xs edit-evt-btn">
+            ✏️ 编辑
+          </button>
           <button type="button" class="btn btn-outline btn-xs toggle-done-evt-btn">
             ${evt.done ? "恢复待办" : "✓ 完成"}
           </button>
@@ -1544,6 +1550,9 @@ function renderEventsList() {
       });
       row.querySelector(".evt-reset-adv-btn")?.addEventListener("click", () => {
         toggleScheduleItem(evt.id, { reset_advance: true });
+      });
+      row.querySelector(".edit-evt-btn").addEventListener("click", () => {
+        openEditEventModal(evt);
       });
       row.querySelector(".toggle-done-evt-btn").addEventListener("click", () => {
         toggleScheduleItem(evt.id, { done: !evt.done });
@@ -2355,6 +2364,7 @@ function bindUIEvents() {
   document.querySelectorAll(".log-filter-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.logFilter = btn.dataset.logFilter || "all";
+      state.logPage = 1;
       document.querySelectorAll(".log-filter-btn").forEach((b) => {
         b.classList.remove("btn-primary");
         b.classList.add("btn-outline");
@@ -2364,6 +2374,20 @@ function bindUIEvents() {
       renderJevLogs();
     });
   });
+  document.getElementById("jevLogPageSizeSelect")?.addEventListener("change", (ev) => {
+    state.logPageSize = Math.max(1, parseInt(ev.target.value || "10", 10) || 10);
+    state.logPage = 1;
+    renderJevLogs();
+  });
+  const jumpLogPage = (getNextPage) => {
+    state.logPage = getNextPage();
+    renderJevLogs();
+    document.getElementById("jevLogsContainer")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  };
+  document.getElementById("jevLogsFirstBtn")?.addEventListener("click", () => jumpLogPage(() => 1));
+  document.getElementById("jevLogsPrevBtn")?.addEventListener("click", () => jumpLogPage(() => Math.max(1, state.logPage - 1)));
+  document.getElementById("jevLogsNextBtn")?.addEventListener("click", () => jumpLogPage(() => state.logPage + 1));
+  document.getElementById("jevLogsLastBtn")?.addEventListener("click", () => jumpLogPage(() => 999999));
   document.getElementById("jevLogRetentionSelect")?.addEventListener("change", handleLogRetentionChange);
   document.getElementById("clearTestLogsBtn")?.addEventListener("click", handleClearTestLogs);
   document.getElementById("clearAllLogsBtn")?.addEventListener("click", handleClearAllLogs);
@@ -2376,6 +2400,19 @@ function bindUIEvents() {
   document.getElementById("unpinSessionBtn")?.addEventListener("click", () => handlePinSession(false));
   document.getElementById("testJudgeBtn")?.addEventListener("click", handleTestJudge);
   document.getElementById("testWakeupBtn")?.addEventListener("click", handleTestWakeup);
+  document.getElementById("editEventForm")?.addEventListener("submit", handleEditEventSubmit);
+  document.getElementById("exportFullBackupBtn")?.addEventListener("click", handleExportFullBackup);
+  document.getElementById("importFullBackupBtn")?.addEventListener("click", () => {
+    const inp = document.getElementById("fullBackupFileInput");
+    if (inp) {
+      inp.value = "";
+      inp.click();
+    }
+  });
+  document.getElementById("fullBackupFileInput")?.addEventListener("change", (ev) => {
+    const f = ev.target.files?.[0];
+    if (f) handleImportFullBackupFile(f);
+  });
 }
 
 // ==================== v2.1.0 今日总览、独立开关、备忘与策略控制 ====================
@@ -2868,6 +2905,8 @@ function renderTodayCompletedList(completedItems) {
         ${
           kind === "course"
             ? `<span class="slot-meta-text">已下课</span>`
+            : kind === "custom_event" && !item.done
+            ? `<button type="button" class="btn btn-outline btn-xs completed-done-btn">✓ 确认完成</button>`
             : `<button type="button" class="btn btn-outline btn-xs completed-undo-btn">↩️ 撤销</button>`
         }
         ${
@@ -2878,6 +2917,9 @@ function renderTodayCompletedList(completedItems) {
       </div>
     `;
 
+    row.querySelector(".completed-done-btn")?.addEventListener("click", () => {
+      toggleScheduleItem(item.id, { done: true });
+    });
     row.querySelector(".completed-undo-btn")?.addEventListener("click", () => {
       if (kind === "daily_task") {
         handleDailyTaskOp("toggle_done", item.id, { done: false, date: state.todayDate });
@@ -3759,6 +3801,13 @@ function renderJevLogs() {
   const logsEl = document.getElementById("jevLogsContainer");
   const countEl = document.getElementById("jevLogsCount");
   const retSel = document.getElementById("jevLogRetentionSelect");
+  const pagEl = document.getElementById("jevLogsPagination");
+  const pageInfoEl = document.getElementById("jevLogsPageInfo");
+  const pageSizeSel = document.getElementById("jevLogPageSizeSelect");
+  const firstBtn = document.getElementById("jevLogsFirstBtn");
+  const prevBtn = document.getElementById("jevLogsPrevBtn");
+  const nextBtn = document.getElementById("jevLogsNextBtn");
+  const lastBtn = document.getElementById("jevLogsLastBtn");
   const allLogs = Array.isArray(state.sessionState?.jev_logs) ? state.sessionState.jev_logs : [];
 
   if (countEl) countEl.textContent = String(allLogs.length);
@@ -3782,18 +3831,45 @@ function renderJevLogs() {
   });
 
   if (!filtered.length) {
+    if (pagEl) pagEl.style.display = "none";
     logsEl.innerHTML = `<div class="empty-state">${
       allLogs.length ? "当前筛选条件下暂无评估记录。" : "暂无判断模型评估日志。开启主动引擎或点击“立即测一次判别打分”即可查看。"
     }</div>`;
     return;
   }
 
+  const pageSize = Math.max(1, Number(state.logPageSize) || 10);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  state.logPage = Math.max(1, Math.min(Number(state.logPage) || 1, totalPages));
+  const startIdx = (state.logPage - 1) * pageSize;
+  const pageItems = filtered.slice(startIdx, startIdx + pageSize);
+
+  if (pagEl) {
+    pagEl.style.display = "flex";
+    if (pageInfoEl) pageInfoEl.textContent = `第 ${state.logPage} / ${totalPages} 页 · 共 ${filtered.length} 条`;
+    if (pageSizeSel) pageSizeSel.value = String(pageSize);
+    if (firstBtn) firstBtn.disabled = state.logPage <= 1;
+    if (prevBtn) prevBtn.disabled = state.logPage <= 1;
+    if (nextBtn) nextBtn.disabled = state.logPage >= totalPages;
+    if (lastBtn) lastBtn.disabled = state.logPage >= totalPages;
+  }
+
+  const thresholdNum = Number(state.settings?.jev_threshold ?? 0.65);
+  const thresholdTwo = thresholdNum.toFixed(2);
   logsEl.innerHTML = "";
-  for (const { log, origIndex } of filtered) {
+  for (const { log, origIndex } of pageItems) {
     const isTest = isTestEntry(log);
     const proto = String(log.protocol || "");
     const isAlarm = proto.endsWith("_alarm");
-    const probStr = typeof log.probability === "number" ? ` · 概率 ${log.probability.toFixed(2)}` : "";
+    let probStr = "";
+    if (typeof log.probability === "number") {
+      const pTwo = log.probability.toFixed(2);
+      const pFmt =
+        pTwo === thresholdTwo && Math.abs(log.probability - thresholdNum) > 1e-9
+          ? String(Number(log.probability.toFixed(4)))
+          : pTwo;
+      probStr = ` · 概率 ${pFmt}`;
+    }
     const protoStr = proto ? ` · ${proto}` : "";
     const tagClass = isTest ? "test-tag" : isAlarm ? "alarm-tag" : log.should_reach_out ? "custom" : "";
     const tagText = isTest
@@ -3803,31 +3879,92 @@ function renderJevLogs() {
       : log.should_reach_out
       ? "✅ 放行搭话"
       : "⏸️ 暂不打扰";
-    const previewHtml = log.sent_preview
-      ? `<div class="event-meta-line"><span>📨 ${escapeHtml(log.sent_preview)}</span></div>`
+    const fullText = String(log.sent_full || log.sent_preview || "").trim();
+    const previewHtml = fullText
+      ? `<div class="event-meta-line"><span>📨 ${escapeHtml(String(log.sent_preview || fullText).slice(0, 140))}${
+          fullText.length > 140 ? "…" : ""
+        }</span></div>`
+      : "";
+    const explainText = String(log.verdict_explain || log.reason || "").trim();
+    const explainHtml = explainText
+      ? `<div class="log-explain-line">💡 ${escapeHtml(explainText)}</div>`
+      : "";
+    const logKey = String(log.id || `${log.time || ""}_${origIndex}`);
+    const isExpanded = state.expandedLogKeys.has(logKey);
+
+    const contextSnap = String(log.status_card || log.trigger_reason || "").trim();
+    const detailHtml = isExpanded
+      ? `<div class="log-detail-panel">
+          ${
+            explainText
+              ? `<div class="log-detail-section">
+                   <div class="log-detail-label">💡 判定理由与拦截说明</div>
+                   <pre class="log-detail-pre">${escapeHtml(explainText)}</pre>
+                 </div>`
+              : ""
+          }
+          ${
+            fullText
+              ? `<div class="log-detail-section">
+                   <div class="log-detail-label">📨 完整推送正文（未截断）</div>
+                   <pre class="log-detail-pre">${escapeHtml(fullText)}</pre>
+                 </div>`
+              : ""
+          }
+          ${
+            contextSnap
+              ? `<div class="log-detail-section">
+                   <div class="log-detail-label">📋 ${log.status_card ? "当时喂给判断模型的完整上下文快照" : "闹钟/测试触发依据"}</div>
+                   <pre class="log-detail-pre">${escapeHtml(contextSnap)}</pre>
+                 </div>`
+              : ""
+          }
+        </div>`
       : "";
 
     const row = document.createElement("div");
-    row.className = "event-row";
+    row.className = "event-row log-card-clickable";
     row.innerHTML = `
-      <div class="event-info-main">
-        <div class="event-title-line">
-          <span class="event-type-tag ${tagClass}">${tagText}</span>
-          <span class="event-title-text">${escapeHtml(log.topic_hint || log.reason || "评估完成")}</span>
+      <div class="log-card-top">
+        <div class="event-info-main">
+          <div class="event-title-line">
+            <span class="event-type-tag ${tagClass}">${tagText}</span>
+            <span class="event-title-text">${escapeHtml(log.topic_hint || log.reason || "评估完成")}</span>
+          </div>
+          <div class="event-meta-line">
+            <span>🕒 ${escapeHtml(log.time || "")}${escapeHtml(probStr)}${escapeHtml(protoStr)}</span>
+            ${log.reason ? `<span>📊 ${escapeHtml(log.reason)}</span>` : ""}
+          </div>
+          ${explainHtml}
+          ${previewHtml}
         </div>
-        <div class="event-meta-line">
-          <span>🕒 ${escapeHtml(log.time || "")}${escapeHtml(probStr)}${escapeHtml(protoStr)}</span>
-          <span>💬 ${escapeHtml(log.reason || "")}</span>
+        <div class="timeline-controls">
+          <button type="button" class="btn btn-outline btn-xs log-expand-btn">${isExpanded ? "▾ 收起" : "▸ 详情"}</button>
+          <button type="button" class="btn btn-ghost btn-xs log-del-btn" title="删除此条日志">×</button>
         </div>
-        ${previewHtml}
       </div>
-      <div class="timeline-controls">
-        <button type="button" class="btn btn-ghost btn-xs log-del-btn" title="删除此条日志">×</button>
-      </div>
+      ${detailHtml}
     `;
-    row.querySelector(".log-del-btn").addEventListener("click", () =>
-      handleDeleteJevLog(log.id || "", origIndex)
-    );
+    const toggleExpand = () => {
+      if (state.expandedLogKeys.has(logKey)) {
+        state.expandedLogKeys.delete(logKey);
+      } else {
+        state.expandedLogKeys.add(logKey);
+      }
+      renderJevLogs();
+    };
+    row.querySelector(".log-card-top").addEventListener("click", (ev) => {
+      if (ev.target.closest(".log-del-btn") || ev.target.closest(".log-expand-btn")) return;
+      toggleExpand();
+    });
+    row.querySelector(".log-expand-btn").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      toggleExpand();
+    });
+    row.querySelector(".log-del-btn").addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      handleDeleteJevLog(log.id || "", origIndex);
+    });
     logsEl.appendChild(row);
   }
 }
@@ -4038,7 +4175,7 @@ async function handleTestJudge() {
         `概率 (noul)：<b>${probTxt}</b>（阈值 ${data.threshold}）｜方向：<code>${escapeHtml(
           data.topic_category || "-"
         )}</code>｜时机分：${data.score ?? "-"}\n` +
-        `说明：${escapeHtml(data.reason || "")}${data.topic_hint ? "\n切入建议：" + escapeHtml(data.topic_hint) : ""}`;
+        `说明：${escapeHtml(data.verdict_explain || data.reason || "")}${data.topic_hint ? "\n切入建议：" + escapeHtml(data.topic_hint) : ""}`;
     }
     showToast("判断模型试测完成", "success");
   } catch (err) {
@@ -4087,6 +4224,89 @@ async function handleTestWakeup() {
       box.innerHTML = `<strong>❌ 唤醒失败</strong>：${escapeHtml(err.message || String(err))}`;
     }
     showToast(`唤醒失败: ${err.message || err}`, "error");
+  }
+}
+
+function openEditEventModal(evt) {
+  const modal = document.getElementById("editEventModal");
+  if (!modal || !evt) return;
+  document.getElementById("editEvtId").value = evt.id || "";
+  document.getElementById("editEvtTitle").value = evt.title || "";
+  document.getElementById("editEvtDate").value = evt.date || formatDateYMD(new Date());
+  document.getElementById("editEvtStartTime").value = evt.start_time || "";
+  document.getElementById("editEvtEndTime").value = evt.end_time || "";
+  document.getElementById("editEvtLocation").value = evt.location || "";
+  document.getElementById("editEvtNote").value = evt.note || "";
+  document.getElementById("editEvtRemind").checked = evt.remind !== false;
+  document.getElementById("editEvtAdvance").value = String(
+    evt.advance_min !== undefined && evt.advance_min !== null ? Number(evt.advance_min) : 30
+  );
+  modal.style.display = "flex";
+}
+
+async function handleEditEventSubmit(e) {
+  e.preventDefault();
+  const id = document.getElementById("editEvtId").value.trim();
+  const title = document.getElementById("editEvtTitle").value.trim();
+  const date = document.getElementById("editEvtDate").value.trim();
+  if (!id || !date || !title) return showToast("请填写完整日期与标题", "error");
+  const start_time = document.getElementById("editEvtStartTime").value.trim();
+  const end_time = document.getElementById("editEvtEndTime").value.trim();
+  const location = document.getElementById("editEvtLocation").value.trim();
+  const note = document.getElementById("editEvtNote").value.trim();
+  const remind = document.getElementById("editEvtRemind").checked;
+  const advance_min = parseAdvanceMinutes(
+    document.getElementById("editEvtAdvance").value,
+    state.settings?.default_schedule_advance_min ?? 30
+  );
+  try {
+    const res = await callBridgeApi("events/save", "POST", {
+      action: "save",
+      event: { id, date, type: "custom_event", title, start_time, end_time, location, note, remind, advance_min },
+    });
+    const data = res?.data || res;
+    if (Array.isArray(data.events)) state.events = data.events;
+    closeModal("editEventModal");
+    showToast("单次日程已更新", "success");
+    await Promise.all([loadEvents(), loadDayOverview()]);
+  } catch (err) {
+    showToast(`更新日程失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleExportFullBackup() {
+  try {
+    const res = await callBridgeApi("proactive/settings", "POST", { action: "export_full_backup" });
+    const data = res?.data || res;
+    const content = data.content || JSON.stringify(data.backup || {}, null, 2);
+    const filename = data.filename || `mindful_mate_full_backup_${formatDateYMD(new Date())}.json`;
+    const blob = new Blob([content], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast(data.message || `已下载全量备份：${filename}`, "success");
+  } catch (err) {
+    showToast(`导出备份失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleImportFullBackupFile(file) {
+  try {
+    const text = await file.text();
+    const res = await callBridgeApi("proactive/settings", "POST", {
+      action: "import_full_backup",
+      content: text,
+    });
+    const data = res?.data || res;
+    showToast(data.message || "全量备份恢复成功", "success");
+    await Promise.all([loadOverview(false), loadEvents()]);
+  } catch (err) {
+    showToast(`恢复备份失败: ${err.message || err}`, "error");
   }
 }
 

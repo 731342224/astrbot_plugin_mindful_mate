@@ -1705,6 +1705,59 @@ class ScheduleStorage:
             self.save_state(state)
             return True
 
+    def clear_day_item_override_fields(
+        self,
+        date_str: str,
+        item_id: str,
+        clear_remind: bool = False,
+        clear_advance: bool = False,
+        clear_time: bool = False,
+    ) -> bool:
+        """按字段清理指定日期某项的今日临时覆盖（用于模板/总表改写时消除与今日视图的冲突）。"""
+        d_key = str(date_str or "").strip()
+        c_key = str(item_id or "").strip()
+        if not d_key or not c_key or not (clear_remind or clear_advance or clear_time):
+            return False
+        with self._lock:
+            state = self.load_state()
+            raw_all = state.get("daily_course_overrides", {})
+            if not isinstance(raw_all, dict):
+                return False
+            day_ov = raw_all.get(d_key)
+            if not isinstance(day_ov, dict) or c_key not in day_ov:
+                return False
+            entry = day_ov.get(c_key)
+            if not isinstance(entry, dict):
+                return False
+            new_entry = dict(entry)
+            changed = False
+            if clear_remind:
+                for rk in ("remind", "bypass_module"):
+                    if rk in new_entry:
+                        new_entry.pop(rk, None)
+                        changed = True
+            if clear_advance and "advance_min" in new_entry:
+                new_entry.pop("advance_min", None)
+                changed = True
+            if clear_time and "time" in new_entry:
+                new_entry.pop("time", None)
+                changed = True
+            if not changed:
+                return False
+            all_ov = dict(raw_all)
+            new_day = dict(day_ov)
+            if new_entry:
+                new_day[c_key] = new_entry
+            else:
+                new_day.pop(c_key, None)
+            if new_day:
+                all_ov[d_key] = new_day
+            else:
+                all_ov.pop(d_key, None)
+            state["daily_course_overrides"] = all_ov
+            self.save_state(state)
+            return True
+
     def clear_day_course_advance_overrides(self, from_date_str: Optional[str] = None) -> int:
         """清除今日及之后临时覆盖中的 advance_min，保留 remind 开关覆盖；若条目变空则一并清理。"""
         cutoff = str(from_date_str or "").strip()
@@ -1828,3 +1881,117 @@ class ScheduleStorage:
                 keys.append(key)
             state["triggered_keys"] = keys
             self.save_state(state)
+
+    # ------------------ 全量数据导出与导入恢复 ------------------
+
+    def export_full_backup(self) -> Dict[str, Any]:
+        """导出全量插件数据（多课表档案、课程、日程、周期任务、备忘、回收站与设置，严格剔除 jev_api_key）。"""
+        with self._lock:
+            meta = self._load_profiles_meta()
+            profiles_dump: List[Dict[str, Any]] = []
+            for p in meta.get("profiles", []):
+                if not isinstance(p, dict) or not p.get("id"):
+                    continue
+                pid = str(p["id"])
+                profiles_dump.append(
+                    {
+                        "id": pid,
+                        "name": str(p.get("name") or pid),
+                        "config": self.load_config(profile_id=pid).to_dict(),
+                        "courses": [c.to_dict() for c in self.load_courses(profile_id=pid)],
+                        "events": [e.to_dict() for e in self.load_events(profile_id=pid)],
+                    }
+                )
+            settings_dump = dict(self.get_runtime_settings())
+            settings_dump.pop("jev_api_key", None)
+            return {
+                "backup_type": "mindful_mate_full_backup",
+                "version": "2.7.5",
+                "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "active_profile_id": self.get_active_profile_id(),
+                "profiles": profiles_dump,
+                "daily_tasks": [t.to_dict() for t in self.load_daily_tasks()],
+                "memos": [m.to_dict() for m in self.load_memos()],
+                "trash": self.load_trash(),
+                "settings": settings_dump,
+            }
+
+    def import_full_backup(self, data: Dict[str, Any]) -> Dict[str, int]:
+        """从全量备份安全恢复多课表、日程、周期任务、备忘、回收站与非密钥配置（保留本地已有 jev_api_key）。"""
+        if not isinstance(data, dict):
+            raise ValueError("备份数据格式无效：根节点必须是 JSON 对象")
+        if data.get("backup_type") != "mindful_mate_full_backup" and not any(
+            k in data for k in ("profiles", "daily_tasks", "memos", "settings")
+        ):
+            raise ValueError("不是有效的「心跳日程伴侣」全量备份文件")
+
+        with self._lock:
+            total_courses = 0
+            total_events = 0
+            raw_profiles = data.get("profiles")
+            meta_profiles: List[Dict[str, str]] = []
+            if isinstance(raw_profiles, list) and raw_profiles:
+                for idx, item in enumerate(raw_profiles):
+                    if not isinstance(item, dict):
+                        continue
+                    pid = str(item.get("id") or ("default" if idx == 0 else f"schedule_{_short_uuid()}")).strip()
+                    p_name = str(item.get("name") or pid).strip()
+                    meta_profiles.append({"id": pid, "name": p_name})
+
+                    cfg = SemesterConfig.from_dict(item.get("config") or {})
+                    courses = [Course.from_dict(c) for c in (item.get("courses") or []) if isinstance(c, dict)]
+                    events = [ScheduleEvent.from_dict(e) for e in (item.get("events") or []) if isinstance(e, dict)]
+
+                    cfg_f, crs_f, evt_f = self._get_profile_files(pid)
+                    self._atomic_write_json(cfg_f, cfg.to_dict())
+                    self.save_courses(courses, profile_id=pid)
+                    self.save_events(events, profile_id=pid)
+                    total_courses += len(courses)
+                    total_events += len(events)
+
+                active_pid = str(data.get("active_profile_id") or meta_profiles[0]["id"]).strip()
+                if active_pid not in {p["id"] for p in meta_profiles}:
+                    active_pid = meta_profiles[0]["id"]
+                self._atomic_write_json(
+                    self.profiles_file,
+                    {"active_profile_id": active_pid, "profiles": meta_profiles},
+                )
+
+            daily_tasks = []
+            if isinstance(data.get("daily_tasks"), list):
+                daily_tasks = [DailyTask.from_dict(t) for t in data["daily_tasks"] if isinstance(t, dict)]
+                self.save_daily_tasks(daily_tasks)
+            else:
+                daily_tasks = self.load_daily_tasks()
+
+            memos = []
+            if isinstance(data.get("memos"), list):
+                memos = [MemoItem.from_dict(m) for m in data["memos"] if isinstance(m, dict)]
+                self.save_memos(memos)
+            else:
+                memos = self.load_memos()
+
+            trash_items = []
+            if isinstance(data.get("trash"), list):
+                trash_items = [t for t in data["trash"] if isinstance(t, dict) and t.get("trash_id")]
+                self.save_trash(trash_items)
+            else:
+                trash_items = self.load_trash()
+
+            if isinstance(data.get("settings"), dict):
+                cur_rt = self.get_runtime_settings()
+                existing_key = cur_rt.get("jev_api_key", "")
+                incoming_rt = dict(data["settings"])
+                incoming_rt.pop("jev_api_key", None)
+                updated_rt = self.update_runtime_settings(incoming_rt)
+                if existing_key and not updated_rt.get("jev_api_key"):
+                    self.update_runtime_settings({"jev_api_key": existing_key})
+
+            return {
+                "profile_count": len(meta_profiles),
+                "course_count": total_courses,
+                "event_count": total_events,
+                "daily_task_count": len(daily_tasks),
+                "memo_count": len(memos),
+                "trash_count": len(trash_items),
+            }

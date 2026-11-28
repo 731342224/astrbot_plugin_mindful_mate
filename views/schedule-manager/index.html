@@ -759,6 +759,20 @@
             </div>
             <div id="testWakeupResult" class="wakeup-preview-box" style="display: none;"></div>
           </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>💾 全量数据备份与恢复</h2>
+                <span class="muted-subtip">打包全部课表、日程、周期任务、备忘、回收站与配置（自动剔除 API Key 密钥）</span>
+              </div>
+            </div>
+            <div class="settings-action-bar">
+              <button type="button" class="btn btn-outline" id="exportFullBackupBtn">📥 导出全量备份 (.json)</button>
+              <button type="button" class="btn btn-primary" id="importFullBackupBtn">📤 从全量备份恢复</button>
+              <input type="file" id="fullBackupFileInput" accept=".json" style="display: none;" />
+            </div>
+          </div>
         </div>
       </div>
 
@@ -793,6 +807,22 @@
             </div>
           </div>
           <div id="jevLogsContainer" class="events-list"></div>
+          <div id="jevLogsPagination" class="logs-pagination-bar" style="display: none;">
+            <div class="logs-pagination-left">
+              <span id="jevLogsPageInfo" class="muted-subtip">第 1 / 1 页 · 共 0 条</span>
+              <select id="jevLogPageSizeSelect" class="form-select logs-page-size-select" title="每页显示条数">
+                <option value="10" selected>10 条/页</option>
+                <option value="20">20 条/页</option>
+                <option value="50">50 条/页</option>
+              </select>
+            </div>
+            <div class="logs-pagination-actions">
+              <button type="button" class="btn btn-outline btn-xs" id="jevLogsFirstBtn">« 首页</button>
+              <button type="button" class="btn btn-outline btn-xs" id="jevLogsPrevBtn">‹ 上一页</button>
+              <button type="button" class="btn btn-outline btn-xs" id="jevLogsNextBtn">下一页 ›</button>
+              <button type="button" class="btn btn-outline btn-xs" id="jevLogsLastBtn">末页 »</button>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -1261,6 +1291,59 @@
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close="dailyTaskModal">取消</button>
           <button type="submit" class="btn btn-primary">💾 保存周期任务</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 弹窗 8：编辑单次日程 -->
+  <div class="modal-backdrop" id="editEventModal" style="display: none;">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3>✏️ 编辑单次日程</h3>
+        <button type="button" class="modal-close" data-close="editEventModal">✕</button>
+      </div>
+      <form id="editEventForm" class="modal-body">
+        <input type="hidden" id="editEvtId" />
+        <div class="form-group">
+          <label for="editEvtTitle">日程标题 *</label>
+          <input type="text" id="editEvtTitle" class="form-input" required />
+        </div>
+        <div class="form-row-3">
+          <div class="form-group">
+            <label for="editEvtDate">生效日期 *</label>
+            <input type="date" id="editEvtDate" class="form-input" required />
+          </div>
+          <div class="form-group">
+            <label for="editEvtStartTime">开始时间</label>
+            <input type="time" id="editEvtStartTime" class="form-input" />
+          </div>
+          <div class="form-group">
+            <label for="editEvtEndTime">结束时间</label>
+            <input type="time" id="editEvtEndTime" class="form-input" />
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="editEvtLocation">地点</label>
+            <input type="text" id="editEvtLocation" class="form-input" placeholder="可选" />
+          </div>
+          <div class="form-group">
+            <label for="editEvtNote">情绪 / 备注</label>
+            <input type="text" id="editEvtNote" class="form-input" placeholder="可选" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="editEvtAdvance">闹钟提醒（提前分钟，0=准点）</label>
+          <div class="inline-remind-inputs">
+            <label class="toggle-label"><input type="checkbox" id="editEvtRemind" checked /> <span>启用提醒</span></label>
+            <input type="number" id="editEvtAdvance" class="form-input adv-min-input-md" min="0" max="180" value="30" list="advMinPresets" />
+            <span class="muted-subtip">分</span>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="editEventModal">取消</button>
+          <button type="submit" class="btn btn-primary">💾 保存修改</button>
         </div>
       </form>
     </div>

@@ -651,7 +651,7 @@ class ScheduleManager:
                 active_timeline.append(item)
             elif kind == "course" and item.get("status") == "ended":
                 completed_items.append(dict(item))
-            elif kind == "custom_event" and item.get("done"):
+            elif kind == "custom_event" and (item.get("done") or item.get("status") == "ended"):
                 completed_items.append(dict(item))
             elif kind == "daily_task" and item.get("done"):
                 # 统一从 daily_tasks 收集（同时涵盖定时与弹性任务）
@@ -749,11 +749,11 @@ class ScheduleManager:
     def get_ongoing_busy_item(
         self, now: Optional[datetime] = None, profile_id: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
-        """返回此刻正在进行中的固定课程或单次日程（用于智能暂停 Jev 软性闲聊）。"""
+        """返回此刻正在进行中的固定课程或单次日程（不含周期打卡任务，用于智能暂停 Jev 软性闲聊）。"""
         now_dt = now or datetime.now()
         ov = self.get_today_overview(base_dt=now_dt, profile_id=profile_id)
         for item in ov.get("timeline", []):
-            if item.get("status") == "ongoing":
+            if item.get("kind") in ("course", "custom_event") and item.get("status") == "ongoing":
                 return item
         return None
 
@@ -1065,6 +1065,16 @@ class ScheduleManager:
                     c.custom_advance = True
                 updated_list.append(c)
         self.storage.save_courses(courses, profile_id=pid)
+        today_str = date.today().strftime("%Y-%m-%d")
+        clr_rem = (enable_remind is not None) or (advance_min is None and not reset_advance)
+        clr_adv = bool(reset_advance or (advance_min is not None))
+        for c in updated_list:
+            self.storage.clear_day_item_override_fields(
+                date_str=today_str,
+                item_id=c.id,
+                clear_remind=clr_rem,
+                clear_advance=clr_adv,
+            )
         return updated_list
 
     def toggle_day_course_remind(
@@ -1298,6 +1308,20 @@ class ScheduleManager:
         )
         return self.storage.upsert_event(evt.to_dict(), profile_id=pid)
 
+    @staticmethod
+    def _find_schedule(target: str, events: List[ScheduleEvent]) -> Optional[ScheduleEvent]:
+        key = str(target or "").strip()
+        if not key:
+            return None
+        exact = next((e for e in events if e.id == key), None)
+        if exact is not None:
+            return exact
+        lowered = key.lower()
+        return next(
+            (e for e in events if lowered in e.title.lower() or e.title.lower() in lowered),
+            None,
+        )
+
     def update_schedule(
         self,
         target: str,
@@ -1319,15 +1343,11 @@ class ScheduleManager:
         if not key:
             raise ValueError("请指定要更新的日程 ID 或标题")
 
-        matched = next((e for e in events if e.id == key), None)
-        if matched is None:
-            matched = next(
-                (e for e in events if key.lower() in e.title.lower() or e.title.lower() in key.lower()),
-                None,
-            )
+        matched = self._find_schedule(key, events)
         if matched is None:
             raise ValueError(f"未找到匹配 '{target}' 的日程")
 
+        old_date = matched.date
         def_adv = self.storage.get_runtime_settings().get("default_schedule_advance_min", 30)
         if date_str:
             matched.date = self.resolve_date_str(date_str).strftime("%Y-%m-%d")
@@ -1353,6 +1373,17 @@ class ScheduleManager:
             matched.done = _coerce_bool(done, matched.done)
 
         self.storage.save_events(events, profile_id=pid)
+        # 单次日程本身只生效一天：同步清掉该日程冲突的今日临时覆盖，防止“日程页关了、今日页还开着”
+        if old_date and old_date != matched.date:
+            self.storage.clear_day_course_override(old_date, matched.id)
+        if matched.date:
+            self.storage.clear_day_item_override_fields(
+                date_str=matched.date,
+                item_id=matched.id,
+                clear_remind=(remind is not None),
+                clear_advance=(reset_advance or advance_min is not None),
+                clear_time=(start_time is not None),
+            )
         return matched
 
     def batch_reset_schedules_advance(self, profile_id: Optional[str] = None) -> int:
@@ -1803,6 +1834,14 @@ class ScheduleManager:
             matched.start_date = date.today().strftime("%Y-%m-%d")
 
         self.storage.save_daily_tasks(tasks)
+        today_str = date.today().strftime("%Y-%m-%d")
+        self.storage.clear_day_item_override_fields(
+            date_str=today_str,
+            item_id=matched.id,
+            clear_remind=(remind is not None),
+            clear_advance=(advance_min is not None),
+            clear_time=(time_str is not None),
+        )
         return matched
 
     def complete_daily_task(
@@ -2242,6 +2281,7 @@ class ScheduleManager:
         quiet_hours: str = "",
         profile_name: str = "",
         settings_json: str = "",
+        today_only: bool = False,
     ) -> str:
         """单一聚合工具动作分发器。"""
         act = str(action or "list_all").strip().lower()
@@ -2264,17 +2304,33 @@ class ScheduleManager:
         if act == "toggle_course_remind":
             if not str(target or "").strip():
                 raise ValueError("toggle_course_remind 需要提供课程名称或课程 ID（target）。")
+            pid = self.storage.resolve_profile_id(profile_name) if profile_name else None
+            if _coerce_bool(today_only, False):
+                matched = self._find_courses(target, profile_id=pid)
+                if not matched:
+                    raise ValueError(f"未在课表中找到匹配 '{target}' 的课程")
+                eff_date = self.resolve_date_str(date_str or "today").strftime("%Y-%m-%d")
+                for c in matched:
+                    self.toggle_day_course_remind(
+                        date_str=eff_date,
+                        course_id=c.id,
+                        enable_remind=enable_remind,
+                        advance_min=advance_min,
+                        profile_id=pid,
+                    )
+                names = "、".join(f"《{c.name}》" for c in matched)
+                return f"已仅修改 {eff_date} 当天 {names} 的课程提醒（不影响下周课表长期设置）。"
             updated = self.toggle_course_remind(
                 target_name=target,
                 enable_remind=enable_remind,
                 advance_min=advance_min,
-                profile_id=self.storage.resolve_profile_id(profile_name) if profile_name else None,
+                profile_id=pid,
             )
             desc_list = [
                 f"《{c.name}》({'开启' if c.remind else '关闭'}, 提前 {c.advance_min} 分钟)"
                 for c in updated
             ]
-            return "已更新课程提醒设置：" + "；".join(desc_list)
+            return "已更新课表长期提醒设置（并已同步清除今日冲突覆盖）：" + "；".join(desc_list)
 
         if act == "add_course":
             wd = day_of_week or 1
@@ -2322,6 +2378,21 @@ class ScheduleManager:
             return f"已添加单次日程：{evt.date}{t_desc} {evt.title}（ID:{evt.id}，提前 {evt.advance_min} 分钟提醒）。"
 
         if act == "update_schedule":
+            if _coerce_bool(today_only, False):
+                pid = self.storage.resolve_profile_id(profile_name) if profile_name else None
+                evt = self._find_schedule(target, self.storage.load_events(profile_id=pid))
+                if evt is None:
+                    raise ValueError(f"未找到匹配 '{target}' 的日程")
+                eff_date = self.resolve_date_str(date_str if (date_str and date_str != "today") else (evt.date or "today")).strftime("%Y-%m-%d")
+                self.toggle_day_schedule_remind(
+                    date_str=eff_date,
+                    event_id=evt.id,
+                    enable_remind=enable_remind,
+                    advance_min=advance_min,
+                    time_str=start_time or None,
+                    profile_id=pid,
+                )
+                return f"已仅更新 {eff_date} 当天日程《{evt.title}》的提醒安排（不影响原日程模板）。"
             evt = self.update_schedule(
                 target=target,
                 date_str=date_str if date_str and date_str != "today" else None,
@@ -2332,7 +2403,7 @@ class ScheduleManager:
                 remind=enable_remind,
                 advance_min=advance_min,
             )
-            return f"已更新日程《{evt.title}》：{evt.date} {evt.start_time}｜提醒：{'开启' if evt.remind else '关闭'}。"
+            return f"已更新日程《{evt.title}》：{evt.date} {evt.start_time}｜提醒：{'开启' if evt.remind else '关闭'}（今日与日程视图已同步）。"
 
         if act in ("delete_schedule", "delete_event"):
             removed = self.delete_schedule(target=target, date_str=date_str if date_str else None)
@@ -2394,6 +2465,20 @@ class ScheduleManager:
             return f"已打卡完成周期任务《{task.title}》（ID:{task.id}）。"
 
         if act == "update_daily_task":
+            if _coerce_bool(today_only, False):
+                tasks = self.storage.load_daily_tasks()
+                matched = self._find_daily_task(target, tasks)
+                if matched is None:
+                    raise ValueError(f"未找到匹配 '{target}' 的周期任务")
+                eff_date = self.resolve_date_str(date_str or "today").strftime("%Y-%m-%d")
+                self.toggle_day_daily_task_remind(
+                    date_str=eff_date,
+                    task_id=matched.id,
+                    enable_remind=enable_remind,
+                    advance_min=advance_min,
+                    time_str=start_time or None,
+                )
+                return f"已仅调整 {eff_date} 当天周期任务《{matched.title}》的提醒设置（不影响长期任务模板）。"
             extra = {}
             if str(settings_json or "").strip():
                 try:

@@ -1,6 +1,7 @@
 """AstrBot 薄胶水入口：负责生命周期调度、私聊追踪锁定、单一聚合 @llm_tool、全模型安全的无感看板与统一侧边栏 API。"""
 
 from pathlib import Path
+import json
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs
 
@@ -30,7 +31,7 @@ BANNER_PREFIX = "[实时状态看板 |"
     PLUGIN_NAME,
     "夜玄",
     "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生 Jev/Kev-4B 主动陪伴管家",
-    "2.7.3",
+    "2.7.7",
     "https://github.com/731342224/astrbot_plugin_schedule",
 )
 class SchedulePlugin(Star):
@@ -51,7 +52,7 @@ class SchedulePlugin(Star):
 
         self._register_web_apis()
         logger.info(
-            f"[{PLUGIN_NAME}] v2.7.3 已初始化 | 数据目录: {self.storage.data_dir} | "
+            f"[{PLUGIN_NAME}] v2.7.5 已初始化 | 数据目录: {self.storage.data_dir} | "
             f"主动引擎: {'启用' if self.proactive_engine else '关闭'}"
         )
 
@@ -231,6 +232,7 @@ class SchedulePlugin(Star):
         quiet_hours: str = "",
         profile_name: str = "",
         settings_json: str = "",
+        today_only: bool = False,
     ) -> str:
         """统一管理固定课表、单次日程、每日任务打卡、随手备忘录、单课提醒开关与提醒设置。
         当用户在聊天中自然提到具体的课程安排、即将到来的单次行程（如“明天下午两点去拔牙/开会/约饭”）、每天要坚持的习惯/任务（如“每天晚上九点提醒我吃维生素”或“我今天背完单词了”）、临时停课或待办事项，或要求调整免打扰、上课期间是否暂停搭话、闹钟总开关等偏好时，即使未显式说“帮我记一下”，也应主动调用本工具处理（配置唯一存于 settings.json，切勿手工修改 state.json）。
@@ -253,6 +255,7 @@ class SchedulePlugin(Star):
             quiet_hours(string): 免打扰时间段字符串（如 "00:30-08:00, 12:30-14:00"）。
             profile_name(string): 可选指定课表档案名称。
             settings_json(string): 仅 action="update_settings" 时使用，JSON 对象字符串，如 '{"pause_jev_during_busy": false, "enable_course_reminders": true, "quiet_hours": "23:45-07:00"}'。
+            today_only(boolean): 仅当用户在说“今天/今晚临时开关某节课/日程/任务”（如“今天这节高数先别提醒”、“今晚那个任务关了”），不影响下周或以后长期设置时传 true；若是要永久修改模板则传 false（默认）。
         """
         try:
             result = self.manager.handle_llm_action(
@@ -273,6 +276,7 @@ class SchedulePlugin(Star):
                 quiet_hours=quiet_hours,
                 profile_name=profile_name,
                 settings_json=settings_json,
+                today_only=today_only,
             )
             if str(action or "").strip().lower() in ("update_quiet_hours", "update_settings"):
                 rt = self.storage.get_runtime_settings(self.plugin_config)
@@ -899,6 +903,54 @@ class SchedulePlugin(Star):
             elif action == "clear_logs":
                 removed_cnt = self.storage.clear_jev_logs(tests_only=False)
                 msg = f"已清空全部评估日志（共 {removed_cnt} 条）"
+            elif action == "export_full_backup":
+                backup_data = self.storage.export_full_backup()
+                date_tag = self.manager.resolve_date_str("today").strftime("%Y-%m-%d")
+                return json_response(
+                    {
+                        "status": "ok",
+                        "message": "已导出全量备份（含课表、日程、周期任务、备忘、回收站与设置，已剔除密钥）",
+                        "filename": f"mindful_mate_full_backup_{date_tag}.json",
+                        "backup": backup_data,
+                        "content": json.dumps(backup_data, ensure_ascii=False, indent=2),
+                    }
+                )
+            elif action == "import_full_backup":
+                raw_bk = body.get("backup") if "backup" in body else body.get("content")
+                if isinstance(raw_bk, str):
+                    try:
+                        parsed_bk = json.loads(raw_bk)
+                    except Exception as exc:
+                        return error_response(f"备份 JSON 解析失败：{exc}", status=400)
+                elif isinstance(raw_bk, dict):
+                    parsed_bk = raw_bk
+                else:
+                    return error_response("请提供合法的备份 JSON 数据", status=400)
+                stats = self.storage.import_full_backup(parsed_bk)
+                rt_after = self.storage.get_runtime_settings(self.plugin_config)
+                await self._apply_runtime_settings({"enable_proactive_reminder": bool(rt_after.get("enable_proactive_reminder"))})
+                return json_response(
+                    {
+                        "status": "ok",
+                        "message": (
+                            f"恢复完成：{stats['profile_count']} 份课表 · {stats['course_count']} 门课程 · "
+                            f"{stats['event_count']} 条日程 · {stats['daily_task_count']} 项周期任务 · "
+                            f"{stats['memo_count']} 条备忘"
+                        ),
+                        "stats": stats,
+                        "active_profile_id": self.storage.get_active_profile_id(),
+                        "profiles": self.storage.list_profiles(),
+                        "config": self.storage.load_config().to_dict(),
+                        "courses": self._serialize_courses(),
+                        "events": self._serialize_events(),
+                        "daily_tasks": self.manager.list_daily_tasks(include_disabled=True),
+                        "memos": [m.to_dict() for m in self.storage.load_memos()],
+                        "trash": self.manager.list_trash(),
+                        "settings": self._build_settings_snapshot(),
+                        "today_overview": self.manager.get_today_overview(),
+                        "advance_sync": self._build_advance_sync_stats(),
+                    }
+                )
             else:
                 updates: Dict[str, Any] = {}
                 for key in (
@@ -1287,9 +1339,10 @@ class SchedulePlugin(Star):
                 return error_response("日程标题或课程名不能为空", status=400)
             rt = self.storage.get_runtime_settings(self.plugin_config)
             def_adv = int(rt.get("default_schedule_advance_min", 30))
+            eid = str(event_payload.get("id", "")).strip()
+            existing = next((e for e in self.storage.load_events() if eid and e.id == eid), None)
+            old_date = existing.date if existing is not None else ""
             if "custom_advance" not in event_payload:
-                eid = str(event_payload.get("id", "")).strip()
-                existing = next((e for e in self.storage.load_events() if eid and e.id == eid), None)
                 if existing is not None:
                     cur_eff = self.storage.effective_event_advance(existing, def_adv)
                     if "advance_min" in event_payload and event_payload["advance_min"] is not None:
@@ -1300,6 +1353,17 @@ class SchedulePlugin(Star):
                     event_payload["custom_advance"] = int(event_payload["advance_min"]) != def_adv
 
             saved_evt = self.storage.upsert_event(event_payload)
+            if existing is not None:
+                if old_date and old_date != saved_evt.date:
+                    self.storage.clear_day_course_override(old_date, saved_evt.id)
+                if saved_evt.date:
+                    self.storage.clear_day_item_override_fields(
+                        date_str=saved_evt.date,
+                        item_id=saved_evt.id,
+                        clear_remind=("remind" in event_payload),
+                        clear_advance=("advance_min" in event_payload or "custom_advance" in event_payload),
+                        clear_time=("start_time" in event_payload),
+                    )
             return json_response(
                 {
                     "status": "ok",
