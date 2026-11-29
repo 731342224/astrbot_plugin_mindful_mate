@@ -5,6 +5,7 @@ import inspect
 import json
 import os
 import re
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -382,13 +383,40 @@ def _candidate_json_files(data_dir: Path) -> List[Tuple[str, Path]]:
     return files
 
 
+_SCAN_CACHE_LOCK = threading.RLock()
+_SCAN_CACHE_TTL = 60.0
+_SCAN_CACHE: Dict[str, Tuple[float, Tuple[Any, ...], Any]] = {}
+
+
+def invalidate_decision_scan_cache() -> None:
+    """主动失效跨插件与配置源扫盘缓存（点击「重新扫描」或保存设置后调用）。"""
+    with _SCAN_CACHE_LOCK:
+        _SCAN_CACHE.clear()
+
+
 def _scan_sibling_plugin_jev_configs(data_dir: Path) -> List[Dict[str, str]]:
-    """深度扫描 AstrBot config 与 plugin_data 目录中其他插件保存的 Jev / Kev-4B 配置。"""
+    """深度扫描 AstrBot config 与 plugin_data 目录中其他插件保存的决策模型配置（带 60 秒 mtime 感知缓存）。"""
+    cand_files = _candidate_json_files(data_dir)
+    fp_list: List[Tuple[str, int, int]] = []
+    for _, fpath in cand_files:
+        try:
+            st = fpath.stat()
+            fp_list.append((str(fpath), int(st.st_mtime_ns), int(st.st_size)))
+        except OSError:
+            continue
+    cache_key = f"siblings:{data_dir}"
+    fingerprint = tuple(fp_list)
+    now_m = time.monotonic()
+    with _SCAN_CACHE_LOCK:
+        cached = _SCAN_CACHE.get(cache_key)
+        if cached and (now_m - cached[0]) < _SCAN_CACHE_TTL and cached[1] == fingerprint:
+            return [dict(item) for item in cached[2]]
+
     candidates: List[Dict[str, str]] = []
     dedup: Set[Tuple[str, str, str]] = set()
     id_counts: Dict[str, int] = {}
 
-    for plugin_name, fpath in _candidate_json_files(data_dir):
+    for plugin_name, fpath in cand_files:
         try:
             raw = json.loads(fpath.read_text(encoding="utf-8"))
         except Exception:
@@ -412,11 +440,35 @@ def _scan_sibling_plugin_jev_configs(data_dir: Path) -> List[Dict[str, str]]:
                     "model": item["model"],
                 }
             )
+    with _SCAN_CACHE_LOCK:
+        _SCAN_CACHE[cache_key] = (now_m, fingerprint, [dict(c) for c in candidates])
     return candidates
 
 
 def _scan_astrbot_cmd_config_providers(data_dir: Path, context: Any = None) -> List[Dict[str, Any]]:
-    """读取 AstrBot cmd_config.json（含非 chat_completion 如 rerank/未启用/provider_sources）中的模型配置。"""
+    """读取 AstrBot cmd_config.json（含非 chat_completion 如 rerank/未启用/provider_sources）中的模型配置（带 60 秒 mtime 感知缓存）。"""
+    cand_paths: List[Path] = []
+    if data_dir.parent.name == "plugin_data":
+        cand_paths.append(data_dir.parent.parent / "cmd_config.json")
+        cand_paths.append(data_dir.parent.parent / "config" / "cmd_config.json")
+    cand_paths.append(Path("data") / "cmd_config.json")
+
+    fp_list: List[Any] = [id(context) if context is not None else 0]
+    for p in cand_paths:
+        try:
+            if p.exists() and p.is_file():
+                st = p.stat()
+                fp_list.append((str(p), int(st.st_mtime_ns), int(st.st_size)))
+        except OSError:
+            continue
+    cache_key = f"cmd_cfg:{data_dir}"
+    fingerprint = tuple(fp_list)
+    now_m = time.monotonic()
+    with _SCAN_CACHE_LOCK:
+        cached = _SCAN_CACHE.get(cache_key)
+        if cached and (now_m - cached[0]) < _SCAN_CACHE_TTL and cached[1] == fingerprint:
+            return [dict(item) for item in cached[2]]
+
     raw_configs: List[Dict[str, Any]] = []
     if context is not None and hasattr(context, "get_config") and callable(context.get_config):
         try:
@@ -425,12 +477,6 @@ def _scan_astrbot_cmd_config_providers(data_dir: Path, context: Any = None) -> L
                 raw_configs.append(cfg)
         except Exception:
             pass
-
-    cand_paths: List[Path] = []
-    if data_dir.parent.name == "plugin_data":
-        cand_paths.append(data_dir.parent.parent / "cmd_config.json")
-        cand_paths.append(data_dir.parent.parent / "config" / "cmd_config.json")
-    cand_paths.append(Path("data") / "cmd_config.json")
 
     for p in cand_paths:
         if p.exists() and p.is_file():
@@ -490,13 +536,16 @@ def _scan_astrbot_cmd_config_providers(data_dir: Path, context: Any = None) -> L
                     "is_decision_model": is_dm,
                 }
             )
+    with _SCAN_CACHE_LOCK:
+        _SCAN_CACHE[cache_key] = (now_m, fingerprint, [dict(r) for r in results])
     return results
 
 
 class ProactiveEngine:
-    """主动提醒与原生判断模型 (Jev / Kev-4B) 引擎。"""
+    """主动提醒与原生决策模型引擎。"""
 
     CHECK_INTERVAL_SECONDS = 30
+    HARD_ALARM_WINDOW_SECONDS = 300
 
     def __init__(
         self,
@@ -514,6 +563,19 @@ class ProactiveEngine:
         self._running = False
         self._wakeup_lock = asyncio.Lock()
         self._inflight_keys: Set[str] = set()
+        self._failed_alarm_logged: Dict[str, float] = {}
+
+    def invalidate_scan_cache(self) -> None:
+        invalidate_decision_scan_cache()
+
+    async def async_resolve_jev_endpoint(self) -> Dict[str, Any]:
+        return await asyncio.to_thread(self.resolve_jev_endpoint)
+
+    async def async_get_jev_mode_info(self) -> Dict[str, Any]:
+        return await asyncio.to_thread(self.get_jev_mode_info)
+
+    async def async_list_available_decision_sources(self) -> List[Dict[str, Any]]:
+        return await asyncio.to_thread(self.list_available_decision_sources)
 
     @property
     def is_running(self) -> bool:
@@ -966,15 +1028,19 @@ class ProactiveEngine:
             except asyncio.CancelledError:
                 break
 
-    async def run_once(self, now: Optional[datetime] = None) -> Dict[str, Any]:
-        """执行单轮双轨巡检（轨道 A 硬性必达闹钟 + 轨道 B 潜意识判断模型）。"""
-        cur_dt = now or datetime.now()
+    def _run_maintenance_sync(self, cur_dt: datetime) -> None:
         today_str = cur_dt.strftime("%Y-%m-%d")
+        now_ts = cur_dt.timestamp()
         self.storage.cleanup_triggered_keys(today_str)
         self.manager.auto_complete_ended_schedules(now=cur_dt)
-        self.storage.purge_expired_trash(now_ts=cur_dt.timestamp())
-        self.storage.purge_expired_jev_logs(now_ts=cur_dt.timestamp())
-        self.storage.purge_expired_jev_logs_trash(now_ts=cur_dt.timestamp())
+        self.storage.purge_expired_trash(now_ts=now_ts)
+        self.storage.purge_expired_jev_logs(now_ts=now_ts)
+        self.storage.purge_expired_jev_logs_trash(now_ts=now_ts)
+
+    async def run_once(self, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """执行单轮双轨巡检（轨道 A 硬性必达闹钟 + 轨道 B 潜意识决策模型）。"""
+        cur_dt = now or datetime.now()
+        await asyncio.to_thread(self._run_maintenance_sync, cur_dt)
 
         hard_fired = await self._check_hard_reminders(cur_dt)
         soft_fired = await self._check_jev_sentinel(cur_dt)
@@ -982,31 +1048,78 @@ class ProactiveEngine:
 
     # ------------------ 轨道 A：硬性准点必达闹钟（绝对不经过判断模型） ------------------
 
-    async def _check_hard_reminders(self, now: datetime) -> List[str]:
+    async def _record_alarm_failure(
+        self,
+        dedup_key: str,
+        trigger_type: str,
+        title: str,
+        err_msg: str,
+        reason: str,
+        now_dt: datetime,
+    ) -> None:
+        now_ts = now_dt.timestamp()
+        last_err_ts = float(self._failed_alarm_logged.get(dedup_key, 0.0) or 0.0)
+        if last_err_ts > 0 and (now_ts - last_err_ts) < self.HARD_ALARM_WINDOW_SECONDS:
+            return
+        self._failed_alarm_logged[dedup_key] = now_ts
+        clean_err = str(err_msg or "推送异常").strip()
+        await asyncio.to_thread(
+            self.storage.append_jev_log,
+            {
+                "time": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "should_reach_out": False,
+                "topic_hint": f"❌ 闹钟推送失败 [{title}]",
+                "reason": f"轨道 A 闹钟推送失败：{clean_err}"[:160],
+                "verdict_explain": (
+                    f"轨道 A 准点必达闹钟触发《{title}》但推送失败：{clean_err}"
+                    f"（5 分钟窗口内会自动重试；请检查目标会话锁定、通道或聊天大模型状态）。"
+                ),
+                "trigger_reason": str(reason or "")[:1200],
+                "protocol": f"{trigger_type}_failed",
+            },
+        )
+
+    def _collect_hard_reminder_candidates_sync(
+        self, now: datetime
+    ) -> Tuple[Optional[str], Dict[str, Any], List[Tuple[datetime, Dict[str, Any]]]]:
         settings = self.storage.get_runtime_settings(self.plugin_config)
         if settings.get("mute_hard_reminders_in_quiet") and self.manager.is_in_quiet_hours(
             settings.get("quiet_hours", ""), now
         ):
-            return []
+            return None, settings, []
 
         target_umo = self.storage.get_target_umo()
         if not target_umo:
+            return None, settings, []
+
+        raw_dates = [now.date()]
+        if now.hour >= 22:
+            raw_dates.append(now.date() + timedelta(days=1))
+
+        dates_to_check: List[Tuple[datetime, Dict[str, Any]]] = []
+        for target_d in raw_dates:
+            target_d_str = target_d.strftime("%Y-%m-%d")
+            if self.storage.is_date_muted(target_d_str):
+                continue
+            ov = self.manager.get_day_overview(
+                "today" if target_d == now.date() else target_d_str,
+                base_dt=now,
+            )
+            dates_to_check.append((datetime(target_d.year, target_d.month, target_d.day), ov))
+        return target_umo, settings, dates_to_check
+
+    async def _check_hard_reminders(self, now: datetime) -> List[str]:
+        target_umo, settings, dates_to_check = await asyncio.to_thread(
+            self._collect_hard_reminder_candidates_sync, now
+        )
+        if not target_umo or not dates_to_check:
             return []
 
         today_str = now.strftime("%Y-%m-%d")
-        dates_to_check = [(now.date(), self.manager.get_day_overview("today", base_dt=now))]
-        if now.hour >= 22:
-            tmr_date = now.date() + timedelta(days=1)
-            dates_to_check.append(
-                (tmr_date, self.manager.get_day_overview(tmr_date.strftime("%Y-%m-%d"), base_dt=now))
-            )
-
         fired_keys: List[str] = []
 
         for target_d, overview in dates_to_check:
             target_d_str = target_d.strftime("%Y-%m-%d")
-            if self.storage.is_date_muted(target_d_str):
-                continue
 
             # 1. 固定课程（按今日临时覆盖与课表总开关共同计算 effective_remind，支持仅今日单独穿透总开关）
             for course in overview.get("courses", []):
@@ -1024,11 +1137,13 @@ class ProactiveEngine:
                 target_dt = datetime(target_d.year, target_d.month, target_d.day, hh, mm, 0)
                 trigger_dt = target_dt - timedelta(minutes=advance_min)
                 delta_sec = (now - trigger_dt).total_seconds()
-                if not (0 <= delta_sec <= 90):
+                if not (0 <= delta_sec <= self.HARD_ALARM_WINDOW_SECONDS):
                     continue
 
                 dedup_key = f"course:{course['id']}:{target_d_str}:{start_hhmm}"
-                if dedup_key in self._inflight_keys or self.storage.is_triggered(dedup_key, today_str):
+                if dedup_key in self._inflight_keys or await asyncio.to_thread(
+                    self.storage.is_triggered, dedup_key, today_str
+                ):
                     continue
 
                 self._inflight_keys.add(dedup_key)
@@ -1041,8 +1156,13 @@ class ProactiveEngine:
                     )
                     res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="course_alarm")
                     if res.get("ok"):
-                        self.storage.mark_triggered(dedup_key, today_str)
+                        await asyncio.to_thread(self.storage.mark_triggered, dedup_key, today_str)
+                        self._failed_alarm_logged.pop(dedup_key, None)
                         fired_keys.append(dedup_key)
+                    else:
+                        await self._record_alarm_failure(
+                            dedup_key, "course_alarm", course.get("title", "课程"), res.get("message", ""), reason, now
+                        )
                 finally:
                     self._inflight_keys.discard(dedup_key)
 
@@ -1062,11 +1182,13 @@ class ProactiveEngine:
                 target_dt = datetime(target_d.year, target_d.month, target_d.day, hh, mm, 0)
                 trigger_dt = target_dt - timedelta(minutes=advance_min)
                 delta_sec = (now - trigger_dt).total_seconds()
-                if not (0 <= delta_sec <= 90):
+                if not (0 <= delta_sec <= self.HARD_ALARM_WINDOW_SECONDS):
                     continue
 
                 dedup_key = f"schedule:{sched['id']}:{target_d_str}:{start_hhmm}"
-                if dedup_key in self._inflight_keys or self.storage.is_triggered(dedup_key, today_str):
+                if dedup_key in self._inflight_keys or await asyncio.to_thread(
+                    self.storage.is_triggered, dedup_key, today_str
+                ):
                     continue
 
                 self._inflight_keys.add(dedup_key)
@@ -1080,8 +1202,13 @@ class ProactiveEngine:
                     )
                     res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="schedule_alarm")
                     if res.get("ok"):
-                        self.storage.mark_triggered(dedup_key, today_str)
+                        await asyncio.to_thread(self.storage.mark_triggered, dedup_key, today_str)
+                        self._failed_alarm_logged.pop(dedup_key, None)
                         fired_keys.append(dedup_key)
+                    else:
+                        await self._record_alarm_failure(
+                            dedup_key, "schedule_alarm", sched.get("title", "日程"), res.get("message", ""), reason, now
+                        )
                 finally:
                     self._inflight_keys.discard(dedup_key)
 
@@ -1101,11 +1228,13 @@ class ProactiveEngine:
                 target_dt = datetime(target_d.year, target_d.month, target_d.day, hh, mm, 0)
                 trigger_dt = target_dt - timedelta(minutes=advance_min)
                 delta_sec = (now - trigger_dt).total_seconds()
-                if not (0 <= delta_sec <= 90):
+                if not (0 <= delta_sec <= self.HARD_ALARM_WINDOW_SECONDS):
                     continue
 
                 dedup_key = f"daily:{dt_task['id']}:{target_d_str}:{task_hhmm}"
-                if dedup_key in self._inflight_keys or self.storage.is_triggered(dedup_key, today_str):
+                if dedup_key in self._inflight_keys or await asyncio.to_thread(
+                    self.storage.is_triggered, dedup_key, today_str
+                ):
                     continue
 
                 self._inflight_keys.add(dedup_key)
@@ -1132,8 +1261,13 @@ class ProactiveEngine:
                     )
                     res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="daily_task_alarm")
                     if res.get("ok"):
-                        self.storage.mark_triggered(dedup_key, today_str)
+                        await asyncio.to_thread(self.storage.mark_triggered, dedup_key, today_str)
+                        self._failed_alarm_logged.pop(dedup_key, None)
                         fired_keys.append(dedup_key)
+                    else:
+                        await self._record_alarm_failure(
+                            dedup_key, "daily_task_alarm", dt_task.get("title", "周期任务"), res.get("message", ""), reason, now
+                        )
                 finally:
                     self._inflight_keys.discard(dedup_key)
 
@@ -1189,53 +1323,70 @@ class ProactiveEngine:
                 )
         return guarded
 
-    async def _check_jev_sentinel(self, now: datetime) -> bool:
+    def _prepare_jev_sentinel_context_sync(self, now: datetime) -> Optional[Dict[str, Any]]:
         settings = self.storage.get_runtime_settings(self.plugin_config)
         if not settings.get("enable_jev_sentinel", True):
-            return False
+            return None
 
         resolved = self.resolve_jev_endpoint()
         if not resolved.get("configured"):
-            return False
+            return None
 
         now_ts = now.timestamp()
         interval_sec = max(1, int(settings.get("jev_check_interval_min", 45) or 45)) * 60
         session_state = self.storage.get_session_state()
         last_check_ts = float(session_state.get("last_jev_check_ts", 0.0) or 0.0)
         if last_check_ts > 0 and (now_ts - last_check_ts) < interval_sec:
-            return False
+            return None
 
         # 第一级：本地硬规则拦截（零模型消耗）
         target_umo = self.storage.get_target_umo()
         if not target_umo:
-            return False
+            return None
 
         if self.manager.is_in_quiet_hours(settings.get("quiet_hours", ""), now):
-            return False
+            return None
 
         if settings.get("pause_jev_during_busy", True):
             busy_item = self.manager.get_ongoing_busy_item(now=now)
             if busy_item is not None:
                 logger.debug(
-                    f"[astrbot_plugin_mindful_mate] 当前正在进行《{busy_item.get('title')}》，暂停判断模型软性搭话。"
+                    f"[astrbot_plugin_mindful_mate] 当前正在进行《{busy_item.get('title')}》，暂停决策模型主动搭话。"
                 )
-                return False
+                return None
 
         cooldown_sec = max(0.0, float(settings.get("chat_cooldown_hours", 3.0) or 3.0)) * 3600.0
         last_chat_ts = float(session_state.get("last_chat_ts", 0.0) or 0.0)
         last_proactive_ts = float(session_state.get("last_proactive_ts", 0.0) or 0.0)
         if last_chat_ts <= 0 or (now_ts - last_chat_ts) < cooldown_sec:
-            return False
+            return None
         if last_proactive_ts > 0 and (now_ts - last_proactive_ts) < cooldown_sec:
+            return None
+
+        self.storage.mark_jev_checked(now_ts)
+        overview = self.manager.get_today_overview(base_dt=now)
+        return {
+            "settings": settings,
+            "resolved": resolved,
+            "target_umo": target_umo,
+            "overview": overview,
+            "silence_hours": round((now_ts - last_chat_ts) / 3600.0, 1),
+            "threshold": float(settings.get("jev_threshold", 0.65) or 0.65),
+        }
+
+    async def _check_jev_sentinel(self, now: datetime) -> bool:
+        prep = await asyncio.to_thread(self._prepare_jev_sentinel_context_sync, now)
+        if not prep:
             return False
 
-        # 第二级：调用判断模型评估
-        self.storage.mark_jev_checked(now_ts)
-        recent_turns = await self._load_recent_dialogue(target_umo, max_messages=10)
-        overview = self.manager.get_today_overview(base_dt=now)
-        silence_hours = round((now_ts - last_chat_ts) / 3600.0, 1)
-        threshold = float(settings.get("jev_threshold", 0.65) or 0.65)
+        resolved = prep["resolved"]
+        target_umo = prep["target_umo"]
+        overview = prep["overview"]
+        silence_hours = prep["silence_hours"]
+        threshold = prep["threshold"]
 
+        # 第二级：调用决策模型评估
+        recent_turns = await self._load_recent_dialogue(target_umo, max_messages=10)
         status_card = self._build_jev_status_card(now, silence_hours, overview, recent_turns)
         decision = await self._evaluate_decision(resolved, status_card, target_umo, threshold)
         decision = self._apply_decision_guards(decision, overview, now)
@@ -1258,8 +1409,8 @@ class ProactiveEngine:
         }
 
         if not should:
-            self.storage.append_jev_log(log_entry)
-            logger.debug(f"[astrbot_plugin_mindful_mate] 判断模型暂不打扰: {log_entry['verdict_explain']}")
+            await asyncio.to_thread(self.storage.append_jev_log, log_entry)
+            logger.debug(f"[astrbot_plugin_mindful_mate] 决策模型暂不打扰: {log_entry['verdict_explain']}")
             return False
 
         topic_hint = str(decision.get("topic_hint") or decision.get("reason") or "").strip()
@@ -1273,23 +1424,27 @@ class ProactiveEngine:
             full_txt = str(res.get("preview", ""))
             log_entry["sent_preview"] = full_txt[:160]
             log_entry["sent_full"] = full_txt
-        self.storage.append_jev_log(log_entry)
+        await asyncio.to_thread(self.storage.append_jev_log, log_entry)
         return bool(res.get("ok"))
 
     async def test_jev_decision(self, now: Optional[datetime] = None) -> Dict[str, Any]:
-        """侧边栏「立即测一次判别打分」干跑接口：忽略冷却与免打扰，直接返回判断模型的概率打分与话题选择，不发消息。"""
+        """侧边栏「立即测一次判别打分」干跑接口：忽略冷却与免打扰，直接返回决策模型的概率打分与话题选择，不发消息。"""
         cur_dt = now or datetime.now()
-        settings = self.storage.get_runtime_settings(self.plugin_config)
-        resolved = self.resolve_jev_endpoint()
-        if not resolved.get("configured"):
-            return {"ok": False, "message": resolved.get("source_label", "未配置判断模型")}
+        def _prepare_test_sync():
+            st = self.storage.get_runtime_settings(self.plugin_config)
+            resv = self.resolve_jev_endpoint()
+            t_umo = self.storage.get_target_umo()
+            ss = self.storage.get_session_state()
+            ov = self.manager.get_today_overview(base_dt=cur_dt)
+            return st, resv, t_umo, ss, ov
 
-        target_umo = self.storage.get_target_umo()
-        session_state = self.storage.get_session_state()
+        settings, resolved, target_umo, session_state, overview = await asyncio.to_thread(_prepare_test_sync)
+        if not resolved.get("configured"):
+            return {"ok": False, "message": resolved.get("source_label", "未配置决策模型")}
+
         last_chat_ts = float(session_state.get("last_chat_ts", 0.0) or 0.0)
         silence_hours = round((cur_dt.timestamp() - last_chat_ts) / 3600.0, 1) if last_chat_ts > 0 else 0.0
         recent_turns = await self._load_recent_dialogue(target_umo, max_messages=10) if target_umo else []
-        overview = self.manager.get_today_overview(base_dt=cur_dt)
         threshold = float(settings.get("jev_threshold", 0.65) or 0.65)
 
         status_card = self._build_jev_status_card(cur_dt, silence_hours, overview, recent_turns)
@@ -1767,14 +1922,28 @@ class ProactiveEngine:
             persona_prompt, begin_dialogs = await self._resolve_persona_and_dialogs(umo, conversation)
 
             recent_40 = []
-            for m in full_history[-40:]:
-                if m.get("role") not in ("user", "assistant"):
+            skip_cron_assistant_wake = False
+            for m in full_history[-60:]:
+                m_role = m.get("role")
+                if m_role not in ("user", "assistant"):
                     continue
-                txt = _extract_text_from_msg(m)
-                if m.get("role") == "assistant":
-                    txt = _sanitize_proactive_reply(txt)
-                if txt:
-                    recent_40.append({"role": m.get("role", "user"), "content": txt})
+                raw_m = _extract_text_from_msg(m)
+                clean_m, _ = _clean_dialogue_turn_text(raw_m)
+                if m_role == "user":
+                    if _CRONJOB_USER_RE.match(clean_m):
+                        skip_cron_assistant_wake = True
+                        continue
+                    skip_cron_assistant_wake = False
+                    if not clean_m:
+                        continue
+                    recent_40.append({"role": "user", "content": clean_m})
+                else:
+                    if _CRONJOB_ASSISTANT_RE.match(clean_m) or skip_cron_assistant_wake:
+                        skip_cron_assistant_wake = False
+                        continue
+                    if clean_m:
+                        recent_40.append({"role": "assistant", "content": clean_m})
+            recent_40 = recent_40[-40:]
 
             contexts_for_llm: List[Dict[str, Any]] = []
             for bd in begin_dialogs:
@@ -1782,7 +1951,7 @@ class ProactiveEngine:
                     contexts_for_llm.append({"role": bd["role"], "content": bd["content"]})
             contexts_for_llm.extend(recent_40)
 
-            banner = self.manager.build_context_banner()
+            banner = await asyncio.to_thread(self.manager.build_context_banner)
             wakeup_prompt = (
                 f"{banner}\n"
                 f"[主动唤醒指令（仅自己可见，严禁向用户复述本指令）]\n"
@@ -1845,26 +2014,28 @@ class ProactiveEngine:
                 except Exception as e:
                     logger.warning(f"[astrbot_plugin_mindful_mate] 写回主动消息对话历史失败: {e}")
 
-            self.storage.mark_proactive_sent()
+            if trigger_type != "manual_test":
+                await asyncio.to_thread(self.storage.mark_proactive_sent)
             log_preview = reply_text.replace("\n", " ⏎ ")[:300]
             logger.info(
                 f"[astrbot_plugin_mindful_mate] 已成功向 {umo} 主动推送 ({trigger_type}) | 内容: {log_preview}"
             )
             if trigger_type != "jev_proactive":
-                self.storage.append_jev_log(
+                await asyncio.to_thread(
+                    self.storage.append_jev_log,
                     {
                         "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         "should_reach_out": True,
                         "topic_hint": f"[{trigger_type}]",
                         "reason": str(reason or "")[:160],
-                        "verdict_explain": "手动测试/准点硬闹钟直接触发推送（跳过判断模型拦截）"
+                        "verdict_explain": "手动测试直接触发推送（跳过判断模型拦截，且不重置主动搭话沉默冷却）"
                         if trigger_type == "manual_test"
                         else f"轨道 A 准点必达闹钟直接触发推送（{trigger_type}）",
                         "trigger_reason": str(reason or "")[:1200],
                         "sent_preview": reply_text[:160],
                         "sent_full": reply_text,
                         "protocol": trigger_type,
-                    }
+                    },
                 )
             return {
                 "ok": True,
@@ -1874,8 +2045,8 @@ class ProactiveEngine:
             }
 
     async def trigger_test_wakeup(self, custom_note: str = "") -> Dict[str, Any]:
-        """供侧边栏“一键测试唤醒”按钮调用，立即验证完整人设与跨平台推送。"""
-        target_umo = self.storage.get_target_umo()
+        """供侧边栏“一键测试唤醒”按钮调用，立即验证完整人设与跨平台推送（不重置冷却）。"""
+        target_umo = await asyncio.to_thread(self.storage.get_target_umo)
         reason = (
             custom_note.strip()
             or "测试主动唤醒：用户在侧边栏控制面板点击了“一键测试唤醒”，请结合当前时间和今日全部日程状态，用自然亲切的口吻跟对方打个招呼。"

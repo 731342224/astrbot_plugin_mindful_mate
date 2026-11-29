@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./logo.png" alt="心跳日程伴侣封面" width="220" />
   <h1>💓 心跳日程伴侣 (<code>astrbot_plugin_mindful_mate</code>)</h1>
-  <p><b>v2.7.9</b> · 适配 <code>AstrBot &gt;= 4.16</code></p>
+  <p><b>v2.8.0</b> · 适配 <code>AstrBot &gt;= 4.16</code></p>
   <p>集 <b>固定课表 · 单次日程 · 周期任务与详细要求 · 今日已完成清单 · 回收站 · 原生 Jev / Kev-4B 主动陪伴</b> 于一体的四模块全生命周期日程伴侣，采用极简四界面设计集成于 AstrBot 单侧边栏。</p>
 </div>
 
@@ -89,7 +89,7 @@
 ## 🚀 安装、无损迁移与首次使用建议
 
 ### 安装方式
-1. 在 AstrBot 管理后台「插件」页面上传发布压缩包 **`astrbot_plugin_mindful_mate_v2.7.9.zip`**（解压后顶层目录名为 `astrbot_plugin_mindful_mate`）。
+1. 在 AstrBot 管理后台「插件」页面上传发布压缩包 **`astrbot_plugin_mindful_mate_v2.8.0.zip`**（解压后顶层目录名为 `astrbot_plugin_mindful_mate`）。
 2. 如需导入导出 `.ics` 日历或使用原生网络依赖，请确保环境满足 `requirements.txt`：
    - `aiohttp>=3.9.0`
    - `icalendar>=5.0.0`
@@ -165,6 +165,10 @@
 ---
 
 ## 📑 更新日志
+
+### `v2.8.0` (2026-11-29)
+- **全链路异步化与 mtime 扫盘缓存**：30 秒巡检维护与数据读写、跨插件扫盘（附 60 秒 mtime 感知缓存）、课表 `.ics`/`.json` 导入导出、全量备份恢复、私聊追踪、无感看板与 AI 工具调用均已通过 `await asyncio.to_thread(...)` 丢进后台线程池，零阻塞主事件循环。
+- **体验闭环 4 连升级**：一键测试唤醒不再重置搭话冷却且主动发言过滤 `CronJob` 上下文；`manage_courses_and_schedules` 直接开放 `repeat_type` / `interval_days` / `repeat_weekdays` / `description` / `checklist` 参数；轨道 A 闹钟扩至 5 分钟短时离线补发并在推送失败时写入 `❌ 闹钟推送失败` 日志；全量备份导出/恢复同步带上 `⭐ 收藏夹日志`。
 
 ### `v2.7.9` (2026-11-28)
 - **单次日程过结束时间自动完结**：过了结束时间（只填开始时间按持续 1 小时算，全天日程过次日）自动在「📌 日程」同步标为 `done=True`，不再与「☀️ 今日 → 已结束」两头不一致；手动点过「恢复待办」受保护不被反覆盖，编辑改期到未来自动重置。

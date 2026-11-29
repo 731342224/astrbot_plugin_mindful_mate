@@ -4,6 +4,22 @@
 
 ---
 
+## [v2.8.0] - 2026-11-29
+### ⚡ 全链路异步化改造 + 测试冷却隔离、工具透传与闹钟补发留痕
+- **全链路 `asyncio.to_thread` 异步规范化 + 60 秒 mtime 感知扫盘缓存**：
+  - [proactive_engine.py](proactive_engine.py) 为跨插件配置扫描 `_scan_sibling_plugin_jev_configs` 与 `_scan_astrbot_cmd_config_providers` 增加基于文件时间戳与大小的 **60 秒内存缓存**（点击「重新扫描」或保存设置即时失效），告别每 30 秒反复扫盘。
+  - 将后台 30 秒巡检维护与状态读写、`.ics`/`.json` 大课表导入导出、全量数据备份恢复、私聊活跃记录、`on_llm_request` 无感看板拼接、聊天指令与 `@llm_tool` 执行统一切换至 `await asyncio.to_thread(...)`，彻底避免磁盘与计算阻塞主事件循环。
+- **「🧪 一键测试唤醒」不重置搭话冷却 + 主动发言屏蔽 `CronJob`**：
+  - 手动测试唤醒不再调用 `mark_proactive_sent()`，不会把快满的沉默冷却清零重算；`_wake_and_send` 构造 `recent_40` 上下文时同步过滤 `Output your last task result below.` 与 `[CronJob]` 指令行。
+- **对话工具直接支持周期任务高级参数**：
+  - `manage_courses_and_schedules` 新增可选参数 `repeat_type`、`interval_days`、`repeat_weekdays`（兼容中文星期如 `"周一,周三,周五"`）、`description` 与 `checklist`（支持换行/分号分隔），对话创建或修改复杂周期习惯一步到位。
+- **轨道 A 闹钟 5 分钟离线补发与失败日志留痕**：
+  - 硬闹钟触发窗口由 90 秒放宽至 **300 秒（5 分钟）**（配合 `mark_triggered` 防重绝不重复），重启或短暂网络波动后自动补发；发送失败时不标已完成并写入 `❌ 闹钟推送失败` 评估日志以便排查。
+- **全量备份覆盖「⭐ 收藏夹日志」**：
+  - `export_full_backup` 同步导出 `starred_jev_logs`，`import_full_backup` 按 `id` 无损合并回 `jev_logs` 并保留收藏标记。
+
+---
+
 ## [v2.7.9] - 2026-11-28
 ### ✅ 单次日程到期自动完结、决策模型通用化与设置页实时比对
 - **单次日程过结束时间自动标为已完成 (`auto_complete_ended_schedules`)**：

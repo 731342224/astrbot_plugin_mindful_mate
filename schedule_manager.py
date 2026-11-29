@@ -2307,6 +2307,45 @@ class ScheduleManager:
             lines.append(f"（注：今日已停课：{'、'.join(c['title'] for c in cancelled_items)}）")
         return "\n".join(lines)
 
+    @staticmethod
+    def _parse_weekday_list(raw: Any) -> Optional[List[int]]:
+        """解析星期列表（支持 [1,3,5] 或 '周一,周三,周五' / '1,3,5'）。"""
+        if raw is None:
+            return None
+        tokens = (
+            [p.strip() for p in re.split(r"[,，、;；/\s]+", str(raw)) if p.strip()]
+            if isinstance(raw, str)
+            else list(raw)
+        )
+        parsed: List[int] = []
+        for tok in tokens:
+            s = str(tok).strip()
+            if not s:
+                continue
+            if s.lstrip("-").isdigit():
+                val = int(s)
+                if 1 <= val <= 7:
+                    parsed.append(val)
+                continue
+            s_clean = s.replace("星期", "").replace("礼拜", "").replace("周", "")
+            if s_clean in CN_WEEKDAY_MAP:
+                parsed.append(CN_WEEKDAY_MAP[s_clean])
+        return sorted(set(parsed)) or None
+
+    @staticmethod
+    def _parse_checklist_input(raw: Any) -> Optional[List[str]]:
+        """解析周期任务子步骤清单（支持数组或换行/分号分隔文本）。"""
+        if raw is None:
+            return None
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                return None
+            items = [x.strip() for x in re.split(r"[\r\n;；|]+", text) if x.strip()]
+            return items or None
+        items = [str(x).strip() for x in list(raw) if str(x).strip()]
+        return items or None
+
     def handle_llm_action(
         self,
         action: str = "list_all",
@@ -2327,6 +2366,11 @@ class ScheduleManager:
         profile_name: str = "",
         settings_json: str = "",
         today_only: bool = False,
+        description: str = "",
+        checklist: Any = None,
+        repeat_type: str = "",
+        interval_days: Optional[int] = None,
+        repeat_weekdays: Any = None,
     ) -> str:
         """单一聚合工具动作分发器。"""
         act = str(action or "list_all").strip().lower()
@@ -2483,17 +2527,26 @@ class ScheduleManager:
                         extra = loaded
                 except Exception:
                     pass
+            eff_desc = str(description).strip() if str(description or "").strip() else str(extra.get("description") or "")
+            eff_checklist = self._parse_checklist_input(checklist)
+            if eff_checklist is None and "checklist" in extra:
+                eff_checklist = self._parse_checklist_input(extra.get("checklist"))
+            eff_repeat_type = str(repeat_type).strip().lower() if str(repeat_type or "").strip() else str(extra.get("repeat_type") or "daily")
+            eff_interval = interval_days if (interval_days is not None and int(interval_days) >= 1) else extra.get("interval_days", 1)
+            eff_weekdays = self._parse_weekday_list(repeat_weekdays)
+            if eff_weekdays is None and "repeat_weekdays" in extra:
+                eff_weekdays = self._parse_weekday_list(extra.get("repeat_weekdays"))
             task = self.add_daily_task(
                 title=target,
                 time_str=start_time,
                 remind=False if enable_remind is None else enable_remind,
                 advance_min=15 if advance_min is None else advance_min,
                 note=note,
-                description=str(extra.get("description") or ""),
-                checklist=extra.get("checklist"),
-                repeat_type=str(extra.get("repeat_type") or "daily"),
-                interval_days=extra.get("interval_days", 1),
-                repeat_weekdays=extra.get("repeat_weekdays"),
+                description=eff_desc,
+                checklist=eff_checklist,
+                repeat_type=eff_repeat_type,
+                interval_days=eff_interval,
+                repeat_weekdays=eff_weekdays,
                 start_date=str(extra.get("start_date") or ""),
                 end_date=str(extra.get("end_date") or ""),
             )
@@ -2532,17 +2585,26 @@ class ScheduleManager:
                         extra = loaded
                 except Exception:
                     pass
+            upd_desc = str(description).strip() if str(description or "").strip() else (extra.get("description") if "description" in extra else None)
+            upd_checklist = self._parse_checklist_input(checklist)
+            if upd_checklist is None and "checklist" in extra:
+                upd_checklist = self._parse_checklist_input(extra.get("checklist"))
+            upd_repeat_type = str(repeat_type).strip().lower() if str(repeat_type or "").strip() else (extra.get("repeat_type") if "repeat_type" in extra else None)
+            upd_interval = interval_days if (interval_days is not None and int(interval_days) >= 1) else (extra.get("interval_days") if "interval_days" in extra else None)
+            upd_weekdays = self._parse_weekday_list(repeat_weekdays)
+            if upd_weekdays is None and "repeat_weekdays" in extra:
+                upd_weekdays = self._parse_weekday_list(extra.get("repeat_weekdays"))
             task = self.update_daily_task(
                 target=target,
                 time_str=start_time if start_time else None,
                 remind=enable_remind,
                 advance_min=advance_min,
                 note=note or None,
-                description=extra.get("description") if "description" in extra else None,
-                checklist=extra.get("checklist") if "checklist" in extra else None,
-                repeat_type=extra.get("repeat_type") if "repeat_type" in extra else None,
-                interval_days=extra.get("interval_days") if "interval_days" in extra else None,
-                repeat_weekdays=extra.get("repeat_weekdays") if "repeat_weekdays" in extra else None,
+                description=upd_desc,
+                checklist=upd_checklist,
+                repeat_type=upd_repeat_type,
+                interval_days=upd_interval,
+                repeat_weekdays=upd_weekdays,
                 start_date=extra.get("start_date") if "start_date" in extra else None,
                 end_date=extra.get("end_date") if "end_date" in extra else None,
             )

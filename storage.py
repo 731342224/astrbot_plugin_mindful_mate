@@ -2140,15 +2140,22 @@ class ScheduleStorage:
                 )
             settings_dump = dict(self.get_runtime_settings())
             settings_dump.pop("jev_api_key", None)
+            state_data = self.load_state()
+            starred_jev_logs = [
+                dict(lg)
+                for lg in state_data.get("jev_logs", [])
+                if isinstance(lg, dict) and bool(lg.get("starred"))
+            ]
             return {
                 "backup_type": "mindful_mate_full_backup",
-                "version": "2.7.5",
+                "version": "2.8.0",
                 "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "active_profile_id": self.get_active_profile_id(),
                 "profiles": profiles_dump,
                 "daily_tasks": [t.to_dict() for t in self.load_daily_tasks()],
                 "memos": [m.to_dict() for m in self.load_memos()],
                 "trash": self.load_trash(),
+                "starred_jev_logs": starred_jev_logs,
                 "settings": settings_dump,
             }
 
@@ -2223,6 +2230,31 @@ class ScheduleStorage:
                 if existing_key and not updated_rt.get("jev_api_key"):
                     self.update_runtime_settings({"jev_api_key": existing_key})
 
+            restored_starred_cnt = 0
+            raw_starred = data.get("starred_jev_logs")
+            if isinstance(raw_starred, list) and raw_starred:
+                st_now = self.load_state()
+                cur_logs = [dict(lg) for lg in st_now.get("jev_logs", []) if isinstance(lg, dict)]
+                existing_ids = {str(lg.get("id", "")).strip() for lg in cur_logs if lg.get("id")}
+                for raw_lg in raw_starred:
+                    if not isinstance(raw_lg, dict):
+                        continue
+                    lg_copy = dict(raw_lg)
+                    lg_copy["starred"] = True
+                    lg_id = str(lg_copy.get("id", "")).strip()
+                    if not lg_id:
+                        lg_id = f"log_{_short_uuid()}"
+                        lg_copy["id"] = lg_id
+                    if lg_id in existing_ids:
+                        continue
+                    existing_ids.add(lg_id)
+                    cur_logs.append(lg_copy)
+                    restored_starred_cnt += 1
+                if restored_starred_cnt > 0:
+                    cur_logs.sort(key=lambda x: self._resolve_log_ts(x), reverse=True)
+                    st_now["jev_logs"] = cur_logs
+                    self.save_state(st_now)
+
             return {
                 "profile_count": len(meta_profiles),
                 "course_count": total_courses,
@@ -2230,4 +2262,5 @@ class ScheduleStorage:
                 "daily_task_count": len(daily_tasks),
                 "memo_count": len(memos),
                 "trash_count": len(trash_items),
+                "starred_log_count": restored_starred_cnt,
             }

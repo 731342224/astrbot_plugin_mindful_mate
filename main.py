@@ -1,5 +1,6 @@
 """AstrBot 薄胶水入口：负责生命周期调度、私聊追踪锁定、单一聚合 @llm_tool、全模型安全的无感看板与统一侧边栏 API。"""
 
+import asyncio
 from pathlib import Path
 import json
 from typing import Any, Dict, List, Optional
@@ -19,7 +20,7 @@ except ImportError:
     except ImportError:
         TextPart = None
 
-from .proactive_engine import ProactiveEngine
+from .proactive_engine import ProactiveEngine, invalidate_decision_scan_cache
 from .schedule_manager import ScheduleManager
 from .storage import ScheduleEvent, ScheduleStorage, _coerce_bool, mask_secret
 
@@ -31,7 +32,7 @@ BANNER_PREFIX = "[实时状态看板 |"
     PLUGIN_NAME,
     "夜玄",
     "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生决策模型主动陪伴管家",
-    "2.7.9",
+    "2.8.0",
     "https://github.com/731342224/astrbot_plugin_schedule",
 )
 class SchedulePlugin(Star):
@@ -52,7 +53,7 @@ class SchedulePlugin(Star):
 
         self._register_web_apis()
         logger.info(
-            f"[{PLUGIN_NAME}] v2.7.5 已初始化 | 数据目录: {self.storage.data_dir} | "
+            f"[{PLUGIN_NAME}] v2.8.0 已初始化 | 数据目录: {self.storage.data_dir} | "
             f"主动引擎: {'启用' if self.proactive_engine else '关闭'}"
         )
 
@@ -97,13 +98,18 @@ class SchedulePlugin(Star):
 
     async def _apply_runtime_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
         """更新侧边栏单一配置真源 settings.json，并支持侧边栏热启停主动提醒引擎。"""
-        if "quiet_hours" in updates and updates["quiet_hours"] is not None:
-            updates["quiet_hours"] = self.manager.update_quiet_hours(str(updates["quiet_hours"]))
+        def _save_rt_sync():
+            patch = dict(updates)
+            if "quiet_hours" in patch and patch["quiet_hours"] is not None:
+                patch["quiet_hours"] = self.manager.update_quiet_hours(str(patch["quiet_hours"]))
+            self.storage.update_runtime_settings(patch)
+            invalidate_decision_scan_cache()
+            return patch
 
-        self.storage.update_runtime_settings(updates)
+        clean_updates = await asyncio.to_thread(_save_rt_sync)
 
-        if "enable_proactive_reminder" in updates:
-            want_on = _coerce_bool(updates["enable_proactive_reminder"], False)
+        if "enable_proactive_reminder" in clean_updates:
+            want_on = _coerce_bool(clean_updates["enable_proactive_reminder"], False)
             if want_on:
                 if self.proactive_engine is None:
                     self.proactive_engine = self._build_proactive_engine()
@@ -113,7 +119,7 @@ class SchedulePlugin(Star):
                     await self.proactive_engine.stop()
                     self.proactive_engine = None
 
-        return self._build_settings_snapshot()
+        return await asyncio.to_thread(self._build_settings_snapshot)
 
     def _build_settings_snapshot(self) -> Dict[str, Any]:
         st = self.storage.get_runtime_settings(self.plugin_config)
@@ -147,7 +153,12 @@ class SchedulePlugin(Star):
             platform = ""
             if hasattr(event, "get_platform_name") and callable(event.get_platform_name):
                 platform = str(event.get_platform_name() or "")
-            self.storage.record_private_activity(umo=umo, sender_name=sender_name, platform=platform)
+            await asyncio.to_thread(
+                self.storage.record_private_activity,
+                umo=umo,
+                sender_name=sender_name,
+                platform=platform,
+            )
         except Exception as e:
             logger.debug(f"[{PLUGIN_NAME}] 记录私聊活跃状态跳过: {e}")
 
@@ -172,17 +183,17 @@ class SchedulePlugin(Star):
             if not umo:
                 yield event.plain_result("未能获取当前会话标识，请在私聊中使用 /课表 绑定。")
                 return
-            self.storage.pin_session(umo)
+            await asyncio.to_thread(self.storage.pin_session, umo)
             yield event.plain_result(f"已锁定当前会话为主动提醒与陪伴推送目标：\n{umo}")
             return
 
         if arg in ("解绑", "解锁", "unpin"):
-            self.storage.unpin_session()
+            await asyncio.to_thread(self.storage.unpin_session)
             yield event.plain_result("已解除目标会话锁定，恢复自动跟随最近一次私聊。")
             return
 
         try:
-            result = self.manager.format_schedule_query(arg or "today")
+            result = await asyncio.to_thread(self.manager.format_schedule_query, arg or "today")
         except Exception as e:
             result = f"查询课表失败：{e}"
         yield event.plain_result(result)
@@ -199,10 +210,11 @@ class SchedulePlugin(Star):
         parts = raw.split(maxsplit=1)
         arg = parts[1].strip() if len(parts) > 1 else ""
         if not arg or arg in ("查看", "列表", "list"):
-            yield event.plain_result(self.manager.format_schedule_query("memos"))
+            memo_txt = await asyncio.to_thread(self.manager.format_schedule_query, "memos")
+            yield event.plain_result(memo_txt)
             return
         try:
-            memo = self.manager.add_memo(arg)
+            memo = await asyncio.to_thread(self.manager.add_memo, arg)
             yield event.plain_result(f"已记入备忘：{memo.content}（ID:{memo.id}）")
         except Exception as e:
             yield event.plain_result(f"记录备忘失败：{e}")
@@ -233,12 +245,17 @@ class SchedulePlugin(Star):
         profile_name: str = "",
         settings_json: str = "",
         today_only: bool = False,
+        description: str = "",
+        checklist: str = "",
+        repeat_type: str = "",
+        interval_days: Optional[int] = None,
+        repeat_weekdays: str = "",
     ) -> str:
         """统一管理固定课表、单次日程、每日任务打卡、随手备忘录、单课提醒开关与提醒设置。
-        当用户在聊天中自然提到具体的课程安排、即将到来的单次行程（如“明天下午两点去拔牙/开会/约饭”）、每天要坚持的习惯/任务（如“每天晚上九点提醒我吃维生素”或“我今天背完单词了”）、临时停课或待办事项，或要求调整免打扰、上课期间是否暂停搭话、闹钟总开关等偏好时，即使未显式说“帮我记一下”，也应主动调用本工具处理（配置唯一存于 settings.json，切勿手工修改 state.json）。
+        当用户在聊天中自然提到具体的课程安排、即将到来的单次行程（如“明天下午两点去拔牙/开会/约饭”）、每天或按固定周期坚持的习惯/任务（如“每周一三五提醒我练口语”、“隔天去健身”或“我今天背完单词了”）、临时停课或待办事项，或要求调整免打扰、上课期间是否暂停搭话、闹钟总开关等偏好时，即使未显式说“帮我记一下”，也应主动调用本工具处理（配置唯一存于 settings.json，切勿手工修改 state.json）。
 
         Args:
-            action(string): 操作类型。可选值："list_all"（查看全周课表、待办日程、周期任务与备忘总表）、"query_day"（查询指定日期日程，配合 date_str 使用；传 "daily" 可查今日周期任务）、"toggle_course_remind"（按课程名称/简称或 ID 开关单门课提醒或调整提前分钟数）、"add_course"（新增固定课程）、"delete_course"（删除固定课程）、"add_schedule"（新增单次定时日程）、"update_schedule"（更新单次日程、标记完成或开关提醒）、"delete_schedule"（将单次日程或停课记录移入回收站）、"cancel_course"（标记某门课当日停课）、"add_memo"（记一条无钟点备忘）、"complete_memo"（将备忘标记为完成）、"delete_memo"（将备忘移入回收站）、"add_daily_task"（新增周期重复任务/习惯，支持 daily/interval/weekdays 与详细要求）、"complete_daily_task"（打卡完成今日周期任务）、"update_daily_task"（修改周期任务时间、周期、详细要求或开关）、"delete_daily_task"（将周期任务移入回收站）、"update_quiet_hours"（修改免打扰时段，如 "00:30-08:00, 12:30-14:00"）、"update_settings"（查看或修改常用提醒设置：不传 settings_json 为查看；传入 JSON 可改 quiet_hours、pause_jev_during_busy、enable_course_reminders、enable_schedule_reminders、enable_daily_task_reminders、default_course_advance_min、default_schedule_advance_min、mute_hard_reminders_in_quiet、enable_proactive_reminder、enable_jev_sentinel、chat_cooldown_hours、trash_retention_days，修改后实时热生效）、"switch_profile"（切换课表档案）、"create_profile"（新建课表档案）。
+            action(string): 操作类型。可选值："list_all"（查看全周课表、待办日程、周期任务与备忘总表）、"query_day"（查询指定日期日程，配合 date_str 使用；传 "daily" 可查今日周期任务）、"toggle_course_remind"（按课程名称/简称或 ID 开关单门课提醒或调整提前分钟数）、"add_course"（新增固定课程）、"delete_course"（删除固定课程）、"add_schedule"（新增单次定时日程）、"update_schedule"（更新单次日程、标记完成或开关提醒）、"delete_schedule"（将单次日程或停课记录移入回收站）、"cancel_course"（标记某门课当日停课）、"add_memo"（记一条无钟点备忘）、"complete_memo"（将备忘标记为完成）、"delete_memo"（将备忘移入回收站）、"add_daily_task"（新增周期重复任务/习惯，支持 daily/interval/weekdays 与详细要求/子清单）、"complete_daily_task"（打卡完成今日周期任务）、"update_daily_task"（修改周期任务时间、周期、详细要求、子清单或开关）、"delete_daily_task"（将周期任务移入回收站）、"update_quiet_hours"（修改免打扰时段，如 "00:30-08:00, 12:30-14:00"）、"update_settings"（查看或修改常用提醒设置：不传 settings_json 为查看；传入 JSON 可改 quiet_hours、pause_jev_during_busy、enable_course_reminders、enable_schedule_reminders、enable_daily_task_reminders、default_course_advance_min、default_schedule_advance_min、mute_hard_reminders_in_quiet、enable_proactive_reminder、enable_jev_sentinel、chat_cooldown_hours、trash_retention_days，修改后实时热生效）、"switch_profile"（切换课表档案）、"create_profile"（新建课表档案）。
             target(string): 目标名称、内容或 ID（课程名、日程标题、备忘内容、课表名或对应 ID）。
             date_str(string): 日期参数，支持 "today"、"tomorrow"、"day_after_tomorrow"、"this_week"、"next_week"、"YYYY-MM-DD" 等。
             day_of_week(string): 星期几（如 "1"~"7" 或 "周一"~"周日"，仅 add_course 使用）。
@@ -256,9 +273,15 @@ class SchedulePlugin(Star):
             profile_name(string): 可选指定课表档案名称。
             settings_json(string): 仅 action="update_settings" 时使用，JSON 对象字符串，如 '{"pause_jev_during_busy": false, "enable_course_reminders": true, "quiet_hours": "23:45-07:00"}'。
             today_only(boolean): 仅当用户在说“今天/今晚临时开关某节课/日程/任务”（如“今天这节高数先别提醒”、“今晚那个任务关了”），不影响下周或以后长期设置时传 true；若是要永久修改模板则传 false（默认）。
+            description(string): 周期任务（add_daily_task/update_daily_task）的详细要求或验收标准（可选）。
+            checklist(string): 周期任务的可选子步骤清单，支持用换行或分号分隔（如 "热身10分钟; 卧推4组; 拉伸"）。
+            repeat_type(string): 周期任务重复模式（"daily" 每天、"interval" 隔 N 天、"weekdays" 指定星期）。
+            interval_days(number): 当 repeat_type="interval" 时填写间隔天数（如 2 表示每隔 2 天）。
+            repeat_weekdays(string): 当 repeat_type="weekdays" 时填写执行星期，支持数字或中文（如 "1,3,5" 或 "周一,周三,周五"）。
         """
         try:
-            result = self.manager.handle_llm_action(
+            result = await asyncio.to_thread(
+                self.manager.handle_llm_action,
                 action=action,
                 target=target,
                 date_str=date_str,
@@ -277,9 +300,14 @@ class SchedulePlugin(Star):
                 profile_name=profile_name,
                 settings_json=settings_json,
                 today_only=today_only,
+                description=description,
+                checklist=checklist,
+                repeat_type=repeat_type,
+                interval_days=interval_days,
+                repeat_weekdays=repeat_weekdays,
             )
             if str(action or "").strip().lower() in ("update_quiet_hours", "update_settings"):
-                rt = self.storage.get_runtime_settings(self.plugin_config)
+                rt = await asyncio.to_thread(self.storage.get_runtime_settings, self.plugin_config)
                 await self._apply_runtime_settings(rt)
             return result
         except Exception as e:
@@ -296,11 +324,13 @@ class SchedulePlugin(Star):
         仅作为临时片段附着在当前用户消息上（extra_user_content_parts + mark_as_temp），
         绝不改写 system_prompt 与 tools 前缀，且避免在历史中间插入 role=system 引发 Claude/Gemini 400。
         """
-        if not self.storage.get_runtime_settings(self.plugin_config).get("enable_context_banner", True):
-            return
+        def _load_banner_if_enabled() -> str:
+            if not self.storage.get_runtime_settings(self.plugin_config).get("enable_context_banner", True):
+                return ""
+            return self.manager.build_context_banner()
 
         try:
-            banner = self.manager.build_context_banner()
+            banner = await asyncio.to_thread(_load_banner_if_enabled)
             if not banner:
                 return
 
@@ -446,10 +476,10 @@ class SchedulePlugin(Star):
 
     async def api_overview(self):
         try:
-            config = self.storage.load_config()
-            current_week = self.manager.calculate_teaching_week(self.manager.resolve_date_str("today"), config)
-            return json_response(
-                {
+            def _load_overview_sync():
+                config = self.storage.load_config()
+                current_week = self.manager.calculate_teaching_week(self.manager.resolve_date_str("today"), config)
+                return {
                     "status": "ok",
                     "active_profile_id": self.storage.get_active_profile_id(),
                     "profiles": self.storage.list_profiles(),
@@ -467,7 +497,9 @@ class SchedulePlugin(Star):
                     "jev_mode": self._get_jev_mode_info(),
                     "available_providers": self._list_available_providers(),
                 }
-            )
+
+            payload = await asyncio.to_thread(_load_overview_sync)
+            return json_response(payload)
         except Exception as e:
             return error_response(str(e), status=500)
 
@@ -864,8 +896,8 @@ class SchedulePlugin(Star):
     async def api_proactive_settings(self):
         try:
             if getattr(request, "method", "POST") == "GET":
-                return json_response(
-                    {
+                payload = await asyncio.to_thread(
+                    lambda: {
                         "status": "ok",
                         "settings": self._build_settings_snapshot(),
                         "advance_sync": self._build_advance_sync_stats(),
@@ -875,34 +907,38 @@ class SchedulePlugin(Star):
                         "available_providers": self._list_available_providers(),
                     }
                 )
+                return json_response(payload)
 
             body = await self._parse_request_json()
             action = str(body.get("action", "save")).strip().lower()
             if action == "pin_session":
-                umo = str(body.get("umo") or self.storage.get_target_umo()).strip()
+                umo = str(body.get("umo") or await asyncio.to_thread(self.storage.get_target_umo)).strip()
                 if not umo:
                     return error_response("暂无可锁定的私聊会话，请先给机器人发送一条私聊消息。", status=400)
-                self.storage.pin_session(umo)
+                await asyncio.to_thread(self.storage.pin_session, umo)
                 msg = "已锁定目标私聊会话"
             elif action == "unpin_session":
-                self.storage.unpin_session()
+                await asyncio.to_thread(self.storage.unpin_session)
                 msg = "已解除目标会话锁定"
             elif action == "rescan":
-                msg = "已重新扫描可用判断模型与提供商"
+                invalidate_decision_scan_cache()
+                msg = "已重新扫描可用决策模型与提供商"
             elif action == "set_log_retention":
                 days = int(body.get("days", 7) if body.get("days") is not None else 7)
                 saved = await self._apply_runtime_settings({"jev_log_retention_days": days})
                 ret = int(saved.get("jev_log_retention_days", 7))
-                self.storage.purge_expired_jev_logs(retention_days=ret)
+                await asyncio.to_thread(self.storage.purge_expired_jev_logs, retention_days=ret)
                 msg = f"评估日志自动清理已设为 {ret} 天" if ret > 0 else "已关闭评估日志自动清理（长期保留全部记录）"
             elif action == "delete_log":
-                ok = self.storage.delete_jev_log(
+                ok = await asyncio.to_thread(
+                    self.storage.delete_jev_log,
                     log_id=str(body.get("id") or body.get("log_id") or "").strip(),
                     index=body.get("index"),
                 )
                 msg = "已将该条评估日志移入日志回收站（保留 7 天）" if ok else "未找到该条评估日志"
             elif action == "toggle_star_log":
-                ok, is_starred = self.storage.toggle_jev_log_star(
+                ok, is_starred = await asyncio.to_thread(
+                    self.storage.toggle_jev_log_star,
                     log_id=str(body.get("id") or body.get("log_id") or "").strip(),
                     index=body.get("index"),
                     starred=body.get("starred"),
@@ -912,39 +948,45 @@ class SchedulePlugin(Star):
                 else:
                     msg = "已加入收藏夹（免疫自动清理与清空日志）" if is_starred else "已移出收藏夹"
             elif action == "clear_test_logs":
-                removed_cnt = self.storage.clear_jev_logs(tests_only=True)
+                removed_cnt = await asyncio.to_thread(self.storage.clear_jev_logs, tests_only=True)
                 msg = f"已将 {removed_cnt} 条未收藏手动测试记录移入日志回收站"
             elif action == "clear_logs":
-                removed_cnt = self.storage.clear_jev_logs(tests_only=False)
+                removed_cnt = await asyncio.to_thread(self.storage.clear_jev_logs, tests_only=False)
                 msg = f"已将 {removed_cnt} 条未收藏评估日志移入日志回收站（已收藏记录保持保留）"
             elif action == "restore_log":
-                ok = self.storage.restore_jev_log_from_trash(
+                ok = await asyncio.to_thread(
+                    self.storage.restore_jev_log_from_trash,
                     log_id=str(body.get("id") or body.get("log_id") or "").strip(),
                     index=body.get("index"),
                 )
                 msg = "已从回收站恢复该条评估日志" if ok else "未在回收站找到该条日志"
             elif action == "restore_all_logs":
-                restored_cnt = self.storage.restore_all_jev_logs_from_trash()
+                restored_cnt = await asyncio.to_thread(self.storage.restore_all_jev_logs_from_trash)
                 msg = f"已全部恢复 {restored_cnt} 条评估日志"
             elif action == "purge_log_trash_item":
-                ok = self.storage.delete_jev_log_from_trash(
+                ok = await asyncio.to_thread(
+                    self.storage.delete_jev_log_from_trash,
                     log_id=str(body.get("id") or body.get("log_id") or "").strip(),
                     index=body.get("index"),
                 )
                 msg = "已彻底删除该条日志" if ok else "未在回收站找到该条日志"
             elif action == "empty_log_trash":
-                purged_cnt = self.storage.empty_jev_logs_trash()
+                purged_cnt = await asyncio.to_thread(self.storage.empty_jev_logs_trash)
                 msg = f"已彻底清空日志回收站（共 {purged_cnt} 条）"
             elif action == "export_full_backup":
-                backup_data = self.storage.export_full_backup()
-                date_tag = self.manager.resolve_date_str("today").strftime("%Y-%m-%d")
+                def _export_backup_sync():
+                    bk = self.storage.export_full_backup()
+                    d_tag = self.manager.resolve_date_str("today").strftime("%Y-%m-%d")
+                    return bk, d_tag, json.dumps(bk, ensure_ascii=False, indent=2)
+
+                backup_data, date_tag, content_str = await asyncio.to_thread(_export_backup_sync)
                 return json_response(
                     {
                         "status": "ok",
-                        "message": "已导出全量备份（含课表、日程、周期任务、备忘、回收站与设置，已剔除密钥）",
+                        "message": "已导出全量备份（含课表、日程、周期任务、备忘、回收站、收藏夹日志与设置，已剔除密钥）",
                         "filename": f"mindful_mate_full_backup_{date_tag}.json",
                         "backup": backup_data,
-                        "content": json.dumps(backup_data, ensure_ascii=False, indent=2),
+                        "content": content_str,
                     }
                 )
             elif action == "import_full_backup":
@@ -958,18 +1000,12 @@ class SchedulePlugin(Star):
                     parsed_bk = raw_bk
                 else:
                     return error_response("请提供合法的备份 JSON 数据", status=400)
-                stats = self.storage.import_full_backup(parsed_bk)
-                rt_after = self.storage.get_runtime_settings(self.plugin_config)
+
+                stats = await asyncio.to_thread(self.storage.import_full_backup, parsed_bk)
+                rt_after = await asyncio.to_thread(self.storage.get_runtime_settings, self.plugin_config)
                 await self._apply_runtime_settings({"enable_proactive_reminder": bool(rt_after.get("enable_proactive_reminder"))})
-                return json_response(
-                    {
-                        "status": "ok",
-                        "message": (
-                            f"恢复完成：{stats['profile_count']} 份课表 · {stats['course_count']} 门课程 · "
-                            f"{stats['event_count']} 条日程 · {stats['daily_task_count']} 项周期任务 · "
-                            f"{stats['memo_count']} 条备忘"
-                        ),
-                        "stats": stats,
+                snap_payload = await asyncio.to_thread(
+                    lambda: {
                         "active_profile_id": self.storage.get_active_profile_id(),
                         "profiles": self.storage.list_profiles(),
                         "config": self.storage.load_config().to_dict(),
@@ -979,8 +1015,22 @@ class SchedulePlugin(Star):
                         "memos": [m.to_dict() for m in self.storage.load_memos()],
                         "trash": self.manager.list_trash(),
                         "settings": self._build_settings_snapshot(),
+                        "session_state": self.storage.get_session_state(),
                         "today_overview": self.manager.get_today_overview(),
                         "advance_sync": self._build_advance_sync_stats(),
+                    }
+                )
+                star_msg = f" · {stats['starred_log_count']} 条收藏日志" if stats.get("starred_log_count") else ""
+                return json_response(
+                    {
+                        "status": "ok",
+                        "message": (
+                            f"恢复完成：{stats['profile_count']} 份课表 · {stats['course_count']} 门课程 · "
+                            f"{stats['event_count']} 条日程 · {stats['daily_task_count']} 项周期任务 · "
+                            f"{stats['memo_count']} 条备忘{star_msg}"
+                        ),
+                        "stats": stats,
+                        **snap_payload,
                     }
                 )
             else:
@@ -1017,10 +1067,10 @@ class SchedulePlugin(Star):
                     if new_key and "****" not in new_key:
                         updates["jev_api_key"] = new_key
                 await self._apply_runtime_settings(updates)
-                msg = "主动陪伴与判断模型策略已保存"
+                msg = "主动陪伴与决策模型策略已保存"
 
-            return json_response(
-                {
+            resp_after = await asyncio.to_thread(
+                lambda: {
                     "status": "ok",
                     "message": msg,
                     "settings": self._build_settings_snapshot(),
@@ -1034,6 +1084,7 @@ class SchedulePlugin(Star):
                     "today_overview": self.manager.get_today_overview(),
                 }
             )
+            return json_response(resp_after)
         except Exception as e:
             return error_response(str(e), status=400)
 
@@ -1154,19 +1205,18 @@ class SchedulePlugin(Star):
             if not content.strip():
                 return error_response("导入的文件内容为空", status=400)
 
-            config = self.storage.load_config()
-            if file_type == "ics":
-                parsed_courses = self.manager.parse_ics_content(content, config)
-            elif file_type == "json":
-                parsed_courses, extracted_cfg = self.manager.parse_json_content(content)
-                if extracted_cfg:
-                    config = self.storage.update_config(extracted_cfg)
-            else:
-                return error_response(f"不支持的文件类型: {file_type}", status=400)
-
-            final_courses = self.storage.import_courses(parsed_courses, mode=mode)
-            return json_response(
-                {
+            def _import_sync():
+                config = self.storage.load_config()
+                if file_type == "ics":
+                    parsed_courses = self.manager.parse_ics_content(content, config)
+                elif file_type == "json":
+                    parsed_courses, extracted_cfg = self.manager.parse_json_content(content)
+                    if extracted_cfg:
+                        config = self.storage.update_config(extracted_cfg)
+                else:
+                    raise ValueError(f"不支持的文件类型: {file_type}")
+                final_courses = self.storage.import_courses(parsed_courses, mode=mode)
+                return {
                     "status": "ok",
                     "message": f"成功解析 {len(parsed_courses)} 门课程（模式：{mode}）",
                     "imported_count": len(parsed_courses),
@@ -1176,7 +1226,9 @@ class SchedulePlugin(Star):
                     "today_overview": self.manager.get_today_overview(),
                     "advance_sync": self._build_advance_sync_stats(),
                 }
-            )
+
+            resp_imp = await asyncio.to_thread(_import_sync)
+            return json_response(resp_imp)
         except Exception as e:
             return error_response(f"导入失败：{e}", status=400)
 
@@ -1195,38 +1247,40 @@ class SchedulePlugin(Star):
             profile_id = str(body.get("profile_id", "")).strip() or None
             include_events = bool(body.get("include_events", True))
 
-            pid = self.storage.resolve_profile_id(profile_id)
-            config = self.storage.load_config(profile_id=pid)
-            courses = self.storage.load_courses(profile_id=pid)
-            events = self.storage.load_events(profile_id=pid) if include_events else []
-            safe_name = config.semester_name.replace(" ", "_").replace("/", "-") or "schedule"
+            def _export_sync():
+                pid = self.storage.resolve_profile_id(profile_id)
+                config = self.storage.load_config(profile_id=pid)
+                courses = self.storage.load_courses(profile_id=pid)
+                events = self.storage.load_events(profile_id=pid) if include_events else []
+                safe_name = config.semester_name.replace(" ", "_").replace("/", "-") or "schedule"
 
-            if file_type == "ics":
-                content = self.manager.export_ics_content(
-                    config=config, courses=courses, events=events, include_events=include_events
-                )
-                filename = f"{safe_name}.ics"
-                mime = "text/calendar;charset=utf-8"
-            elif file_type == "json_courses":
-                content = self.manager.export_json_content(config=config, courses=courses, courses_only=True)
-                filename = f"{safe_name}_courses.json"
-                mime = "application/json;charset=utf-8"
-            else:
-                content = self.manager.export_json_content(
-                    config=config, courses=courses, events=events, courses_only=False
-                )
-                filename = f"{safe_name}_backup.json"
-                mime = "application/json;charset=utf-8"
+                if file_type == "ics":
+                    content = self.manager.export_ics_content(
+                        config=config, courses=courses, events=events, include_events=include_events
+                    )
+                    filename = f"{safe_name}.ics"
+                    mime = "text/calendar;charset=utf-8"
+                elif file_type == "json_courses":
+                    content = self.manager.export_json_content(config=config, courses=courses, courses_only=True)
+                    filename = f"{safe_name}_courses.json"
+                    mime = "application/json;charset=utf-8"
+                else:
+                    content = self.manager.export_json_content(
+                        config=config, courses=courses, events=events, courses_only=False
+                    )
+                    filename = f"{safe_name}_backup.json"
+                    mime = "application/json;charset=utf-8"
 
-            return json_response(
-                {
+                return {
                     "status": "ok",
                     "filename": filename,
                     "mime": mime,
                     "content": content,
                     "course_count": len(courses),
                 }
-            )
+
+            resp_exp = await asyncio.to_thread(_export_sync)
+            return json_response(resp_exp)
         except Exception as e:
             return error_response(f"导出失败：{e}", status=400)
 
