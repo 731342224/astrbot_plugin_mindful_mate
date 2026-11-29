@@ -1348,6 +1348,7 @@ class ScheduleManager:
             raise ValueError(f"未找到匹配 '{target}' 的日程")
 
         old_date = matched.date
+        rescheduled = bool(date_str) or (start_time is not None) or (end_time is not None)
         def_adv = self.storage.get_runtime_settings().get("default_schedule_advance_min", 30)
         if date_str:
             matched.date = self.resolve_date_str(date_str).strftime("%Y-%m-%d")
@@ -1370,7 +1371,12 @@ class ScheduleManager:
             matched.advance_min = min(180, _coerce_int(advance_min, def_adv, minimum=0))
             matched.custom_advance = True
         if done is not None:
-            matched.done = _coerce_bool(done, matched.done)
+            new_done = _coerce_bool(done, matched.done)
+            matched.done = new_done
+            matched.reopened = not new_done
+        elif rescheduled and not self._is_schedule_ended(matched):
+            matched.done = False
+            matched.reopened = False
 
         self.storage.save_events(events, profile_id=pid)
         # 单次日程本身只生效一天：同步清掉该日程冲突的今日临时覆盖，防止“日程页关了、今日页还开着”
@@ -1441,11 +1447,50 @@ class ScheduleManager:
             self.storage.save_events(remaining, profile_id=pid)
         return removed
 
+    @staticmethod
+    def _is_schedule_ended(event: ScheduleEvent, now: Optional[datetime] = None) -> bool:
+        """判断单次日程当前是否已过结束时间（全天日程在次日之后才算结束）。"""
+        if event.type != "custom_event" or not event.date:
+            return False
+        cur_dt = now or datetime.now()
+        today_str = cur_dt.strftime("%Y-%m-%d")
+        if event.date < today_str:
+            return True
+        if event.date > today_str:
+            return False
+        s_min = _time_to_minutes(event.start_time)
+        if s_min is None or event.start_time == "00:00":
+            return False
+        e_min = _time_to_minutes(event.end_time)
+        end_min = e_min if (e_min is not None and e_min > s_min) else (s_min + 60)
+        cur_min = cur_dt.hour * 60 + cur_dt.minute
+        return cur_min >= end_min
+
+    def auto_complete_ended_schedules(
+        self, now: Optional[datetime] = None, profile_id: Optional[str] = None
+    ) -> int:
+        """自动将已过结束时间的单次日程标为 done=True（用户手动点过「恢复待办」则跳过不被反覆盖）。"""
+        cur_dt = now or datetime.now()
+        pid = self.storage.resolve_profile_id(profile_id)
+        events = self.storage.load_events(profile_id=pid)
+        changed = 0
+        for e in events:
+            if e.type != "custom_event" or e.done or e.reopened:
+                continue
+            if self._is_schedule_ended(e, now=cur_dt):
+                e.done = True
+                changed += 1
+        if changed > 0:
+            self.storage.save_events(events, profile_id=pid)
+        return changed
+
     def archive_completed_schedules_to_trash(
         self, profile_id: Optional[str] = None, today_date: Optional[date] = None
     ) -> int:
         """将已完成的单次日程及历史（昨天及更早）停课记录移入回收站，绝不误删今天或未来的停课标记。"""
         pid = self.storage.resolve_profile_id(profile_id)
+        if today_date is None:
+            self.auto_complete_ended_schedules(profile_id=pid)
         today_str = (today_date or date.today()).strftime("%Y-%m-%d")
         events = self.storage.load_events(profile_id=pid)
         remaining: List[ScheduleEvent] = []

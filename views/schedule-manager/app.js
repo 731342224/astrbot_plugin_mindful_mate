@@ -94,6 +94,7 @@ const state = {
     jev_log_retention_days: 7,
   },
   clearJevKeyPending: false,
+  settingsBaseline: null,
   sessionState: { active_umo: "", pinned_umo: "", target_umo: "", sessions: {}, jev_logs: [], jev_logs_trash: [] },
   proactiveRunning: false,
   jevMode: { mode: "unconfigured", label: "检测中..." },
@@ -469,7 +470,7 @@ function renderTopbar() {
       judgeBadge.textContent = `🧠 ${shortModel}`;
     } else {
       judgeBadge.classList.add("is-warn");
-      judgeBadge.textContent = "⚠️ 未配判断模型";
+      judgeBadge.textContent = "⚠️ 未配决策模型";
     }
   }
 
@@ -2331,8 +2332,13 @@ function bindUIEvents() {
       form.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
     }
   });
-  document.getElementById("proactiveSettingsForm")?.addEventListener("input", () => setSettingsDirty(true));
-  document.getElementById("proactiveSettingsForm")?.addEventListener("change", () => setSettingsDirty(true));
+  document.getElementById("proactiveSettingsForm")?.addEventListener("input", syncSettingsDirtyState);
+  document.getElementById("proactiveSettingsForm")?.addEventListener("change", syncSettingsDirtyState);
+  document.getElementById("revertSettingsBtn")?.addEventListener("click", () => {
+    state.clearJevKeyPending = false;
+    renderProactiveTab();
+    showToast("已还原为已保存的设置", "info");
+  });
 
   document.querySelectorAll(".set-subtab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -2348,14 +2354,14 @@ function bindUIEvents() {
     const inp = document.getElementById("psQuietHours");
     if (inp) {
       inp.value = "00:00-07:30";
-      setSettingsDirty(true);
+      syncSettingsDirtyState();
     }
   });
   document.getElementById("presetQuietNapBtn")?.addEventListener("click", () => {
     const inp = document.getElementById("psQuietHours");
     if (inp) {
       inp.value = "00:30-08:00, 12:30-14:00";
-      setSettingsDirty(true);
+      syncSettingsDirtyState();
     }
   });
   document.getElementById("refreshLogsBtn")?.addEventListener("click", async () => {
@@ -2395,8 +2401,6 @@ function bindUIEvents() {
   document.getElementById("restoreAllLogsBtn")?.addEventListener("click", handleRestoreAllLogs);
   document.getElementById("emptyLogTrashBtn")?.addEventListener("click", handleEmptyLogTrash);
 
-  document.getElementById("presetJevBtn")?.addEventListener("click", () => applyJudgePreset("jev"));
-  document.getElementById("presetKevBtn")?.addEventListener("click", () => applyJudgePreset("kev"));
   document.getElementById("rescanJudgeBtn")?.addEventListener("click", handleRescanJudgeSources);
   document.getElementById("clearJevKeyBtn")?.addEventListener("click", handleClearJevKey);
   document.getElementById("pinSessionBtn")?.addEventListener("click", () => handlePinSession(true));
@@ -3737,9 +3741,9 @@ function renderProactiveTab() {
     const dmSources = allSources.filter((p) => p.group === "decision" || p.is_decision_model);
     const llmSources = allSources.filter((p) => p.group !== "decision" && !p.is_decision_model);
 
-    let html = `<option value="">✨ 自动识别（优先直配 / 专用判断模型 / 插件配置）</option>`;
+    let html = `<option value="">✨ 自动识别（优先直配 / 专用决策模型 / 插件配置）</option>`;
     if (dmSources.length) {
-      html += `<optgroup label="🧠 已检测到的专用判断模型 (${dmSources.length})">`;
+      html += `<optgroup label="🧠 已检测到的专用决策模型 (${dmSources.length})">`;
       html += dmSources
         .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`)
         .join("");
@@ -3788,10 +3792,12 @@ function renderProactiveTab() {
   if (document.getElementById("psEnableJev")) document.getElementById("psEnableJev").checked = st.enable_jev_sentinel !== false;
   if (document.getElementById("psJevFallback")) document.getElementById("psJevFallback").checked = Boolean(st.jev_fallback_to_main_llm);
   renderAdvanceSyncStatus();
+  state.settingsBaseline = readSettingsFormSnapshot();
+  syncSettingsDirtyState();
 
   const modeHint = document.getElementById("psJevModeHint");
   if (modeHint && state.jevMode) {
-    modeHint.textContent = `当前命中：${state.jevMode.label || "未检测"}（已发现 ${jm.decision_source_count ?? 0} 个专用判断模型 · ${jm.llm_source_count ?? 0} 个大语言模型）`;
+    modeHint.textContent = `当前命中：${state.jevMode.label || "未检测"}（已发现 ${jm.decision_source_count ?? 0} 个专用决策模型 · ${jm.llm_source_count ?? 0} 个大语言模型）`;
   }
 
   const logsEl = document.getElementById("jevLogsContainer");
@@ -4207,30 +4213,53 @@ async function handleClearAllLogs() {
 
 function setSettingsDirty(isDirty) {
   const el = document.getElementById("settingsDirtyBadge");
+  const revertBtn = document.getElementById("revertSettingsBtn");
   if (el) el.style.display = isDirty ? "inline-flex" : "none";
+  if (revertBtn) revertBtn.style.display = isDirty ? "inline-flex" : "none";
 }
 
-function applyJudgePreset(preset) {
-  const baseEl = document.getElementById("psJevApiBase");
-  const modelEl = document.getElementById("psJevModel");
-  const protoEl = document.getElementById("psJevProtocol");
-  const provEl = document.getElementById("psJevProviderSelect");
-  const keyEl = document.getElementById("psJevApiKey");
-  if (preset === "kev") {
-    if (baseEl) baseEl.value = "https://api.siliconflow.cn/v1";
-    if (modelEl) modelEl.value = "jaredpalmer/kev-4b";
-    if (protoEl) protoEl.value = "systemone";
-    if (provEl) provEl.value = "manual";
-    showToast("已填充硅基流动 Kev-4B 参数，请填入 API Key 后点击保存", "info");
-  } else {
-    if (baseEl) baseEl.value = "https://api.typesafe.ai/v1";
-    if (modelEl) modelEl.value = "jev-latest";
-    if (protoEl) protoEl.value = "systemone";
-    if (provEl) provEl.value = "manual";
-    showToast("已填充 TypeSafe Jev 参数，请填入 API Key 后点击保存", "info");
+function readSettingsFormSnapshot() {
+  const normFloat = (id, defVal, digits) => {
+    const raw = document.getElementById(id)?.value;
+    const parsed = parseFloat(raw);
+    return Number(isNaN(parsed) ? defVal : parsed).toFixed(digits);
+  };
+  const normInt = (id, defVal) => {
+    const raw = document.getElementById(id)?.value;
+    const parsed = parseInt(raw, 10);
+    return String(isNaN(parsed) ? defVal : parsed);
+  };
+  return JSON.stringify({
+    enable_proactive_reminder: Boolean(document.getElementById("psEnableProactive")?.checked),
+    enable_context_banner: Boolean(document.getElementById("psEnableBanner")?.checked),
+    enable_course_reminders: Boolean(document.getElementById("psEnableCourseRem")?.checked),
+    enable_schedule_reminders: Boolean(document.getElementById("psEnableSchedRem")?.checked),
+    enable_daily_task_reminders: Boolean(document.getElementById("psEnableDailyRem")?.checked),
+    default_course_advance_min: parseAdvanceMinutes(document.getElementById("psDefaultCourseAdv")?.value, 30),
+    default_schedule_advance_min: parseAdvanceMinutes(document.getElementById("psDefaultSchedAdv")?.value, 30),
+    quiet_hours: document.getElementById("psQuietHours")?.value.trim() || "",
+    mute_hard_reminders_in_quiet: Boolean(document.getElementById("psMuteHardQuiet")?.checked),
+    pause_jev_during_busy: Boolean(document.getElementById("psPauseBusy")?.checked),
+    enable_jev_sentinel: Boolean(document.getElementById("psEnableJev")?.checked),
+    jev_provider_id: document.getElementById("psJevProviderSelect")?.value || "",
+    jev_protocol: document.getElementById("psJevProtocol")?.value || "auto",
+    jev_threshold: normFloat("psJevThreshold", 0.65, 2),
+    jev_check_interval_min: normInt("psJevInterval", 45),
+    chat_cooldown_hours: normFloat("psCooldownHours", 3.0, 2),
+    jev_fallback_to_main_llm: Boolean(document.getElementById("psJevFallback")?.checked),
+    jev_api_base: document.getElementById("psJevApiBase")?.value.trim() || "",
+    jev_model: document.getElementById("psJevModel")?.value.trim() || "",
+    jev_api_key_input: document.getElementById("psJevApiKey")?.value.trim() || "",
+    clear_jev_key_pending: Boolean(state.clearJevKeyPending),
+  });
+}
+
+function syncSettingsDirtyState() {
+  if (!state.settingsBaseline) {
+    setSettingsDirty(false);
+    return;
   }
-  setSettingsDirty(true);
-  keyEl?.focus();
+  setSettingsDirty(readSettingsFormSnapshot() !== state.settingsBaseline);
 }
 
 function handleClearJevKey() {
@@ -4239,7 +4268,7 @@ function handleClearJevKey() {
   const statusEl = document.getElementById("psJevKeyStatus");
   if (keyEl) keyEl.value = "";
   if (statusEl) statusEl.textContent = "（将在保存后清空）";
-  setSettingsDirty(true);
+  syncSettingsDirtyState();
   showToast("已标记清空独立 API Key，点击“保存设置”生效", "info");
 }
 
@@ -4252,7 +4281,7 @@ async function handleRescanJudgeSources() {
     renderTopbar();
     renderProactiveTab();
     showToast(
-      `扫描完成：发现 ${data.jev_mode?.decision_source_count ?? 0} 个专用判断模型`,
+      `扫描完成：发现 ${data.jev_mode?.decision_source_count ?? 0} 个专用决策模型`,
       "success"
     );
   } catch (err) {
@@ -4322,7 +4351,7 @@ async function handleSaveProactiveSettings(e) {
 
 async function handleTestJudge() {
   const box = document.getElementById("testJudgeResult");
-  showToast("正在调用判断模型评估当前状态...", "info");
+  showToast("正在调用决策模型评估当前状态...", "info");
   try {
     const res = await callBridgeApi("proactive/test_judge", "POST", {});
     const data = res?.data || res;

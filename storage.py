@@ -255,6 +255,7 @@ class ScheduleEvent:
     advance_min: int = 30
     done: bool = False
     custom_advance: bool = False
+    reopened: bool = False
 
     def __post_init__(self):
         if not self.id:
@@ -266,6 +267,7 @@ class ScheduleEvent:
         self.advance_min = min(180, _coerce_int(self.advance_min, 30, minimum=0))
         self.done = _coerce_bool(self.done, False)
         self.custom_advance = _coerce_bool(self.custom_advance, False)
+        self.reopened = _coerce_bool(self.reopened, False)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -293,6 +295,7 @@ class ScheduleEvent:
             advance_min=min(180, _coerce_int(data.get("advance_min"), 30, minimum=0)),
             done=_coerce_bool(data.get("done"), False),
             custom_advance=_coerce_bool(data.get("custom_advance"), False),
+            reopened=_coerce_bool(data.get("reopened"), False),
         )
 
 

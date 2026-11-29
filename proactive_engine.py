@@ -22,7 +22,7 @@ from .schedule_manager import ScheduleManager
 from .storage import ScheduleStorage, mask_secret
 
 
-SYSTEMONE_PROTO_KEYWORDS = ("system-one", "systemone", "typesafe", "jev", "kev")
+SYSTEMONE_PROTO_KEYWORDS = ("system-one", "systemone", "typesafe", "jev", "kev", "decision", "judge", "subconscious")
 DECISION_MODEL_KEYWORDS = (
     "system-one",
     "systemone",
@@ -519,10 +519,16 @@ class ProactiveEngine:
     def is_running(self) -> bool:
         return self._running and self._task is not None and not self._task.done()
 
-    def _decide_protocol(self, api_base: str, model: str, configured_proto: str) -> str:
+    def _decide_protocol(
+        self,
+        api_base: str,
+        model: str,
+        configured_proto: str,
+        is_decision_model: bool = False,
+    ) -> str:
         if configured_proto in ("systemone", "openai_chat"):
             return configured_proto
-        if _looks_like_systemone_proto(api_base, model):
+        if is_decision_model or _looks_like_systemone_proto(api_base, model):
             return "systemone"
         return "openai_chat"
 
@@ -569,7 +575,7 @@ class ProactiveEngine:
         return collected
 
     def list_available_decision_sources(self) -> List[Dict[str, Any]]:
-        """供侧边栏下拉选择：按「专用判断模型 → AstrBot 大语言模型」分组返回所有可用源（绝不含明文 Key）。"""
+        """供侧边栏下拉选择：按「专用决策模型 → AstrBot 大语言模型」分组返回所有可用源（绝不含明文 Key）。"""
         decision_items: List[Dict[str, Any]] = []
         llm_items: List[Dict[str, Any]] = []
         seen_ids: Set[str] = set()
@@ -578,10 +584,14 @@ class ProactiveEngine:
             pid = item["id"]
             seen_ids.add(pid)
             is_dm = bool(item["is_decision_model"])
-            proto_hint = "systemone" if _looks_like_systemone_proto(item.get("api_base", ""), item.get("model", "")) else "openai_chat"
+            proto_hint = (
+                "systemone"
+                if (is_dm or _looks_like_systemone_proto(item.get("api_base", ""), item.get("model", "")))
+                else "openai_chat"
+            )
             entry = {
                 "id": pid,
-                "label": f"{pid} ({item.get('model') or '未填模型'})" + (" [判断模型]" if is_dm else " [大语言模型]"),
+                "label": f"{pid} ({item.get('model') or '未填模型'})" + (" [决策模型]" if is_dm else " [大语言模型]"),
                 "model": item.get("model", ""),
                 "api_base": item.get("api_base", ""),
                 "is_decision_model": is_dm,
@@ -600,10 +610,10 @@ class ProactiveEngine:
             is_dm = bool(cmd_item["is_decision_model"])
             proto_hint = (
                 "systemone"
-                if _looks_like_systemone_proto(cmd_item.get("api_base", ""), cmd_item.get("model", ""))
+                if (is_dm or _looks_like_systemone_proto(cmd_item.get("api_base", ""), cmd_item.get("model", "")))
                 else "openai_chat"
             )
-            tag = "判断模型" if is_dm else f"cmd_config/{cmd_item.get('provider_type', 'llm')}"
+            tag = "决策模型" if is_dm else f"cmd_config/{cmd_item.get('provider_type', 'llm')}"
             entry = {
                 "id": cid,
                 "label": f"{raw_pid} ({cmd_item.get('model') or '未填模型'}) [{tag}]",
@@ -618,17 +628,16 @@ class ProactiveEngine:
 
         for sib in _scan_sibling_plugin_jev_configs(self.storage.data_dir):
             sid = sib.get("id") or f"plugin_cfg:{sib['plugin_name']}"
-            proto_hint = "systemone" if _looks_like_systemone_proto(sib["api_base"], sib["model"]) else "openai_chat"
             decision_items.append(
                 {
                     "id": sid,
-                    "label": f"插件 {sib['plugin_name']} ({sib['model']}) [判断模型]",
+                    "label": f"插件 {sib['plugin_name']} ({sib['model']}) [决策模型]",
                     "model": sib["model"],
                     "api_base": sib["api_base"],
                     "is_decision_model": True,
                     "group": "decision",
                     "kind": "sibling_plugin",
-                    "protocol_hint": proto_hint,
+                    "protocol_hint": "systemone",
                 }
             )
 
@@ -636,7 +645,7 @@ class ProactiveEngine:
             decision_items.append(
                 {
                     "id": "env:TYPESAFE_API_KEY",
-                    "label": "环境变量 TYPESAFE_API_KEY (jev-latest) [判断模型]",
+                    "label": "环境变量 TYPESAFE_API_KEY (jev-latest) [决策模型]",
                     "model": "jev-latest",
                     "api_base": "https://api.typesafe.ai/v1",
                     "is_decision_model": True,
@@ -663,7 +672,12 @@ class ProactiveEngine:
         def _make_manual_result() -> Optional[Dict[str, Any]]:
             if not (manual_base and manual_key and manual_model):
                 return None
-            proto = self._decide_protocol(manual_base, manual_model, cfg_proto)
+            proto = self._decide_protocol(
+                manual_base,
+                manual_model,
+                cfg_proto,
+                is_decision_model=_looks_like_decision_model(manual_base, manual_model),
+            )
             return {
                 "configured": True,
                 "mode": "http",
@@ -694,7 +708,7 @@ class ProactiveEngine:
                 for sib in _scan_sibling_plugin_jev_configs(self.storage.data_dir):
                     sid = sib.get("id") or f"plugin_cfg:{sib['plugin_name']}"
                     if sid == selected_pid or sib["plugin_name"] == selected_pid.split(":", 1)[1]:
-                        proto = self._decide_protocol(sib["api_base"], sib["model"], cfg_proto)
+                        proto = self._decide_protocol(sib["api_base"], sib["model"], cfg_proto, is_decision_model=True)
                         return {
                             "configured": True,
                             "mode": "http",
@@ -710,7 +724,12 @@ class ProactiveEngine:
                 for cmd_item in _scan_astrbot_cmd_config_providers(self.storage.data_dir, self.context):
                     if cmd_item["provider_id"] == target_pid and cmd_item.get("api_base") and cmd_item.get("api_key"):
                         m = manual_model or cmd_item.get("model") or target_pid
-                        proto = self._decide_protocol(cmd_item["api_base"], m, cfg_proto)
+                        proto = self._decide_protocol(
+                            cmd_item["api_base"],
+                            m,
+                            cfg_proto,
+                            is_decision_model=bool(cmd_item.get("is_decision_model")),
+                        )
                         return {
                             "configured": True,
                             "mode": "http",
@@ -726,7 +745,7 @@ class ProactiveEngine:
                 if env_key:
                     base = manual_base or "https://api.typesafe.ai/v1"
                     m = manual_model or "jev-latest"
-                    proto = self._decide_protocol(base, m, cfg_proto)
+                    proto = self._decide_protocol(base, m, cfg_proto, is_decision_model=True)
                     return {
                         "configured": True,
                         "mode": "http",
@@ -741,7 +760,12 @@ class ProactiveEngine:
                 for item in self._collect_runtime_providers():
                     if item["provider_id"] == selected_pid and item.get("api_base") and item.get("api_key"):
                         m = manual_model or item.get("model") or selected_pid
-                        proto = self._decide_protocol(item["api_base"], m, cfg_proto)
+                        proto = self._decide_protocol(
+                            item["api_base"],
+                            m,
+                            cfg_proto,
+                            is_decision_model=bool(item.get("is_decision_model")),
+                        )
                         return {
                             "configured": True,
                             "mode": "http",
@@ -759,7 +783,10 @@ class ProactiveEngine:
                         info = _extract_provider_details(prov)
                         if info.get("api_base") and info.get("api_key"):
                             m = manual_model or info.get("model") or selected_pid
-                            proto = self._decide_protocol(info["api_base"], m, cfg_proto)
+                            is_dm = info.get("provider_type") in ("rerank", "judge", "decision") or _looks_like_decision_model(
+                                selected_pid, m, info.get("api_base", ""), info.get("provider_type", "")
+                            )
+                            proto = self._decide_protocol(info["api_base"], m, cfg_proto, is_decision_model=is_dm)
                             return {
                                 "configured": True,
                                 "mode": "http",
@@ -779,13 +806,13 @@ class ProactiveEngine:
         if manual_res:
             return manual_res
 
-        # 3. 自动发现 AstrBot 提供商（含 chat / rerank / cmd_config 源）中的判断模型
+        # 3. 自动发现 AstrBot 提供商（含 chat / rerank / cmd_config 源）中的决策模型
         for item in self._collect_runtime_providers():
             if not (item.get("api_base") and item.get("api_key")):
                 continue
             if item.get("is_decision_model"):
                 m = item.get("model") or item["provider_id"]
-                proto = self._decide_protocol(item["api_base"], m, cfg_proto)
+                proto = self._decide_protocol(item["api_base"], m, cfg_proto, is_decision_model=True)
                 return {
                     "configured": True,
                     "mode": "http",
@@ -803,7 +830,7 @@ class ProactiveEngine:
                 continue
             if cmd_item.get("is_decision_model"):
                 m = cmd_item.get("model") or cmd_item["provider_id"]
-                proto = self._decide_protocol(cmd_item["api_base"], m, cfg_proto)
+                proto = self._decide_protocol(cmd_item["api_base"], m, cfg_proto, is_decision_model=True)
                 return {
                     "configured": True,
                     "mode": "http",
@@ -815,11 +842,11 @@ class ProactiveEngine:
                     "model": m,
                 }
 
-        # 4. 自动读取其他已安装插件（如 Heartflow / plugin_data）中嵌套或顶层的 Jev/Kev 参数
+        # 4. 自动读取其他已安装插件（如 Heartflow / plugin_data）中嵌套或顶层的决策模型参数
         sibs = _scan_sibling_plugin_jev_configs(self.storage.data_dir)
         if sibs:
             sib = sibs[0]
-            proto = self._decide_protocol(sib["api_base"], sib["model"], cfg_proto)
+            proto = self._decide_protocol(sib["api_base"], sib["model"], cfg_proto, is_decision_model=True)
             return {
                 "configured": True,
                 "mode": "http",
@@ -836,7 +863,7 @@ class ProactiveEngine:
         if env_key:
             base = manual_base or "https://api.typesafe.ai/v1"
             m = manual_model or "jev-latest"
-            proto = self._decide_protocol(base, m, cfg_proto)
+            proto = self._decide_protocol(base, m, cfg_proto, is_decision_model=True)
             return {
                 "configured": True,
                 "mode": "http",
@@ -863,7 +890,7 @@ class ProactiveEngine:
             "configured": False,
             "mode": "unconfigured",
             "source": "none",
-            "source_label": "未检测到 Jev/Kev-4B 判断模型（可在「⚙️ 设置 → 判断模型」一键预设或选择兼容大模型）",
+            "source_label": "未检测到专用决策模型（可在「⚙️ 设置 → 决策模型」手动直配或选择兼容大模型）",
             "protocol": "none",
             "model": "",
         }
@@ -944,6 +971,7 @@ class ProactiveEngine:
         cur_dt = now or datetime.now()
         today_str = cur_dt.strftime("%Y-%m-%d")
         self.storage.cleanup_triggered_keys(today_str)
+        self.manager.auto_complete_ended_schedules(now=cur_dt)
         self.storage.purge_expired_trash(now_ts=cur_dt.timestamp())
         self.storage.purge_expired_jev_logs(now_ts=cur_dt.timestamp())
         self.storage.purge_expired_jev_logs_trash(now_ts=cur_dt.timestamp())

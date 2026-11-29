@@ -21,7 +21,7 @@ except ImportError:
 
 from .proactive_engine import ProactiveEngine
 from .schedule_manager import ScheduleManager
-from .storage import ScheduleStorage, _coerce_bool, mask_secret
+from .storage import ScheduleEvent, ScheduleStorage, _coerce_bool, mask_secret
 
 PLUGIN_NAME = "astrbot_plugin_mindful_mate"
 BANNER_PREFIX = "[实时状态看板 |"
@@ -30,8 +30,8 @@ BANNER_PREFIX = "[实时状态看板 |"
 @register(
     PLUGIN_NAME,
     "夜玄",
-    "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生 Jev/Kev-4B 主动陪伴管家",
-    "2.7.8",
+    "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生决策模型主动陪伴管家",
+    "2.7.9",
     "https://github.com/731342224/astrbot_plugin_schedule",
 )
 class SchedulePlugin(Star):
@@ -419,7 +419,11 @@ class SchedulePlugin(Star):
     def _serialize_events(self, events: Optional[List[Any]] = None) -> List[Dict[str, Any]]:
         rt = self.storage.get_runtime_settings(self.plugin_config)
         def_adv = rt.get("default_schedule_advance_min", 30)
-        items = self.storage.load_events() if events is None else events
+        if events is None:
+            self.manager.auto_complete_ended_schedules()
+            items = self.storage.load_events()
+        else:
+            items = events
         return [self.storage.serialize_event_view(e, default_min=def_adv) for e in items]
 
     def _build_advance_sync_stats(self) -> Dict[str, int]:
@@ -1379,6 +1383,16 @@ class SchedulePlugin(Star):
                         )
                 elif "advance_min" in event_payload and event_payload["advance_min"] is not None:
                     event_payload["custom_advance"] = int(event_payload["advance_min"]) != def_adv
+
+            if existing is not None and "done" not in event_payload:
+                merged_payload = {**existing.to_dict(), **event_payload}
+                candidate_evt = ScheduleEvent.from_dict(merged_payload)
+                if candidate_evt.type == "custom_event" and not self.manager._is_schedule_ended(candidate_evt):
+                    event_payload["done"] = False
+                    event_payload["reopened"] = False
+                else:
+                    event_payload["done"] = existing.done
+                    event_payload["reopened"] = existing.reopened
 
             saved_evt = self.storage.upsert_event(event_payload)
             if existing is not None:

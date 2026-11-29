@@ -461,7 +461,7 @@
             🔔 提醒与偏好
           </button>
           <button type="button" class="subtab-btn set-subtab-btn" data-set-subtab="sub-set-judge">
-            🧠 判断模型
+            🧠 决策模型
           </button>
           <button type="button" class="subtab-btn set-subtab-btn" data-set-subtab="sub-set-push">
             🔒 推送与调试
@@ -474,6 +474,7 @@
         <div class="settings-top-actions">
           <span class="week-badge" id="proactiveEngineBadge">检测中...</span>
           <span class="settings-dirty-badge" id="settingsDirtyBadge" style="display: none;">● 有未保存修改</span>
+          <button type="button" class="btn btn-ghost btn-xs" id="revertSettingsBtn" style="display: none;" title="放弃未保存修改，还原为已保存配置">↺ 还原</button>
           <button type="button" class="btn btn-primary btn-sm" id="saveSettingsTopBtn">
             💾 保存全部设置
           </button>
@@ -628,38 +629,34 @@
           </div>
         </div>
 
-        <!-- 分区 2：🧠 判断模型 -->
+        <!-- 分区 2：🧠 决策模型 -->
         <div id="sub-set-judge" class="set-subpanel">
           <div class="settings-stack">
             <div class="card">
               <div class="card-header">
-                <h2>🧠 判断模型来源与灵敏度</h2>
-                <label class="module-toggle-pill" title="启用或暂停潜意识判断模型哨兵">
-                  <input type="checkbox" id="psEnableJev" />
-                  <span>启用哨兵</span>
-                </label>
+                <h2>🧠 决策模型来源与灵敏度</h2>
+                <div class="header-right-controls">
+                  <button type="button" class="btn btn-outline btn-xs" id="rescanJudgeBtn">🔍 重新扫描</button>
+                  <label class="module-toggle-pill" title="启用或暂停潜意识决策模型哨兵">
+                    <input type="checkbox" id="psEnableJev" />
+                    <span>启用哨兵</span>
+                  </label>
+                </div>
               </div>
 
-              <div class="judge-banner-tip" id="psJevModeHint">正在检测可用判断模型...</div>
-
-              <div class="judge-preset-row">
-                <span class="preset-row-label">快速预设：</span>
-                <button type="button" class="btn btn-secondary btn-xs" id="presetJevBtn">⚡ TypeSafe Jev</button>
-                <button type="button" class="btn btn-secondary btn-xs" id="presetKevBtn">⚡ 硅基流动 Kev-4B</button>
-                <button type="button" class="btn btn-outline btn-xs" id="rescanJudgeBtn">🔍 重新全盘扫描</button>
-              </div>
+              <div class="judge-banner-tip" id="psJevModeHint">正在检测可用决策模型...</div>
 
               <div class="form-row-3" style="margin-top: 12px;">
                 <div class="form-group">
-                  <label for="psJevProviderSelect">模型来源（优先显示专用判断模型）</label>
+                  <label for="psJevProviderSelect">模型来源（优先显示专用决策模型）</label>
                   <select id="psJevProviderSelect" class="form-select"></select>
                 </div>
                 <div class="form-group">
                   <label for="psJevProtocol">通信协议</label>
                   <select id="psJevProtocol" class="form-select">
-                    <option value="auto">自动识别 (Jev/Kev 走 /v1/systemone)</option>
-                    <option value="systemone">强制原生 /v1/systemone (Jev / Kev-4B)</option>
-                    <option value="openai_chat">兼容 OpenAI Chat (/v1/chat/completions)</option>
+                    <option value="auto">自动识别（决策模型走 /v1/systemone，普通模型走 Chat）</option>
+                    <option value="systemone">强制原生决策协议 (/v1/systemone)</option>
+                    <option value="openai_chat">强制标准对话协议 (/v1/chat/completions)</option>
                   </select>
                 </div>
                 <div class="form-group">
@@ -670,7 +667,7 @@
 
               <div class="form-row-2" style="margin-top: 10px;">
                 <div class="form-group">
-                  <label for="psJevInterval">判断模型巡检周期（分钟）</label>
+                  <label for="psJevInterval">决策模型巡检周期（分钟）</label>
                   <input type="number" id="psJevInterval" class="form-input" min="1" max="1440" value="45" />
                 </div>
                 <div class="form-group">
@@ -682,8 +679,8 @@
               <div class="setting-list" style="margin-top: 10px;">
                 <div class="setting-row">
                   <div class="setting-row-info">
-                    <div class="setting-row-title">未检测到判断模型时复用当前主聊天模型</div>
-                    <div class="setting-row-desc">在既无专用 Jev/Kev-4B 又未手动配置时，允许回退用当前主大模型评估。</div>
+                    <div class="setting-row-title">未检测到决策模型时复用当前主聊天模型</div>
+                    <div class="setting-row-desc">在既无专用决策模型又未手动配置接口时，允许回退用当前主聊天模型评估。</div>
                   </div>
                   <div class="setting-row-control">
                     <label class="switch-pill">
@@ -697,12 +694,12 @@
 
             <div class="card">
               <div class="card-header">
-                <h2>✏️ 独立判断模型接口直配 & 判别试测</h2>
+                <h2>✏️ 独立决策模型接口直配 & 判别试测</h2>
               </div>
               <div class="form-row-3">
                 <div class="form-group">
                   <label for="psJevApiBase">API Base URL</label>
-                  <input type="text" id="psJevApiBase" class="form-input" placeholder="如 https://api.siliconflow.cn/v1" />
+                  <input type="text" id="psJevApiBase" class="form-input" placeholder="如 https://api.example.com/v1" />
                 </div>
                 <div class="form-group">
                   <label for="psJevApiKey">API Key <span id="psJevKeyStatus" class="key-status-tag"></span></label>
@@ -713,12 +710,12 @@
                 </div>
                 <div class="form-group">
                   <label for="psJevModel">模型名称</label>
-                  <input type="text" id="psJevModel" class="form-input" placeholder="如 jaredpalmer/kev-4b 或 jev-latest" />
+                  <input type="text" id="psJevModel" class="form-input" placeholder="填写决策模型 ID，如 u2-decision" />
                 </div>
               </div>
 
               <div class="settings-action-bar">
-                <button type="submit" class="btn btn-primary">💾 保存判断模型设置</button>
+                <button type="submit" class="btn btn-primary">💾 保存决策模型设置</button>
                 <button type="button" class="btn btn-outline" id="testJudgeBtn">🧪 立即测一次判别打分</button>
               </div>
               <div id="testJudgeResult" class="wakeup-preview-box" style="display: none;"></div>
