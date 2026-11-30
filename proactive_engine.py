@@ -1034,8 +1034,7 @@ class ProactiveEngine:
         self.storage.cleanup_triggered_keys(today_str)
         self.manager.auto_complete_ended_schedules(now=cur_dt)
         self.storage.purge_expired_trash(now_ts=now_ts)
-        self.storage.purge_expired_jev_logs(now_ts=now_ts)
-        self.storage.purge_expired_jev_logs_trash(now_ts=now_ts)
+        self.storage.trim_jev_logs()
 
     async def run_once(self, now: Optional[datetime] = None) -> Dict[str, Any]:
         """执行单轮双轨巡检（轨道 A 硬性必达闹钟 + 轨道 B 潜意识决策模型）。"""

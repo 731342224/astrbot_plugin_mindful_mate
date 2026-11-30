@@ -8,35 +8,39 @@
 </head>
 <body>
   <div class="app-container">
-    <!-- 极简一行全局顶栏 -->
+    <!-- 极简一行粘性毛玻璃顶栏 -->
     <header class="topbar topbar-clean">
       <div class="topbar-brand-mini">
-        <span class="brand-heart">💓</span>
+        <span class="brand-heart" aria-hidden="true">💓</span>
         <span class="brand-name-text">心跳日程伴侣</span>
       </div>
 
       <nav class="nav-segmented" aria-label="主界面切换">
         <button type="button" class="tab-btn active" data-tab="tab-today">
-          ☀️ 今日 <span class="tab-counter" id="todayCounter">0</span>
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+          今日 <span class="tab-counter" id="todayCounter">0</span>
         </button>
         <button type="button" class="tab-btn" data-tab="tab-events">
-          📌 日程 <span class="tab-counter" id="eventsCounter">0</span>
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/><path d="m9 16 2 2 4-4"/></svg>
+          日程 <span class="tab-counter" id="eventsCounter">0</span>
         </button>
         <button type="button" class="tab-btn" data-tab="tab-timetable">
-          📅 课表 <span class="tab-counter" id="coursesCounter">0</span>
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/><path d="M9 3v18"/></svg>
+          课表 <span class="tab-counter" id="coursesCounter">0</span>
         </button>
         <button type="button" class="tab-btn" data-tab="tab-proactive">
-          ⚙️ 设置
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+          设置
         </button>
       </nav>
 
       <div class="topbar-right-pills">
-        <label class="reminder-quick-toggle" title="关闭后不会主动发消息，仅在聊天时自动感知日程">
+        <label class="reminder-quick-toggle is-off" title="关闭后不会主动发消息，仅在聊天时自动感知日程">
           <input type="checkbox" id="topReminderToggle" />
-          <span id="topReminderLabel">🔕 陪伴：关</span>
+          <span id="topReminderLabel">陪伴已关闭</span>
         </label>
-        <button type="button" class="judge-status-pill" id="topJudgeBadgeBtn" title="点击前往判断模型与陪伴设置">
-          🧠 检测中...
+        <button type="button" class="judge-status-pill" id="topJudgeBadgeBtn" title="点击前往决策模型与陪伴设置">
+          检测中...
         </button>
       </div>
     </header>
@@ -57,15 +61,19 @@
     </datalist>
 
     <!-- =================================================================== -->
-    <!-- 界面 1：☀️ 今日总览（极简干净首页）                                   -->
+    <!-- 界面 1：今日总览（极简干净首页）                                      -->
     <!-- =================================================================== -->
     <section id="tab-today" class="tab-panel active">
       <div class="today-layout">
         <div class="today-strip-bar">
           <div class="today-date-controls">
-            <button type="button" class="btn btn-icon btn-sm" id="todayPrevBtn" title="前一天">◀</button>
+            <button type="button" class="btn btn-icon btn-sm" id="todayPrevBtn" title="前一天">
+              <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+            </button>
             <input type="date" id="todayDatePicker" class="form-input today-date-input" />
-            <button type="button" class="btn btn-icon btn-sm" id="todayNextBtn" title="后一天">▶</button>
+            <button type="button" class="btn btn-icon btn-sm" id="todayNextBtn" title="后一天">
+              <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+            </button>
             <button type="button" class="btn btn-ghost btn-sm" id="todayJumpBtn">回到今天</button>
             <span class="week-badge" id="todayMetaBadge">加载中...</span>
           </div>
@@ -73,17 +81,20 @@
           <div class="today-strip-right">
             <div class="today-stats-row" id="todayStatsRow"></div>
             <button type="button" class="btn btn-outline btn-sm" id="toggleAiBannerBtn" title="查看 AI 对话时无感注入的今日状态">
-              👁️ AI视角
+              <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+              AI视角
             </button>
             <button type="button" class="btn btn-primary btn-sm" id="openQuickScheduleModalBtn">
-              ＋ 记日程
+              <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+              记日程
             </button>
           </div>
         </div>
 
         <div id="aiBannerDrawer" class="ai-banner-drawer" style="display: none;">
           <div class="ai-banner-drawer-head">
-            <span>👁️ AI 当前实时视角（每轮对话通过临时片段无感注入，不破坏提示词缓存）</span>
+            <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+            <span>AI 当前实时视角（每轮对话通过临时片段无感注入，不破坏提示词缓存）</span>
           </div>
           <pre id="todayBannerPreview" class="ai-banner-code">加载中...</pre>
         </div>
@@ -92,7 +103,10 @@
           <div class="card today-timeline-card">
             <div class="card-header">
               <div>
-                <h2>🕒 今日时间轴</h2>
+                <h2>
+                  <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                  今日时间轴
+                </h2>
                 <span class="muted-subtip">在这里开关或调整课程、日程、任务均仅影响今天，不影响长期模板</span>
               </div>
               <button type="button" class="btn btn-outline btn-xs" id="toggleMuteDayBtn" title="一键关闭或恢复今天的全部提醒闹钟，不影响明天和课表">
@@ -115,27 +129,37 @@
           <div class="today-side-stack">
             <div class="card">
               <div class="card-header">
-                <h2>🔁 今日周期任务</h2>
+                <h2>
+                  <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>
+                  今日周期任务
+                </h2>
                 <span class="muted-subtip">🔔必达 · 🌿弹性</span>
               </div>
               <form id="todayDailyTaskForm" class="memo-add-row">
                 <input type="text" id="todayDailyTitle" class="form-input" placeholder="如：吃维生素 / 背单词..." required />
                 <input type="time" id="todayDailyTime" class="form-input" style="width: 102px;" title="可选固定时间；留空为弹性关心" />
-                <label class="toggle-label" title="设了时间并开启必达：到点 100% 提醒，不经判断模型">
+                <label class="toggle-label" title="设了时间并开启必达：到点 100% 提醒，不经决策模型">
                   <input type="checkbox" id="todayDailyRemind" /> <span>必达</span>
                 </label>
-                <button type="submit" class="btn btn-primary btn-sm">＋</button>
+                <button type="submit" class="btn btn-primary btn-sm" title="添加周期任务">
+                  <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+                </button>
               </form>
               <div id="todayDailyTaskList" class="events-list" style="margin-top: 10px;"></div>
             </div>
 
             <div class="card">
               <div class="card-header">
-                <h2>📝 随手备忘</h2>
+                <h2>
+                  <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8Z"/><path d="M15 3v4a2 2 0 0 0 2 2h4"/></svg>
+                  随手备忘
+                </h2>
               </div>
               <form id="todayMemoForm" class="memo-add-row">
                 <input type="text" id="todayMemoInput" class="form-input" placeholder="记一条无固定钟点事项..." required />
-                <button type="submit" class="btn btn-primary btn-sm">＋</button>
+                <button type="submit" class="btn btn-primary btn-sm" title="添加备忘">
+                  <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+                </button>
               </form>
               <div id="todayMemoList" class="events-list" style="margin-top: 10px;"></div>
             </div>
@@ -145,22 +169,26 @@
     </section>
 
     <!-- =================================================================== -->
-    <!-- 界面 2：📌 日程中心（日程 / 每日任务 / 备忘 三子页独立切换）           -->
+    <!-- 界面 2：日程中心（日程 / 周期任务 / 备忘 / 回收站）                     -->
     <!-- =================================================================== -->
     <section id="tab-events" class="tab-panel">
       <div class="section-subbar">
         <div class="subtabs-segmented" aria-label="日程子界面">
           <button type="button" class="subtab-btn evt-subtab-btn active" data-subtab="sub-events-list">
-            📌 单次日程与停课
+            <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/></svg>
+            单次日程与停课
           </button>
           <button type="button" class="subtab-btn evt-subtab-btn" data-subtab="sub-daily-tasks">
-            🔁 周期任务与习惯 <span class="tab-counter" id="dailyTasksCounter">0</span>
+            <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>
+            周期任务与习惯 <span class="tab-counter" id="dailyTasksCounter">0</span>
           </button>
           <button type="button" class="subtab-btn evt-subtab-btn" data-subtab="sub-memos">
-            📝 随手备忘录 <span class="tab-counter" id="memosCounter">0</span>
+            <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            随手备忘录 <span class="tab-counter" id="memosCounter">0</span>
           </button>
           <button type="button" class="subtab-btn evt-subtab-btn" data-subtab="sub-trash">
-            🗑️ 回收站 <span class="tab-counter" id="trashCounter">0</span>
+            <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+            回收站 <span class="tab-counter" id="trashCounter">0</span>
           </button>
         </div>
 
@@ -181,7 +209,10 @@
         <div class="events-layout">
           <div class="card events-list-card">
             <div class="card-header events-list-header">
-              <h2>📌 单次日程与调停课</h2>
+              <h2>
+                <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/><path d="m9 16 2 2 4-4"/></svg>
+                单次日程与调停课
+              </h2>
               <div class="events-toolbar">
                 <div class="filter-pills" id="eventFilterPills">
                   <button type="button" class="btn btn-xs btn-primary evt-filter-btn" data-filter="all">全部</button>
@@ -191,9 +222,18 @@
                   <button type="button" class="btn btn-xs btn-outline evt-filter-btn" data-filter="cancel">停课</button>
                 </div>
                 <button type="button" class="btn btn-outline btn-xs" id="toggleEventSortBtn">⇅ 倒序</button>
-                <button type="button" class="btn btn-ghost btn-xs" id="refreshEventsBtn">↻ 刷新</button>
-                <button type="button" class="btn btn-outline btn-xs" id="archiveCompletedEventsBtn" title="将已完成单次日程和历史停课记录移入回收站">🧹 清理已完成</button>
-                <button type="button" class="btn btn-primary btn-sm" id="toggleQuickEventFormBtn">＋ 新增日程 / 停课</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="refreshEventsBtn">
+                  <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
+                  刷新
+                </button>
+                <button type="button" class="btn btn-outline btn-xs" id="archiveCompletedEventsBtn" title="将已完成单次日程和历史停课记录移入回收站">
+                  <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>
+                  清理已完成
+                </button>
+                <button type="button" class="btn btn-primary btn-sm" id="toggleQuickEventFormBtn">
+                  <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+                  新增日程 / 停课
+                </button>
               </div>
             </div>
 
@@ -262,10 +302,16 @@
           <div class="card">
             <div class="card-header events-list-header">
               <div>
-                <h2>🔁 周期任务与习惯管理</h2>
+                <h2>
+                  <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>
+                  周期任务与习惯管理
+                </h2>
                 <span class="muted-subtip">支持每天 / 隔 N 天 / 指定星期，与详细任务要求、子步骤清单</span>
               </div>
-              <button type="button" class="btn btn-primary btn-sm" id="openAddDailyTaskModalBtn">＋ 新建详细周期任务</button>
+              <button type="button" class="btn btn-primary btn-sm" id="openAddDailyTaskModalBtn">
+                <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+                新建详细周期任务
+              </button>
             </div>
             <form id="tabDailyTaskForm" class="event-form-grid" style="margin-bottom: 14px;">
               <div class="form-group">
@@ -302,25 +348,34 @@
         <div class="events-layout">
           <div class="card">
             <div class="card-header events-list-header">
-              <h2>📝 随手备忘录</h2>
+              <h2>
+                <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                随手备忘录
+              </h2>
               <span class="muted-subtip">无固定钟点待办，也可直接在聊天中说 /备忘 内容</span>
             </div>
             <form id="tabMemoForm" class="memo-add-row" style="margin-bottom: 14px;">
               <input type="text" id="tabMemoInput" class="form-input" placeholder="新增无固定钟点的备忘事项（如：周末买猫砂、周五前交实验报告）..." required />
-              <button type="submit" class="btn btn-primary btn-sm">＋ 添加备忘</button>
+              <button type="submit" class="btn btn-primary btn-sm">
+                <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+                添加备忘
+              </button>
             </form>
             <div id="tabMemosList" class="events-list"></div>
           </div>
         </div>
       </div>
 
-      <!-- 子页 2D：🗑️ 回收站 -->
+      <!-- 子页 2D：回收站 -->
       <div id="sub-trash" class="evt-subpanel">
         <div class="events-layout">
           <div class="card">
             <div class="card-header events-list-header">
               <div>
-                <h2>🗑️ 回收站</h2>
+                <h2>
+                  <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+                  回收站
+                </h2>
                 <span class="muted-subtip">已删除的日程、周期任务、备忘将先暂存于此，到期自动彻底清除（也可随时恢复）</span>
               </div>
               <div class="trash-header-controls">
@@ -343,17 +398,19 @@
     </section>
 
     <!-- =================================================================== -->
-    <!-- 界面 3：📅 独立课表中心（全部课表功能与工具专属收口于此）               -->
+    <!-- 界面 3：独立课表中心（全部课表功能与工具专属收口于此）                  -->
     <!-- =================================================================== -->
     <section id="tab-timetable" class="tab-panel">
       <div class="timetable-topbar">
         <div class="tt-topbar-left">
           <div class="subtabs-segmented" aria-label="课表视图切换">
             <button type="button" class="subtab-btn tt-subtab-btn active" data-tt-subtab="sub-tt-grid">
-              🗓️ 周课表网格
+              <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/><path d="M9 3v18"/></svg>
+              周课表网格
             </button>
             <button type="button" class="subtab-btn tt-subtab-btn" data-tt-subtab="sub-tt-courses">
-              📚 全部课程
+              <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+              全部课程
             </button>
           </div>
 
@@ -372,19 +429,25 @@
           </label>
 
           <div class="week-selector-group" id="weekSelectorGroup">
-            <button type="button" class="btn btn-icon btn-sm" id="prevWeekBtn" title="上一周">◀</button>
+            <button type="button" class="btn btn-icon btn-sm" id="prevWeekBtn" title="上一周">
+              <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+            </button>
             <select id="weekSelect" class="form-select" aria-label="切换查看教学周"></select>
-            <button type="button" class="btn btn-icon btn-sm" id="nextWeekBtn" title="下一周">▶</button>
+            <button type="button" class="btn btn-icon btn-sm" id="nextWeekBtn" title="下一周">
+              <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+            </button>
             <button type="button" class="btn btn-ghost btn-xs" id="jumpCurrentWeekBtn" title="回到本周">本周</button>
           </div>
 
           <button type="button" class="btn btn-primary btn-sm" id="openAddCourseModalBtn">
-            ＋ 添加课程
+            <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+            添加课程
           </button>
 
           <div class="dropdown-wrap">
             <button type="button" class="btn btn-outline btn-sm" id="timetableToolsBtn">
-              ⋯ 课表工具 ▾
+              <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>
+              课表工具 ▾
             </button>
             <div class="dropdown-menu" id="timetableToolsMenu" style="display: none;">
               <button type="button" class="dropdown-item" id="openBatchCourseRemindBtn">⏱️ 批量管理全部课程提醒</button>
@@ -424,13 +487,16 @@
       <div id="sub-tt-courses" class="tt-subpanel">
         <div class="card">
           <div class="card-header events-list-header">
-            <h2>📚 全部固定课程总览</h2>
+            <h2>
+              <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
+              全部固定课程总览
+            </h2>
             <div class="events-toolbar">
               <input
                 type="search"
                 id="courseSearchInput"
                 class="form-input"
-                placeholder="🔍 搜索课名 / 教师 / 教室..."
+                placeholder="搜索课名 / 教师 / 教室..."
                 style="width: 210px;"
               />
               <select id="courseDayFilterSelect" class="form-select" style="width: 115px;">
@@ -443,7 +509,10 @@
                 <option value="6">周六</option>
                 <option value="7">周日</option>
               </select>
-              <button type="button" class="btn btn-primary btn-sm" id="addCourseInListBtn">＋ 添加课程</button>
+              <button type="button" class="btn btn-primary btn-sm" id="addCourseInListBtn">
+                <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+                添加课程
+              </button>
             </div>
           </div>
           <div id="allCoursesListContainer" class="events-list"></div>
@@ -452,22 +521,26 @@
     </section>
 
     <!-- =================================================================== -->
-    <!-- 界面 4：⚙️ 设置中心（单一配置源 · 四分区现代设置面板）                 -->
+    <!-- 界面 4：设置中心（单一配置源 · 四分区现代设置面板）                     -->
     <!-- =================================================================== -->
     <section id="tab-proactive" class="tab-panel">
       <div class="section-subbar settings-subbar">
         <div class="subtabs-segmented" aria-label="设置分区切换">
           <button type="button" class="subtab-btn set-subtab-btn active" data-set-subtab="sub-set-general">
-            🔔 提醒与偏好
+            <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+            提醒与偏好
           </button>
           <button type="button" class="subtab-btn set-subtab-btn" data-set-subtab="sub-set-judge">
-            🧠 决策模型
+            <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg>
+            决策模型
           </button>
           <button type="button" class="subtab-btn set-subtab-btn" data-set-subtab="sub-set-push">
-            🔒 推送与调试
+            <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            推送与调试
           </button>
           <button type="button" class="subtab-btn set-subtab-btn" data-set-subtab="sub-set-logs">
-            📋 评估日志
+            <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-9 4 18 3-9h4"/></svg>
+            评估日志
           </button>
         </div>
 
@@ -476,18 +549,22 @@
           <span class="settings-dirty-badge" id="settingsDirtyBadge" style="display: none;">● 有未保存修改</span>
           <button type="button" class="btn btn-ghost btn-xs" id="revertSettingsBtn" style="display: none;" title="放弃未保存修改，还原为已保存配置">↺ 还原</button>
           <button type="button" class="btn btn-primary btn-sm" id="saveSettingsTopBtn">
-            💾 保存全部设置
+            <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/></svg>
+            保存全部设置
           </button>
         </div>
       </div>
 
       <form id="proactiveSettingsForm" class="settings-layout">
-        <!-- 分区 1：🔔 提醒与偏好 -->
+        <!-- 分区 1：提醒与偏好 -->
         <div id="sub-set-general" class="set-subpanel active">
           <div class="settings-stack">
             <div class="card">
               <div class="card-header">
-                <h2>⚡ 核心开关（全部设置统一于此，无需重载插件）</h2>
+                <h2>
+                  <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                  核心开关（全部设置统一于此，无需重载插件）
+                </h2>
               </div>
               <div class="setting-list">
                 <div class="setting-row">
@@ -520,7 +597,10 @@
 
             <div class="card">
               <div class="card-header">
-                <h2>🔔 分模块闹钟总闸与默认提前分钟</h2>
+                <h2>
+                  <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+                  分模块闹钟总闸与默认提前分钟
+                </h2>
               </div>
               <div class="setting-list">
                 <div class="setting-row">
@@ -580,7 +660,10 @@
 
             <div class="card">
               <div class="card-header">
-                <h2>🌙 免打扰与节奏保护</h2>
+                <h2>
+                  <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+                  免打扰与节奏保护
+                </h2>
               </div>
               <div class="setting-list">
                 <div class="setting-row setting-row-wrap">
@@ -623,20 +706,29 @@
                 </div>
               </div>
               <div class="settings-card-footer">
-                <button type="submit" class="btn btn-primary">💾 保存提醒与偏好设置</button>
+                <button type="submit" class="btn btn-primary">
+                  <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/></svg>
+                  保存提醒与偏好设置
+                </button>
               </div>
             </div>
           </div>
         </div>
 
-        <!-- 分区 2：🧠 决策模型 -->
+        <!-- 分区 2：决策模型 -->
         <div id="sub-set-judge" class="set-subpanel">
           <div class="settings-stack">
             <div class="card">
               <div class="card-header">
-                <h2>🧠 决策模型来源与灵敏度</h2>
+                <h2>
+                  <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/></svg>
+                  决策模型来源与灵敏度
+                </h2>
                 <div class="header-right-controls">
-                  <button type="button" class="btn btn-outline btn-xs" id="rescanJudgeBtn">🔍 重新扫描</button>
+                  <button type="button" class="btn btn-outline btn-xs" id="rescanJudgeBtn">
+                    <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                    重新扫描
+                  </button>
                   <label class="module-toggle-pill" title="启用或暂停潜意识决策模型哨兵">
                     <input type="checkbox" id="psEnableJev" />
                     <span>启用哨兵</span>
@@ -694,7 +786,10 @@
 
             <div class="card">
               <div class="card-header">
-                <h2>✏️ 独立决策模型接口直配 & 判别试测</h2>
+                <h2>
+                  <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                  独立决策模型接口直配 &amp; 判别试测
+                </h2>
               </div>
               <div class="form-row-3">
                 <div class="form-group">
@@ -715,8 +810,14 @@
               </div>
 
               <div class="settings-action-bar">
-                <button type="submit" class="btn btn-primary">💾 保存决策模型设置</button>
-                <button type="button" class="btn btn-outline" id="testJudgeBtn">🧪 立即测一次判别打分</button>
+                <button type="submit" class="btn btn-primary">
+                  <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/></svg>
+                  保存决策模型设置
+                </button>
+                <button type="button" class="btn btn-outline" id="testJudgeBtn">
+                  <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6"/><path d="M10 3v5l-4.5 9A2 2 0 0 0 7.3 20h9.4a2 2 0 0 0 1.8-3L14 8V3"/></svg>
+                  立即测一次判别打分
+                </button>
               </div>
               <div id="testJudgeResult" class="wakeup-preview-box" style="display: none;"></div>
             </div>
@@ -724,12 +825,15 @@
         </div>
       </form>
 
-      <!-- 分区 3：🔒 推送与调试 -->
+      <!-- 分区 3：推送与调试 -->
       <div id="sub-set-push" class="set-subpanel">
         <div class="settings-stack">
           <div class="card">
             <div class="card-header">
-              <h2>🔒 目标私聊推送会话锁定（防多好友私聊劫持）</h2>
+              <h2>
+                <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                目标私聊推送会话锁定（防多好友私聊劫持）
+              </h2>
             </div>
             <div class="proactive-session-box">
               <div class="form-row-2">
@@ -742,13 +846,16 @@
                   <button type="button" class="btn btn-outline btn-sm" id="unpinSessionBtn">🔓 解除锁定</button>
                 </div>
               </div>
-              <div class="modal-hint" id="proactiveSessionHint" style="margin-top: 8px;"></div>
+              <div class="modal-hint" id="proactiveSessionHint" style="margin-top: 10px;"></div>
             </div>
           </div>
 
           <div class="card">
             <div class="card-header">
-              <h2>⚡ 完整人设主动唤醒测试</h2>
+              <h2>
+                <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                完整人设主动唤醒测试
+              </h2>
             </div>
             <div class="memo-add-row">
               <input type="text" id="testWakeupNoteInput" class="form-input" placeholder="可选测试场景备注（如：假装刚上完高数课有点累）..." />
@@ -760,26 +867,38 @@
           <div class="card">
             <div class="card-header">
               <div>
-                <h2>💾 全量数据备份与恢复</h2>
+                <h2>
+                  <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
+                  全量数据备份与恢复
+                </h2>
                 <span class="muted-subtip">打包全部课表、日程、周期任务、备忘、回收站与配置（自动剔除 API Key 密钥）</span>
               </div>
             </div>
             <div class="settings-action-bar">
-              <button type="button" class="btn btn-outline" id="exportFullBackupBtn">📥 导出全量备份 (.json)</button>
-              <button type="button" class="btn btn-primary" id="importFullBackupBtn">📤 从全量备份恢复</button>
+              <button type="button" class="btn btn-outline" id="exportFullBackupBtn">
+                <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+                导出全量备份 (.json)
+              </button>
+              <button type="button" class="btn btn-primary" id="importFullBackupBtn">
+                <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>
+                从全量备份恢复
+              </button>
               <input type="file" id="fullBackupFileInput" accept=".json" style="display: none;" />
             </div>
           </div>
         </div>
       </div>
 
-      <!-- 分区 4：📋 评估日志 -->
+      <!-- 分区 4：评估日志 -->
       <div id="sub-set-logs" class="set-subpanel">
         <div class="card">
           <div class="card-header events-list-header">
             <div>
-              <h2>📋 判断模型与推送评估记录 (<span id="jevLogsCount">0</span>)</h2>
-              <span class="muted-subtip">点击 ☆ 可加入 ⭐ 收藏夹（免疫自动过期与清空）；手动删除/清空先暂存 🗑️ 回收站保留 7 天</span>
+              <h2>
+                <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-9 4 18 3-9h4"/></svg>
+                决策模型与推送评估记录 (<span id="jevLogsCount">0</span>)
+              </h2>
+              <span class="muted-subtip">最多保留最近 100 条（连续同类暂不打扰自动折叠）；点击 ☆ 可加入 ⭐ 收藏夹（永久保留，免疫淘汰与清空）</span>
             </div>
             <div class="logs-toolbar-row">
               <div class="filter-pills" id="jevLogFilterPills">
@@ -788,22 +907,10 @@
                 <button type="button" class="btn btn-xs btn-outline log-filter-btn" data-log-filter="skip">暂不打扰</button>
                 <button type="button" class="btn btn-xs btn-outline log-filter-btn" data-log-filter="test">🧪 手动测试</button>
                 <button type="button" class="btn btn-xs btn-outline log-filter-btn" data-log-filter="starred">⭐ 收藏夹 (<span id="jevLogsStarredCount">0</span>)</button>
-                <button type="button" class="btn btn-xs btn-outline log-filter-btn" data-log-filter="trash">🗑️ 回收站 (<span id="jevLogsTrashCount">0</span>)</button>
               </div>
-              <label class="adv-custom-wrap" for="jevLogRetentionSelect">
-                <span>自动清理</span>
-                <select id="jevLogRetentionSelect" class="form-select" style="width: auto; padding: 4px 8px;">
-                  <option value="3">3 天</option>
-                  <option value="7" selected>7 天</option>
-                  <option value="14">14 天</option>
-                  <option value="30">30 天</option>
-                  <option value="0">关闭（长期保留）</option>
-                </select>
-              </label>
-              <button type="button" class="btn btn-outline btn-xs" id="clearTestLogsBtn" title="仅将未收藏的手动测试记录移入回收站">🧪 清测试</button>
+              <button type="button" class="btn btn-outline btn-xs" id="clearSkipLogsBtn" title="一键清除所有未收藏的「暂不打扰」拦截记录（保留已推送、闹钟与收藏）">🧹 清暂不打扰</button>
+              <button type="button" class="btn btn-outline btn-xs" id="clearTestLogsBtn" title="一键清除所有未收藏的手动测试记录">🧪 清测试</button>
               <button type="button" class="btn btn-danger btn-xs" id="clearAllLogsBtn">🧹 清空日志</button>
-              <button type="button" class="btn btn-outline btn-xs" id="restoreAllLogsBtn" style="display: none;">↩️ 全部恢复</button>
-              <button type="button" class="btn btn-danger btn-xs" id="emptyLogTrashBtn" style="display: none;">🔥 清空回收站</button>
               <button type="button" class="btn btn-outline btn-xs" id="refreshLogsBtn">↻ 刷新</button>
             </div>
           </div>
@@ -829,11 +936,14 @@
     </section>
   </div>
 
-  <!-- 弹窗 0：在今日总览快速记一条日程（告别常驻大表单占屏） -->
+  <!-- 弹窗 0：在今日总览快速记一条日程 -->
   <div class="modal-backdrop" id="quickScheduleModal" style="display: none;">
     <div class="modal-dialog">
       <div class="modal-header">
-        <h3>＋ 记一条当日日程</h3>
+        <h3>
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+          记一条当日日程
+        </h3>
         <button type="button" class="modal-close" data-close="quickScheduleModal">✕</button>
       </div>
       <form id="todayQuickScheduleForm" class="modal-body">
@@ -976,7 +1086,10 @@
   <div class="modal-backdrop" id="importModal" style="display: none;">
     <div class="modal-dialog">
       <div class="modal-header">
-        <h3>📥 一键导入课表 (.ics / .json)</h3>
+        <h3>
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+          一键导入课表 (.ics / .json)
+        </h3>
         <button type="button" class="modal-close" data-close="importModal">✕</button>
       </div>
       <div class="modal-body">
@@ -1003,7 +1116,9 @@
 
         <div class="file-dropzone" id="fileDropzone">
           <div class="dropzone-content">
-            <span class="dropzone-icon">📄</span>
+            <span class="dropzone-icon">
+              <svg class="ui-icon ui-icon-lg" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>
+            </span>
             <p id="selectedFileName">点击选择本地 .ics 或 .json 文件，或拖拽文件至此处</p>
             <button type="button" class="btn btn-secondary btn-sm" id="triggerFileSelectBtn">选择本地文件</button>
           </div>
@@ -1025,7 +1140,10 @@
   <div class="modal-backdrop" id="configModal" style="display: none;">
     <div class="modal-dialog modal-lg">
       <div class="modal-header">
-        <h3>⚙️ 学期与作息时间设置</h3>
+        <h3>
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+          学期与作息时间设置
+        </h3>
         <button type="button" class="modal-close" data-close="configModal">✕</button>
       </div>
       <form id="configForm" class="modal-body">
@@ -1081,7 +1199,10 @@
   <div class="modal-backdrop" id="profilesModal" style="display: none;">
     <div class="modal-dialog modal-lg">
       <div class="modal-header">
-        <h3>🗂️ 多份课表档案管理</h3>
+        <h3>
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          多份课表档案管理
+        </h3>
         <button type="button" class="modal-close" data-close="profilesModal">✕</button>
       </div>
       <div class="modal-body">
@@ -1131,7 +1252,10 @@
   <div class="modal-backdrop" id="exportModal" style="display: none;">
     <div class="modal-dialog">
       <div class="modal-header">
-        <h3>📤 导出课表 (.ics / .json)</h3>
+        <h3>
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>
+          导出课表 (.ics / .json)
+        </h3>
         <button type="button" class="modal-close" data-close="exportModal">✕</button>
       </div>
       <div class="modal-body">
@@ -1181,7 +1305,10 @@
   <div class="modal-backdrop" id="batchCourseRemindModal" style="display: none;">
     <div class="modal-dialog">
       <div class="modal-header">
-        <h3>⏱️ 批量管理全部课程提醒</h3>
+        <h3>
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+          批量管理全部课程提醒
+        </h3>
         <button type="button" class="modal-close" data-close="batchCourseRemindModal">✕</button>
       </div>
       <div class="modal-body">
@@ -1301,7 +1428,10 @@
   <div class="modal-backdrop" id="editEventModal" style="display: none;">
     <div class="modal-dialog">
       <div class="modal-header">
-        <h3>✏️ 编辑单次日程</h3>
+        <h3>
+          <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          编辑单次日程
+        </h3>
         <button type="button" class="modal-close" data-close="editEventModal">✕</button>
       </div>
       <form id="editEventForm" class="modal-body">

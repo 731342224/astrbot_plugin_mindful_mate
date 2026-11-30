@@ -2132,8 +2132,7 @@ class ScheduleManager:
                 f"- 上课/日程期间暂停主动搭话 (pause_jev_during_busy): {cur.get('pause_jev_during_busy')}\n"
                 f"- 潜意识判断模型哨兵 (enable_jev_sentinel): {cur.get('enable_jev_sentinel')}\n"
                 f"- 主动关心冷却小时 (chat_cooldown_hours): {cur.get('chat_cooldown_hours')}\n"
-                f"- 回收站自动清除天数 (trash_retention_days): {cur.get('trash_retention_days', 7)}\n"
-                f"- 评估日志自动清理天数 (jev_log_retention_days, 0=关闭): {cur.get('jev_log_retention_days', 7)}"
+                f"- 回收站自动清除天数 (trash_retention_days): {cur.get('trash_retention_days', 7)}"
             )
 
         bool_keys = {
@@ -2162,8 +2161,6 @@ class ScheduleManager:
                 clean_updates[k] = min(180, _coerce_int(raw_v, int(cur.get(k, 30)), minimum=0))
             elif k == "trash_retention_days":
                 clean_updates[k] = min(90, _coerce_int(raw_v, int(cur.get(k, 7)), minimum=1))
-            elif k == "jev_log_retention_days":
-                clean_updates[k] = min(365, _coerce_int(raw_v, int(cur.get(k, 7)), minimum=0))
             elif k == "chat_cooldown_hours":
                 try:
                     clean_updates[k] = round(max(0.1, min(72.0, float(raw_v))), 2)

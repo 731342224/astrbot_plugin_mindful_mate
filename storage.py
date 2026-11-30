@@ -50,7 +50,6 @@ DEFAULT_RUNTIME_SETTINGS: Dict[str, Any] = {
     "jev_check_interval_min": 45,
     "chat_cooldown_hours": 3.0,
     "trash_retention_days": 7,
-    "jev_log_retention_days": 7,
 }
 
 COURSE_PALETTE = [
@@ -449,8 +448,7 @@ class DailyTask:
 class ScheduleStorage:
     """全局唯一数据持久化中枢：管理四库读写、旧数据无损迁移、运行时配置覆盖与会话/防重状态。"""
 
-    JEV_LOG_TRASH_RETENTION_DAYS = 7
-    JEV_LOG_TRASH_MAX_ITEMS = 300
+    JEV_LOG_MAX_ITEMS = 100
 
     def __init__(self, data_dir: Optional[Path] = None):
         if data_dir is None:
@@ -478,7 +476,6 @@ class ScheduleStorage:
         self.memos_file = self.data_dir / "memos.json"
         self.daily_tasks_file = self.data_dir / "daily_tasks.json"
         self.trash_file = self.data_dir / "trash.json"
-        self.jev_logs_trash_file = self.data_dir / "jev_logs_trash.json"
         self.state_file = self.data_dir / "state.json"
         self.settings_file = self.data_dir / "settings.json"
 
@@ -523,8 +520,6 @@ class ScheduleStorage:
                 self._atomic_write_json(self.daily_tasks_file, [])
             if not self.trash_file.exists():
                 self._atomic_write_json(self.trash_file, [])
-            if not self.jev_logs_trash_file.exists():
-                self._atomic_write_json(self.jev_logs_trash_file, [])
             if not self.state_file.exists():
                 self._atomic_write_json(self.state_file, self._default_state())
             if not self.profiles_file.exists():
@@ -1314,7 +1309,6 @@ class ScheduleStorage:
             "jev_check_interval_min": _coerce_int(_val("jev_check_interval_min"), 45, minimum=1),
             "chat_cooldown_hours": cd_val,
             "trash_retention_days": min(90, _coerce_int(_val("trash_retention_days"), 7, minimum=1)),
-            "jev_log_retention_days": min(365, _coerce_int(_val("jev_log_retention_days"), 7, minimum=0)),
         }
 
     def _purge_legacy_settings_overrides(self) -> None:
@@ -1477,10 +1471,58 @@ class ScheduleStorage:
                 pass
         return 0.0
 
+    @staticmethod
+    def _is_foldable_skip_log(entry: Any) -> bool:
+        """判断一条评估日志是否属于可折叠的普通「暂不打扰」拦截记录。"""
+        if not isinstance(entry, dict):
+            return False
+        if bool(entry.get("should_reach_out")) or bool(entry.get("starred")):
+            return False
+        proto = str(entry.get("protocol", "") or "").strip().lower()
+        hint = str(entry.get("topic_hint", "") or "").strip()
+        if proto == "manual_test" or proto.endswith("_alarm") or proto.endswith("_failed"):
+            return False
+        if "[manual_test]" in hint or "闹钟推送失败" in hint:
+            return False
+        return True
+
+    @classmethod
+    def _jev_log_fold_key(cls, entry: Any) -> str:
+        """生成连续同类暂不打扰的折叠归类键；非可折叠记录返回空串。"""
+        if not cls._is_foldable_skip_log(entry):
+            return ""
+        proto = str(entry.get("protocol", "") or "").strip().lower()
+        cat = str(entry.get("topic_category", "") or "").strip().lower()
+        skip_r = str(entry.get("skip_reason", "") or "").strip().lower()
+        hint = str(entry.get("topic_hint", "") or "").strip().lower()
+        reason = str(entry.get("reason", "") or "").strip().lower()[:40]
+        base = cat or skip_r or hint or reason
+        return f"{proto}|{base}" if base else ""
+
+    @classmethod
+    def _trim_jev_logs_list(
+        cls, logs: List[Any], max_items: int = JEV_LOG_MAX_ITEMS
+    ) -> List[Dict[str, Any]]:
+        """仅保留最近 max_items 条未收藏日志；已收藏日志永久保留、不占配额。"""
+        limit = max(1, int(max_items or cls.JEV_LOG_MAX_ITEMS))
+        kept: List[Dict[str, Any]] = []
+        unstarred_cnt = 0
+        for lg in logs:
+            if not isinstance(lg, dict):
+                continue
+            if bool(lg.get("starred")):
+                kept.append(lg)
+                continue
+            if unstarred_cnt < limit:
+                kept.append(lg)
+                unstarred_cnt += 1
+        return kept
+
     def append_jev_log(
         self, entry: Dict[str, Any], max_items: Optional[int] = None, now_ts: Optional[float] = None
     ) -> Dict[str, Any]:
         cur_ts = float(now_ts if now_ts is not None else time.time())
+        limit = int(max_items) if (max_items is not None and int(max_items) > 0) else self.JEV_LOG_MAX_ITEMS
         with self._lock:
             state = self.load_state()
             item = dict(entry)
@@ -1488,138 +1530,67 @@ class ScheduleStorage:
                 item["id"] = f"log_{_short_uuid()}"
             if not item.get("ts"):
                 item["ts"] = self._resolve_log_ts(item) or cur_ts
-            logs = [item] + list(state.get("jev_logs", []))
-            if max_items is not None and int(max_items) > 0:
-                logs = logs[: int(max_items)]
-            ret_days = min(
-                365,
-                _coerce_int(self.get_runtime_settings().get("jev_log_retention_days"), 7, minimum=0),
-            )
-            if ret_days > 0:
-                cutoff = cur_ts - ret_days * 86400.0
-                filtered = []
-                for lg in logs:
-                    if not isinstance(lg, dict):
-                        continue
-                    lg_ts = self._resolve_log_ts(lg)
-                    if bool(lg.get("starred")) or lg_ts <= 0 or lg_ts >= cutoff:
-                        filtered.append(lg)
-                logs = filtered
+
+            logs = list(state.get("jev_logs", []))
+            fold_key = self._jev_log_fold_key(item)
+            if logs and fold_key and self._jev_log_fold_key(logs[0]) == fold_key:
+                prev = dict(logs[0])
+                merged = dict(prev)
+                for key in (
+                    "time",
+                    "ts",
+                    "probability",
+                    "score",
+                    "reason",
+                    "verdict_explain",
+                    "topic_hint",
+                    "topic_category",
+                    "skip_reason",
+                    "skip_reason_cn",
+                    "status_card",
+                    "protocol",
+                    "mode",
+                ):
+                    if key in item:
+                        merged[key] = item[key]
+                merged["id"] = prev.get("id") or item["id"]
+                merged["first_time"] = str(prev.get("first_time") or prev.get("time") or item.get("time") or "")
+                try:
+                    prev_cnt = max(1, int(prev.get("repeat_count") or 1))
+                except (TypeError, ValueError):
+                    prev_cnt = 1
+                merged["repeat_count"] = prev_cnt + 1
+                merged["starred"] = False
+                logs[0] = merged
+                logs = self._trim_jev_logs_list(logs, max_items=limit)
+                state["jev_logs"] = logs
+                self.save_state(state)
+                return merged
+
+            logs = self._trim_jev_logs_list([item] + logs, max_items=limit)
             state["jev_logs"] = logs
             self.save_state(state)
             return item
 
-    def purge_expired_jev_logs(
-        self, retention_days: Optional[int] = None, now_ts: Optional[float] = None
-    ) -> int:
-        cur_ts = float(now_ts if now_ts is not None else time.time())
+    def trim_jev_logs(self, max_items: Optional[int] = None) -> int:
+        limit = int(max_items) if (max_items is not None and int(max_items) > 0) else self.JEV_LOG_MAX_ITEMS
         with self._lock:
-            if retention_days is None:
-                retention_days = self.get_runtime_settings().get("jev_log_retention_days", 7)
-            days = min(365, _coerce_int(retention_days, 7, minimum=0))
-            if days <= 0:
-                return 0
             state = self.load_state()
             logs = list(state.get("jev_logs", []))
             if not logs:
                 return 0
-            cutoff = cur_ts - days * 86400.0
-            kept: List[Dict[str, Any]] = []
-            purged = 0
-            for lg in logs:
-                if not isinstance(lg, dict):
-                    purged += 1
-                    continue
-                if bool(lg.get("starred")):
-                    kept.append(lg)
-                    continue
-                lg_ts = self._resolve_log_ts(lg)
-                if lg_ts > 0 and lg_ts < cutoff:
-                    purged += 1
-                else:
-                    kept.append(lg)
-            if purged > 0:
-                state["jev_logs"] = kept
+            trimmed = self._trim_jev_logs_list(logs, max_items=limit)
+            removed = len(logs) - len(trimmed)
+            if removed > 0:
+                state["jev_logs"] = trimmed
                 self.save_state(state)
-            return purged
+            return removed
 
-    def load_jev_logs_trash(self) -> List[Dict[str, Any]]:
-        raw = self._read_json(self.jev_logs_trash_file, [])
-        if not isinstance(raw, list):
-            return []
-        return [dict(item) for item in raw if isinstance(item, dict)]
-
-    def save_jev_logs_trash(self, items: List[Dict[str, Any]]) -> None:
-        self._atomic_write_json(self.jev_logs_trash_file, [dict(x) for x in items if isinstance(x, dict)])
-
-    def _push_to_jev_logs_trash(self, entries: List[Dict[str, Any]], now_ts: Optional[float] = None) -> int:
-        if not entries:
-            return 0
-        cur_ts = float(now_ts if now_ts is not None else time.time())
-        del_at = datetime.fromtimestamp(cur_ts).strftime("%Y-%m-%d %H:%M:%S")
-        retention_sec = self.JEV_LOG_TRASH_RETENTION_DAYS * 86400.0
-        stamped: List[Dict[str, Any]] = []
-        for raw in entries:
-            if not isinstance(raw, dict):
-                continue
-            copy_item = dict(raw)
-            if not copy_item.get("id"):
-                copy_item["id"] = f"log_{_short_uuid()}"
-            copy_item["deleted_ts"] = cur_ts
-            copy_item["deleted_at"] = del_at
-            copy_item.pop("remaining_days", None)
-            stamped.append(copy_item)
-        if not stamped:
-            return 0
-        with self._lock:
-            existing = self.load_jev_logs_trash()
-            merged = stamped + existing
-            fresh: List[Dict[str, Any]] = []
-            for item in merged:
-                del_ts = float(item.get("deleted_ts") or 0.0)
-                if del_ts > 0 and (cur_ts - del_ts) > retention_sec:
-                    continue
-                fresh.append(item)
-            self.save_jev_logs_trash(fresh[: self.JEV_LOG_TRASH_MAX_ITEMS])
-            return len(stamped)
-
-    def purge_expired_jev_logs_trash(
-        self, retention_days: int = JEV_LOG_TRASH_RETENTION_DAYS, now_ts: Optional[float] = None
+    def purge_expired_jev_logs(
+        self, retention_days: Optional[int] = None, now_ts: Optional[float] = None
     ) -> int:
-        cur_ts = float(now_ts if now_ts is not None else time.time())
-        retention_sec = max(1, int(retention_days)) * 86400.0
-        with self._lock:
-            items = self.load_jev_logs_trash()
-            if not items:
-                return 0
-            kept: List[Dict[str, Any]] = []
-            purged = 0
-            for item in items:
-                del_ts = float(item.get("deleted_ts") or 0.0)
-                if del_ts > 0 and (cur_ts - del_ts) > retention_sec:
-                    purged += 1
-                else:
-                    kept.append(item)
-            if purged > 0:
-                self.save_jev_logs_trash(kept)
-            return purged
-
-    def list_jev_logs_trash(self, now_ts: Optional[float] = None) -> List[Dict[str, Any]]:
-        cur_ts = float(now_ts if now_ts is not None else time.time())
-        retention_sec = self.JEV_LOG_TRASH_RETENTION_DAYS * 86400.0
-        with self._lock:
-            self.purge_expired_jev_logs_trash(now_ts=cur_ts)
-            items = self.load_jev_logs_trash()
-            out: List[Dict[str, Any]] = []
-            for item in items:
-                copy_item = dict(item)
-                del_ts = float(copy_item.get("deleted_ts") or cur_ts)
-                elapsed = max(0.0, cur_ts - del_ts)
-                rem_sec = max(0.0, retention_sec - elapsed)
-                rem_days = max(1, int((rem_sec + 86399) // 86400))
-                copy_item["remaining_days"] = rem_days
-                out.append(copy_item)
-            return out
+        """兼容保留的清理入口：改为执行最近 100 条滚动裁剪（收藏夹免疫）。"""
+        return self.trim_jev_logs()
 
     def toggle_jev_log_star(
         self, log_id: str = "", index: Optional[int] = None, starred: Optional[bool] = None
@@ -1653,26 +1624,24 @@ class ScheduleStorage:
             self.save_state(state)
             return True, new_val
 
-    def delete_jev_log(self, log_id: str = "", index: Optional[int] = None, soft: bool = True) -> bool:
+    def delete_jev_log(self, log_id: str = "", index: Optional[int] = None) -> bool:
         key = str(log_id or "").strip()
         with self._lock:
             state = self.load_state()
             logs = list(state.get("jev_logs", []))
             if not logs:
                 return False
-            removed_entry: Optional[Dict[str, Any]] = None
             if key:
+                removed = False
                 new_logs: List[Dict[str, Any]] = []
                 for lg in logs:
-                    if removed_entry is None and isinstance(lg, dict) and str(lg.get("id", "")) == key:
-                        removed_entry = dict(lg)
+                    if not removed and isinstance(lg, dict) and str(lg.get("id", "")) == key:
+                        removed = True
                     else:
                         new_logs.append(lg)
-                if removed_entry is not None:
+                if removed:
                     state["jev_logs"] = new_logs
                     self.save_state(state)
-                    if soft:
-                        self._push_to_jev_logs_trash([removed_entry])
                     return True
             if index is not None:
                 try:
@@ -1680,22 +1649,20 @@ class ScheduleStorage:
                 except (TypeError, ValueError):
                     return False
                 if 0 <= idx < len(logs):
-                    removed_raw = logs.pop(idx)
+                    logs.pop(idx)
                     state["jev_logs"] = logs
                     self.save_state(state)
-                    if soft and isinstance(removed_raw, dict):
-                        self._push_to_jev_logs_trash([removed_raw])
                     return True
             return False
 
-    def clear_jev_logs(self, tests_only: bool = False, soft: bool = True) -> int:
+    def clear_jev_logs(self, tests_only: bool = False, skips_only: bool = False) -> int:
         with self._lock:
             state = self.load_state()
             logs = list(state.get("jev_logs", []))
             if not logs:
                 return 0
             kept: List[Dict[str, Any]] = []
-            removed_items: List[Dict[str, Any]] = []
+            removed_cnt = 0
             for lg in logs:
                 if not isinstance(lg, dict):
                     continue
@@ -1708,114 +1675,27 @@ class ScheduleStorage:
                         or "[manual_test]" in str(lg.get("topic_hint", ""))
                     )
                     if is_test:
-                        removed_items.append(dict(lg))
+                        removed_cnt += 1
+                    else:
+                        kept.append(lg)
+                elif skips_only:
+                    proto = str(lg.get("protocol", "") or "")
+                    hint = str(lg.get("topic_hint", "") or "")
+                    is_failed_alarm = proto.endswith("_failed") or "闹钟推送失败" in hint
+                    if not bool(lg.get("should_reach_out")) and not is_failed_alarm:
+                        removed_cnt += 1
                     else:
                         kept.append(lg)
                 else:
-                    removed_items.append(dict(lg))
-            if not removed_items:
+                    removed_cnt += 1
+            if removed_cnt <= 0:
                 return 0
             state["jev_logs"] = kept
             self.save_state(state)
-            if soft:
-                self._push_to_jev_logs_trash(removed_items)
-            return len(removed_items)
-
-    def restore_jev_log_from_trash(self, log_id: str = "", index: Optional[int] = None) -> bool:
-        key = str(log_id or "").strip()
-        with self._lock:
-            items = self.load_jev_logs_trash()
-            if not items:
-                return False
-            target_idx = -1
-            if key:
-                for i, item in enumerate(items):
-                    if str(item.get("id", "")) == key:
-                        target_idx = i
-                        break
-            if target_idx < 0 and index is not None:
-                try:
-                    idx = int(index)
-                except (TypeError, ValueError):
-                    return False
-                if 0 <= idx < len(items):
-                    target_idx = idx
-            if target_idx < 0:
-                return False
-            restored = dict(items.pop(target_idx))
-            for meta_key in ("deleted_ts", "deleted_at", "remaining_days"):
-                restored.pop(meta_key, None)
-            state = self.load_state()
-            logs = list(state.get("jev_logs", []))
-            r_id = str(restored.get("id", "")).strip()
-            existing_ids = {str(lg.get("id", "")) for lg in logs if isinstance(lg, dict) and lg.get("id")}
-            if not r_id or r_id not in existing_ids:
-                logs.append(restored)
-                logs.sort(key=lambda x: self._resolve_log_ts(x) if isinstance(x, dict) else 0.0, reverse=True)
-                state["jev_logs"] = logs
-                self.save_state(state)
-            self.save_jev_logs_trash(items)
-            return True
-
-    def restore_all_jev_logs_from_trash(self) -> int:
-        with self._lock:
-            items = self.load_jev_logs_trash()
-            if not items:
-                return 0
-            state = self.load_state()
-            logs = list(state.get("jev_logs", []))
-            existing_ids = {str(lg.get("id", "")) for lg in logs if isinstance(lg, dict) and lg.get("id")}
-            restored_cnt = 0
-            for raw in items:
-                restored = dict(raw)
-                for meta_key in ("deleted_ts", "deleted_at", "remaining_days"):
-                    restored.pop(meta_key, None)
-                r_id = str(restored.get("id", "")).strip()
-                if r_id and r_id in existing_ids:
-                    continue
-                if r_id:
-                    existing_ids.add(r_id)
-                logs.append(restored)
-                restored_cnt += 1
-            logs.sort(key=lambda x: self._resolve_log_ts(x) if isinstance(x, dict) else 0.0, reverse=True)
-            state["jev_logs"] = logs
-            self.save_state(state)
-            self.save_jev_logs_trash([])
-            return restored_cnt
-
-    def delete_jev_log_from_trash(self, log_id: str = "", index: Optional[int] = None) -> bool:
-        key = str(log_id or "").strip()
-        with self._lock:
-            items = self.load_jev_logs_trash()
-            if not items:
-                return False
-            if key:
-                new_items = [it for it in items if str(it.get("id", "")) != key]
-                if len(new_items) != len(items):
-                    self.save_jev_logs_trash(new_items)
-                    return True
-            if index is not None:
-                try:
-                    idx = int(index)
-                except (TypeError, ValueError):
-                    return False
-                if 0 <= idx < len(items):
-                    items.pop(idx)
-                    self.save_jev_logs_trash(items)
-                    return True
-            return False
-
-    def empty_jev_logs_trash(self) -> int:
-        with self._lock:
-            items = self.load_jev_logs_trash()
-            cnt = len(items)
-            if cnt > 0:
-                self.save_jev_logs_trash([])
-            return cnt
+            return removed_cnt
 
     def get_session_state(self) -> Dict[str, Any]:
-        self.purge_expired_jev_logs()
-        trash_items = self.list_jev_logs_trash()
+        self.trim_jev_logs()
         state = self.load_state()
         pinned = str(state.get("pinned_umo", "")).strip()
         active = str(state.get("active_umo", "")).strip()
@@ -1828,7 +1708,6 @@ class ScheduleStorage:
             "last_jev_check_ts": float(state.get("last_jev_check_ts", 0.0) or 0.0),
             "sessions": state.get("sessions", {}),
             "jev_logs": state.get("jev_logs", []),
-            "jev_logs_trash": trash_items,
         }
 
     def set_active_umo(self, umo: str) -> None:

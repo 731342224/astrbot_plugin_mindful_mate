@@ -6,7 +6,7 @@
  */
 
 const PALETTE = [
-  "#4F46E5",
+  "#5B5BD6",
   "#0EA5E9",
   "#10B981",
   "#F59E0B",
@@ -17,6 +17,23 @@ const PALETTE = [
   "#F97316",
   "#3B82F6",
 ];
+
+function hexToRgbTriplet(hex) {
+  const clean = String(hex || "").trim().replace(/^#/, "");
+  if (/^[0-9a-fA-F]{3}$/.test(clean)) {
+    const r = parseInt(clean[0] + clean[0], 16);
+    const g = parseInt(clean[1] + clean[1], 16);
+    const b = parseInt(clean[2] + clean[2], 16);
+    return `${r}, ${g}, ${b}`;
+  }
+  if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    return `${r}, ${g}, ${b}`;
+  }
+  return "91, 91, 214";
+}
 
 const WEEKDAY_NAMES = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 
@@ -66,7 +83,6 @@ const state = {
   logPageSize: 10,
   expandedLogKeys: new Set(),
   clearLogsConfirmTimer: null,
-  emptyLogTrashConfirmTimer: null,
   availableProviders: [],
   settings: {
     enable_proactive_reminder: false,
@@ -91,11 +107,10 @@ const state = {
     jev_check_interval_min: 45,
     chat_cooldown_hours: 3.0,
     trash_retention_days: 7,
-    jev_log_retention_days: 7,
   },
   clearJevKeyPending: false,
   settingsBaseline: null,
-  sessionState: { active_umo: "", pinned_umo: "", target_umo: "", sessions: {}, jev_logs: [], jev_logs_trash: [] },
+  sessionState: { active_umo: "", pinned_umo: "", target_umo: "", sessions: {}, jev_logs: [] },
   proactiveRunning: false,
   jevMode: { mode: "unconfigured", label: "检测中..." },
   advanceSync: null,
@@ -445,19 +460,24 @@ function renderTopbar() {
   syncModPill("evtScheduleRemindToggle", state.settings?.enable_schedule_reminders !== false);
   syncModPill("evtDailyRemindToggle", state.settings?.enable_daily_task_reminders !== false);
 
-  // 同步顶部主动陪伴快捷开关与判断模型状态徽章
+  // 同步顶部主动陪伴快捷开关与决策模型状态徽章
   const topReminderToggle = document.getElementById("topReminderToggle");
   const topReminderLabel = document.getElementById("topReminderLabel");
   const isRemindOn = Boolean(state.settings?.enable_proactive_reminder || state.proactiveRunning);
   if (topReminderToggle) {
     topReminderToggle.checked = isRemindOn;
+    const togglePill = topReminderToggle.closest(".reminder-quick-toggle");
+    if (togglePill) {
+      togglePill.classList.remove("is-running", "is-on", "is-off");
+      togglePill.classList.add(state.proactiveRunning ? "is-running" : isRemindOn ? "is-on" : "is-off");
+    }
   }
   if (topReminderLabel) {
     topReminderLabel.textContent = state.proactiveRunning
-      ? "🔔 陪伴：运行"
+      ? "陪伴运行中"
       : isRemindOn
-      ? "🔔 陪伴：启用"
-      : "🔕 陪伴：关";
+      ? "陪伴已启用"
+      : "陪伴已关闭";
   }
 
   const judgeBadge = document.getElementById("topJudgeBadgeBtn");
@@ -467,10 +487,10 @@ function renderTopbar() {
     if (jm.configured) {
       judgeBadge.classList.add("is-ready");
       const shortModel = String(jm.model || jm.protocol || "已就绪").split("/").pop();
-      judgeBadge.textContent = `🧠 ${shortModel}`;
+      judgeBadge.textContent = `${shortModel}`;
     } else {
       judgeBadge.classList.add("is-warn");
-      judgeBadge.textContent = "⚠️ 未配决策模型";
+      judgeBadge.textContent = "未配决策模型";
     }
   }
 
@@ -497,6 +517,7 @@ function renderWeekDatesHeader() {
   const startMonday = parseDateYMD(state.config.start_date);
   const weekOffsetDays = (state.selectedWeek - 1) * 7;
   const todayStr = formatDateYMD(new Date());
+  let todayDayIndex = 0;
 
   for (let day = 1; day <= 7; day++) {
     const cellDate = new Date(startMonday);
@@ -508,8 +529,11 @@ function renderWeekDatesHeader() {
     if (dateSpan) {
       dateSpan.textContent = `${m}/${d}`;
     }
+    const cellYmd = formatDateYMD(cellDate);
+    if (cellYmd === todayStr) {
+      todayDayIndex = day;
+    }
     if (thEl) {
-      const cellYmd = formatDateYMD(cellDate);
       if (cellYmd === todayStr) {
         thEl.classList.add("today-col");
       } else {
@@ -517,10 +541,11 @@ function renderWeekDatesHeader() {
       }
     }
   }
+  return todayDayIndex;
 }
 
 function renderScheduleGrid() {
-  renderWeekDatesHeader();
+  const todayDayIndex = renderWeekDatesHeader();
 
   const tbody = document.getElementById("scheduleGridBody");
   tbody.innerHTML = "";
@@ -600,13 +625,13 @@ function renderScheduleGrid() {
       }
 
       const td = document.createElement("td");
-      td.className = "grid-slot-cell";
+      td.className = day === todayDayIndex ? "grid-slot-cell is-today-col" : "grid-slot-cell";
       const slotData = slotCoursesMap[key];
 
       if (slotData && slotData.courses.length > 0) {
         if (slotData.span > 1) {
           td.rowSpan = slotData.span;
-          td.style.height = `${slotData.span * 64}px`;
+          td.style.height = `${slotData.span * 66}px`;
         }
 
         const totalInSlot = slotData.courses.length;
@@ -635,7 +660,9 @@ function renderScheduleGrid() {
           );
 
           const card = document.createElement("div");
-          card.style.backgroundColor = course.color || "#4F46E5";
+          const courseColor = course.color || "#5B5BD6";
+          card.style.setProperty("--course-accent", courseColor);
+          card.style.setProperty("--course-rgb", hexToRgbTriplet(courseColor));
 
           if (isPrimary) {
             card.className = `course-card primary-card ${
@@ -659,10 +686,14 @@ function renderScheduleGrid() {
                 : `<span class="course-remind-corner" title="${advLabel}提醒">🔔</span>`;
 
             card.innerHTML = `
-              ${remindCornerHtml}
-              ${switchPillHtml}
               <div>
-                <div class="course-card-title">${escapeHtml(course.name)}</div>
+                <div class="course-card-head">
+                  <div class="course-card-title">${escapeHtml(course.name)}</div>
+                  <div class="course-card-icons">
+                    ${remindCornerHtml}
+                    ${switchPillHtml}
+                  </div>
+                </div>
                 <div class="course-card-meta">
                   ${locHtml}
                   ${teacherHtml}
@@ -1447,7 +1478,7 @@ function renderEventsList() {
   const container = document.getElementById("eventsListContainer");
   const counterEl = document.getElementById("eventsCounter");
   const pendingCount = state.events.filter((e) => e.type !== "cancel_course" && !e.done).length;
-  counterEl.textContent = String(pendingCount || state.events.length);
+  counterEl.textContent = String(pendingCount);
 
   const todayStr = formatDateYMD(new Date());
   const filtered = state.events.filter((e) => {
@@ -2395,11 +2426,9 @@ function bindUIEvents() {
   document.getElementById("jevLogsPrevBtn")?.addEventListener("click", () => jumpLogPage(() => Math.max(1, state.logPage - 1)));
   document.getElementById("jevLogsNextBtn")?.addEventListener("click", () => jumpLogPage(() => state.logPage + 1));
   document.getElementById("jevLogsLastBtn")?.addEventListener("click", () => jumpLogPage(() => 999999));
-  document.getElementById("jevLogRetentionSelect")?.addEventListener("change", handleLogRetentionChange);
+  document.getElementById("clearSkipLogsBtn")?.addEventListener("click", handleClearSkipLogs);
   document.getElementById("clearTestLogsBtn")?.addEventListener("click", handleClearTestLogs);
   document.getElementById("clearAllLogsBtn")?.addEventListener("click", handleClearAllLogs);
-  document.getElementById("restoreAllLogsBtn")?.addEventListener("click", handleRestoreAllLogs);
-  document.getElementById("emptyLogTrashBtn")?.addEventListener("click", handleEmptyLogTrash);
 
   document.getElementById("rescanJudgeBtn")?.addEventListener("click", handleRescanJudgeSources);
   document.getElementById("clearJevKeyBtn")?.addEventListener("click", handleClearJevKey);
@@ -3013,6 +3042,7 @@ function renderTodayView() {
   }
 
   if (!items.length) {
+    timelineEl.classList.remove("timeline-track-list");
     timelineEl.innerHTML = `<div class="empty-state">${
       completedItems.length
         ? "今日待办日程与课程已全部完成，可在下方展开「今日已完成清单」查看！"
@@ -3022,6 +3052,7 @@ function renderTodayView() {
     return;
   }
 
+  timelineEl.classList.add("timeline-track-list");
   timelineEl.innerHTML = "";
   for (const item of items) {
     const isCourse = item.kind === "course";
@@ -3045,7 +3076,17 @@ function renderTodayView() {
     const noteTxt = item.note ? `💬 ${escapeHtml(item.note)}` : "";
 
     const row = document.createElement("div");
-    row.className = `timeline-row ${item.status === "ongoing" ? "is-ongoing" : ""} ${
+    const kindCls = isCourse ? "is-kind-course" : isDaily ? "is-kind-daily" : "is-kind-schedule";
+    const itemAccent =
+      isDone || isCancelled
+        ? "#94a3b8"
+        : isCourse
+        ? item.color || "#5b5bd6"
+        : isDaily
+        ? "#10b981"
+        : "#5b5bd6";
+    row.style.setProperty("--item-accent", itemAccent);
+    row.className = `timeline-row ${kindCls} ${item.status === "ongoing" ? "is-ongoing" : ""} ${
       isDone || isCancelled ? "is-muted-done" : ""
     }`;
 
@@ -3087,6 +3128,7 @@ function renderTodayView() {
       : "";
 
     row.innerHTML = `
+      <span class="timeline-node" aria-hidden="true"></span>
       <div class="timeline-left">
         <div class="timeline-clock">
           <span>${escapeHtml(timeMain)}</span>
@@ -3810,12 +3852,6 @@ function renderJevLogs() {
   const logsEl = document.getElementById("jevLogsContainer");
   const countEl = document.getElementById("jevLogsCount");
   const starredCountEl = document.getElementById("jevLogsStarredCount");
-  const trashCountEl = document.getElementById("jevLogsTrashCount");
-  const retSel = document.getElementById("jevLogRetentionSelect");
-  const clearTestBtn = document.getElementById("clearTestLogsBtn");
-  const clearAllBtn = document.getElementById("clearAllLogsBtn");
-  const restoreAllBtn = document.getElementById("restoreAllLogsBtn");
-  const emptyTrashBtn = document.getElementById("emptyLogTrashBtn");
   const pagEl = document.getElementById("jevLogsPagination");
   const pageInfoEl = document.getElementById("jevLogsPageInfo");
   const pageSizeSel = document.getElementById("jevLogPageSizeSelect");
@@ -3824,47 +3860,32 @@ function renderJevLogs() {
   const nextBtn = document.getElementById("jevLogsNextBtn");
   const lastBtn = document.getElementById("jevLogsLastBtn");
   const allLogs = Array.isArray(state.sessionState?.jev_logs) ? state.sessionState.jev_logs : [];
-  const trashLogs = Array.isArray(state.sessionState?.jev_logs_trash) ? state.sessionState.jev_logs_trash : [];
   const starredLogsCount = allLogs.filter((lg) => Boolean(lg?.starred)).length;
 
   if (countEl) countEl.textContent = String(allLogs.length);
   if (starredCountEl) starredCountEl.textContent = String(starredLogsCount);
-  if (trashCountEl) trashCountEl.textContent = String(trashLogs.length);
-  if (retSel && state.settings && state.settings.jev_log_retention_days !== undefined) {
-    const val = String(state.settings.jev_log_retention_days);
-    if (Array.from(retSel.options).some((o) => o.value === val)) {
-      retSel.value = val;
-    }
+  if (state.logFilter === "trash") {
+    state.logFilter = "all";
   }
-  const isTrashView = state.logFilter === "trash";
-  if (clearTestBtn) clearTestBtn.style.display = isTrashView ? "none" : "";
-  if (clearAllBtn) clearAllBtn.style.display = isTrashView ? "none" : "";
-  if (restoreAllBtn) restoreAllBtn.style.display = isTrashView ? "" : "none";
-  if (emptyTrashBtn) emptyTrashBtn.style.display = isTrashView ? "" : "none";
   if (!logsEl) return;
 
   const isTestEntry = (lg) =>
     lg?.protocol === "manual_test" || String(lg?.topic_hint || "").includes("[manual_test]");
 
-  const sourceList = isTrashView ? trashLogs : allLogs;
-  const indexed = sourceList.map((log, origIndex) => ({ log, origIndex }));
-  const filtered = isTrashView
-    ? indexed
-    : indexed.filter(({ log }) => {
-        if (state.logFilter === "sent") return Boolean(log?.should_reach_out);
-        if (state.logFilter === "skip") return !log?.should_reach_out;
-        if (state.logFilter === "test") return isTestEntry(log);
-        if (state.logFilter === "starred") return Boolean(log?.starred);
-        return true;
-      });
+  const indexed = allLogs.map((log, origIndex) => ({ log, origIndex }));
+  const filtered = indexed.filter(({ log }) => {
+    if (state.logFilter === "sent") return Boolean(log?.should_reach_out);
+    if (state.logFilter === "skip") return !log?.should_reach_out;
+    if (state.logFilter === "test") return isTestEntry(log);
+    if (state.logFilter === "starred") return Boolean(log?.starred);
+    return true;
+  });
 
   if (!filtered.length) {
     if (pagEl) pagEl.style.display = "none";
-    let emptyMsg = "暂无判断模型评估日志。开启主动引擎或点击“立即测一次判别打分”即可查看。";
-    if (isTrashView) {
-      emptyMsg = "日志回收站为空。手动删除或清空的评估日志会在此保留 7 天。";
-    } else if (state.logFilter === "starred") {
-      emptyMsg = "暂无收藏日志，点击任意日志右侧 ☆ 即可加入收藏夹并免疫自动清理。";
+    let emptyMsg = "暂无决策模型评估日志。开启主动引擎或点击“立即测一次判别打分”即可查看。";
+    if (state.logFilter === "starred") {
+      emptyMsg = "暂无收藏日志，点击任意日志右侧 ☆ 即可加入收藏夹（永久保留，免疫 100 条淘汰与清空）。";
     } else if (allLogs.length) {
       emptyMsg = "当前筛选条件下暂无评估记录。";
     }
@@ -3896,6 +3917,7 @@ function renderJevLogs() {
     const proto = String(log.protocol || "");
     const isAlarm = proto.endsWith("_alarm");
     let probStr = "";
+    let probMeterHtml = "";
     if (typeof log.probability === "number") {
       const pTwo = log.probability.toFixed(2);
       const pFmt =
@@ -3903,9 +3925,26 @@ function renderJevLogs() {
           ? String(Number(log.probability.toFixed(4)))
           : pTwo;
       probStr = ` · 概率 ${pFmt}`;
+      const probPct = Math.max(0, Math.min(100, log.probability * 100));
+      const threshPct = Math.max(0, Math.min(100, thresholdNum * 100));
+      const isPass = log.probability >= thresholdNum;
+      probMeterHtml = `<span class="log-prob-meter" title="触发概率 ${pFmt} / 阈值 ${thresholdTwo}">
+        <span class="log-prob-track">
+          <span class="log-prob-fill ${isPass ? "is-pass" : "is-below"}" style="width: ${probPct.toFixed(1)}%;"></span>
+          <span class="log-prob-threshold" style="left: ${threshPct.toFixed(1)}%;"></span>
+        </span>
+        <span class="log-prob-text">${escapeHtml(pFmt)} / ${escapeHtml(thresholdTwo)}</span>
+      </span>`;
     }
     const protoStr = proto ? ` · ${proto}` : "";
     const tagClass = isTest ? "test-tag" : isAlarm ? "alarm-tag" : log.should_reach_out ? "custom" : "";
+    const statusBorderClass = isTest
+      ? "log-status-test"
+      : isAlarm
+      ? "log-status-alarm"
+      : log.should_reach_out
+      ? "log-status-sent"
+      : "log-status-skip";
     const tagText = isTest
       ? "🧪 手动测试"
       : isAlarm
@@ -3913,6 +3952,20 @@ function renderJevLogs() {
       : log.should_reach_out
       ? "✅ 放行搭话"
       : "⏸️ 暂不打扰";
+    const repeatCount = Number(log.repeat_count || 1);
+    const firstTime = String(log.first_time || "").trim();
+    const curTime = String(log.time || "").trim();
+    let timeDisplay = curTime;
+    if (repeatCount > 1 && firstTime && curTime && firstTime !== curTime) {
+      const sameDay = firstTime.slice(0, 10) === curTime.slice(0, 10);
+      timeDisplay = sameDay ? `${firstTime.slice(0, 16)} ~ ${curTime.slice(11, 16)}` : `${firstTime.slice(0, 16)} ~ ${curTime.slice(0, 16)}`;
+    }
+    const repeatBadgeHtml =
+      repeatCount > 1
+        ? `<span class="log-repeat-badge" title="连续 ${repeatCount} 次同类暂不打扰已自动折叠（${escapeHtml(
+            firstTime || curTime
+          )} ~ ${escapeHtml(curTime)}）">×${repeatCount} 连续拦截</span>`
+        : "";
     const fullText = String(log.sent_full || log.sent_preview || "").trim();
     const previewHtml = fullText
       ? `<div class="event-meta-line"><span>📨 ${escapeHtml(String(log.sent_preview || fullText).slice(0, 140))}${
@@ -3948,7 +4001,7 @@ function renderJevLogs() {
           ${
             contextSnap
               ? `<div class="log-detail-section">
-                   <div class="log-detail-label">📋 ${log.status_card ? "当时喂给判断模型的完整上下文快照" : "闹钟/测试触发依据"}</div>
+                   <div class="log-detail-label">📋 ${log.status_card ? "当时喂给决策模型的完整上下文快照" : "闹钟/测试触发依据"}</div>
                    <pre class="log-detail-pre">${escapeHtml(contextSnap)}</pre>
                  </div>`
               : ""
@@ -3957,33 +4010,25 @@ function renderJevLogs() {
       : "";
 
     const isStarred = Boolean(log.starred);
-    const trashRemainBadge = isTrashView
-      ? `<span class="log-trash-badge" title="删除时间：${escapeHtml(log.deleted_at || "")}">🗑️ 剩余 ${Number(
-          log.remaining_days ?? 7
-        )} 天</span>`
-      : "";
-    const actionsHtml = isTrashView
-      ? `<button type="button" class="btn btn-outline btn-xs log-expand-btn">${isExpanded ? "▾ 收起" : "▸ 详情"}</button>
-         <button type="button" class="btn btn-outline btn-xs log-restore-btn" title="恢复到评估日志">↩️ 恢复</button>
-         <button type="button" class="btn btn-ghost btn-xs log-purge-btn" title="从回收站彻底删除">彻底删</button>`
-      : `<button type="button" class="btn btn-ghost btn-xs log-star-btn ${isStarred ? "is-starred" : ""}" title="${
-          isStarred ? "取消收藏（恢复参与自动清理）" : "加入收藏夹（免疫自动过期与清空）"
-        }">${isStarred ? "⭐" : "☆"}</button>
-         <button type="button" class="btn btn-outline btn-xs log-expand-btn">${isExpanded ? "▾ 收起" : "▸ 详情"}</button>
-         <button type="button" class="btn btn-ghost btn-xs log-del-btn" title="移入日志回收站">×</button>`;
+    const actionsHtml = `<button type="button" class="btn btn-ghost btn-xs log-star-btn ${isStarred ? "is-starred" : ""}" title="${
+      isStarred ? "取消收藏（参与最近 100 条滚动淘汰）" : "加入收藏夹（永久保留，免疫 100 条淘汰与清空）"
+    }">${isStarred ? "⭐" : "☆"}</button>
+       <button type="button" class="btn btn-outline btn-xs log-expand-btn">${isExpanded ? "▾ 收起" : "▸ 详情"}</button>
+       <button type="button" class="btn btn-ghost btn-xs log-del-btn" title="删除该条评估日志">×</button>`;
 
     const row = document.createElement("div");
-    row.className = `event-row log-card-clickable ${!isTrashView && isStarred ? "log-card-starred" : ""}`;
+    row.className = `event-row log-card-clickable ${statusBorderClass} ${isStarred ? "log-card-starred" : ""}`;
     row.innerHTML = `
       <div class="log-card-top">
         <div class="event-info-main">
           <div class="event-title-line">
             <span class="event-type-tag ${tagClass}">${tagText}</span>
             <span class="event-title-text">${escapeHtml(log.topic_hint || log.reason || "评估完成")}</span>
-            ${trashRemainBadge}
+            ${repeatBadgeHtml}
+            ${probMeterHtml}
           </div>
           <div class="event-meta-line">
-            <span>🕒 ${escapeHtml(log.time || "")}${escapeHtml(probStr)}${escapeHtml(protoStr)}</span>
+            <span>🕒 ${escapeHtml(timeDisplay)}${escapeHtml(probStr)}${escapeHtml(protoStr)}</span>
             ${log.reason ? `<span>📊 ${escapeHtml(log.reason)}</span>` : ""}
           </div>
           ${explainHtml}
@@ -4006,8 +4051,6 @@ function renderJevLogs() {
     row.querySelector(".log-card-top").addEventListener("click", (ev) => {
       if (
         ev.target.closest(".log-star-btn") ||
-        ev.target.closest(".log-restore-btn") ||
-        ev.target.closest(".log-purge-btn") ||
         ev.target.closest(".log-del-btn") ||
         ev.target.closest(".log-expand-btn")
       ) {
@@ -4019,44 +4062,15 @@ function renderJevLogs() {
       ev.stopPropagation();
       toggleExpand();
     });
-    if (isTrashView) {
-      row.querySelector(".log-restore-btn")?.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        handleRestoreJevLog(log.id || "", origIndex);
-      });
-      row.querySelector(".log-purge-btn")?.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        handlePurgeTrashLog(log.id || "", origIndex);
-      });
-    } else {
-      row.querySelector(".log-star-btn")?.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        handleToggleStarLog(log.id || "", origIndex, !isStarred);
-      });
-      row.querySelector(".log-del-btn")?.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        handleDeleteJevLog(log.id || "", origIndex);
-      });
-    }
-    logsEl.appendChild(row);
-  }
-}
-
-async function handleLogRetentionChange(e) {
-  const days = parseInt(e.target.value || "7", 10);
-  const safeDays = isNaN(days) ? 7 : days;
-  try {
-    const res = await callBridgeApi("proactive/settings", "POST", {
-      action: "set_log_retention",
-      days: safeDays,
+    row.querySelector(".log-star-btn")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      handleToggleStarLog(log.id || "", origIndex, !isStarred);
     });
-    const data = res?.data || res;
-    if (data.settings) state.settings = { ...state.settings, ...data.settings };
-    if (data.session_state) state.sessionState = data.session_state;
-    renderJevLogs();
-    showToast(data.message || "日志清理策略已更新", "success");
-  } catch (err) {
-    showToast(`更新日志清理策略失败: ${err.message || err}`, "error");
+    row.querySelector(".log-del-btn")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      handleDeleteJevLog(log.id || "", origIndex);
+    });
+    logsEl.appendChild(row);
   }
 }
 
@@ -4070,7 +4084,7 @@ async function handleDeleteJevLog(logId, index) {
     const data = res?.data || res;
     if (data.session_state) state.sessionState = data.session_state;
     renderJevLogs();
-    showToast(data.message || "已移入日志回收站（保留 7 天）", "success");
+    showToast(data.message || "已删除该条评估日志", "success");
   } catch (err) {
     showToast(`删除日志失败: ${err.message || err}`, "error");
   }
@@ -4093,78 +4107,15 @@ async function handleToggleStarLog(logId, index, starred) {
   }
 }
 
-async function handleRestoreJevLog(logId, index) {
+async function handleClearSkipLogs() {
   try {
-    const res = await callBridgeApi("proactive/settings", "POST", {
-      action: "restore_log",
-      id: logId,
-      index,
-    });
+    const res = await callBridgeApi("proactive/settings", "POST", { action: "clear_skip_logs" });
     const data = res?.data || res;
     if (data.session_state) state.sessionState = data.session_state;
     renderJevLogs();
-    showToast(data.message || "已恢复该条评估日志", "success");
+    showToast(data.message || "已清除未收藏「暂不打扰」日志", "success");
   } catch (err) {
-    showToast(`恢复失败: ${err.message || err}`, "error");
-  }
-}
-
-async function handleRestoreAllLogs() {
-  const trashLogs = Array.isArray(state.sessionState?.jev_logs_trash) ? state.sessionState.jev_logs_trash : [];
-  if (!trashLogs.length) return showToast("日志回收站当前为空", "info");
-  try {
-    const res = await callBridgeApi("proactive/settings", "POST", { action: "restore_all_logs" });
-    const data = res?.data || res;
-    if (data.session_state) state.sessionState = data.session_state;
-    renderJevLogs();
-    showToast(data.message || "已全部恢复评估日志", "success");
-  } catch (err) {
-    showToast(`全部恢复失败: ${err.message || err}`, "error");
-  }
-}
-
-async function handlePurgeTrashLog(logId, index) {
-  try {
-    const res = await callBridgeApi("proactive/settings", "POST", {
-      action: "purge_log_trash_item",
-      id: logId,
-      index,
-    });
-    const data = res?.data || res;
-    if (data.session_state) state.sessionState = data.session_state;
-    renderJevLogs();
-    showToast("已从回收站彻底删除", "success");
-  } catch (err) {
-    showToast(`彻底删除失败: ${err.message || err}`, "error");
-  }
-}
-
-async function handleEmptyLogTrash() {
-  const btn = document.getElementById("emptyLogTrashBtn");
-  if (!btn) return;
-  const trashLogs = Array.isArray(state.sessionState?.jev_logs_trash) ? state.sessionState.jev_logs_trash : [];
-  if (!trashLogs.length) return showToast("日志回收站当前为空", "info");
-  if (btn.dataset.confirming !== "1") {
-    btn.dataset.confirming = "1";
-    btn.textContent = "⚠️ 再点确认彻底清空";
-    clearTimeout(state.emptyLogTrashConfirmTimer);
-    state.emptyLogTrashConfirmTimer = setTimeout(() => {
-      btn.dataset.confirming = "0";
-      btn.textContent = "🔥 清空回收站";
-    }, 3000);
-    return;
-  }
-  btn.dataset.confirming = "0";
-  btn.textContent = "🔥 清空回收站";
-  clearTimeout(state.emptyLogTrashConfirmTimer);
-  try {
-    const res = await callBridgeApi("proactive/settings", "POST", { action: "empty_log_trash" });
-    const data = res?.data || res;
-    if (data.session_state) state.sessionState = data.session_state;
-    renderJevLogs();
-    showToast(data.message || "已彻底清空日志回收站", "success");
-  } catch (err) {
-    showToast(`清空回收站失败: ${err.message || err}`, "error");
+    showToast(`清理失败: ${err.message || err}`, "error");
   }
 }
 
@@ -4205,7 +4156,7 @@ async function handleClearAllLogs() {
     const data = res?.data || res;
     if (data.session_state) state.sessionState = data.session_state;
     renderJevLogs();
-    showToast(data.message || "已将未收藏日志移入回收站", "success");
+    showToast(data.message || "已清空未收藏评估日志", "success");
   } catch (err) {
     showToast(`清空日志失败: ${err.message || err}`, "error");
   }

@@ -32,7 +32,7 @@ BANNER_PREFIX = "[实时状态看板 |"
     PLUGIN_NAME,
     "夜玄",
     "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生决策模型主动陪伴管家",
-    "2.8.0",
+    "2.8.2",
     "https://github.com/731342224/astrbot_plugin_schedule",
 )
 class SchedulePlugin(Star):
@@ -53,7 +53,7 @@ class SchedulePlugin(Star):
 
         self._register_web_apis()
         logger.info(
-            f"[{PLUGIN_NAME}] v2.8.0 已初始化 | 数据目录: {self.storage.data_dir} | "
+            f"[{PLUGIN_NAME}] v2.8.2 已初始化 | 数据目录: {self.storage.data_dir} | "
             f"主动引擎: {'启用' if self.proactive_engine else '关闭'}"
         )
 
@@ -923,19 +923,13 @@ class SchedulePlugin(Star):
             elif action == "rescan":
                 invalidate_decision_scan_cache()
                 msg = "已重新扫描可用决策模型与提供商"
-            elif action == "set_log_retention":
-                days = int(body.get("days", 7) if body.get("days") is not None else 7)
-                saved = await self._apply_runtime_settings({"jev_log_retention_days": days})
-                ret = int(saved.get("jev_log_retention_days", 7))
-                await asyncio.to_thread(self.storage.purge_expired_jev_logs, retention_days=ret)
-                msg = f"评估日志自动清理已设为 {ret} 天" if ret > 0 else "已关闭评估日志自动清理（长期保留全部记录）"
             elif action == "delete_log":
                 ok = await asyncio.to_thread(
                     self.storage.delete_jev_log,
                     log_id=str(body.get("id") or body.get("log_id") or "").strip(),
                     index=body.get("index"),
                 )
-                msg = "已将该条评估日志移入日志回收站（保留 7 天）" if ok else "未找到该条评估日志"
+                msg = "已删除该条评估日志" if ok else "未找到该条评估日志"
             elif action == "toggle_star_log":
                 ok, is_starred = await asyncio.to_thread(
                     self.storage.toggle_jev_log_star,
@@ -946,33 +940,16 @@ class SchedulePlugin(Star):
                 if not ok:
                     msg = "未找到该条评估日志"
                 else:
-                    msg = "已加入收藏夹（免疫自动清理与清空日志）" if is_starred else "已移出收藏夹"
+                    msg = "已加入收藏夹（永久保留，免疫 100 条淘汰与清空）" if is_starred else "已移出收藏夹"
+            elif action == "clear_skip_logs":
+                removed_cnt = await asyncio.to_thread(self.storage.clear_jev_logs, skips_only=True)
+                msg = f"已清除 {removed_cnt} 条未收藏「暂不打扰」记录（已推送、闹钟与收藏记录均已保留）"
             elif action == "clear_test_logs":
                 removed_cnt = await asyncio.to_thread(self.storage.clear_jev_logs, tests_only=True)
-                msg = f"已将 {removed_cnt} 条未收藏手动测试记录移入日志回收站"
+                msg = f"已清除 {removed_cnt} 条未收藏手动测试记录"
             elif action == "clear_logs":
                 removed_cnt = await asyncio.to_thread(self.storage.clear_jev_logs, tests_only=False)
-                msg = f"已将 {removed_cnt} 条未收藏评估日志移入日志回收站（已收藏记录保持保留）"
-            elif action == "restore_log":
-                ok = await asyncio.to_thread(
-                    self.storage.restore_jev_log_from_trash,
-                    log_id=str(body.get("id") or body.get("log_id") or "").strip(),
-                    index=body.get("index"),
-                )
-                msg = "已从回收站恢复该条评估日志" if ok else "未在回收站找到该条日志"
-            elif action == "restore_all_logs":
-                restored_cnt = await asyncio.to_thread(self.storage.restore_all_jev_logs_from_trash)
-                msg = f"已全部恢复 {restored_cnt} 条评估日志"
-            elif action == "purge_log_trash_item":
-                ok = await asyncio.to_thread(
-                    self.storage.delete_jev_log_from_trash,
-                    log_id=str(body.get("id") or body.get("log_id") or "").strip(),
-                    index=body.get("index"),
-                )
-                msg = "已彻底删除该条日志" if ok else "未在回收站找到该条日志"
-            elif action == "empty_log_trash":
-                purged_cnt = await asyncio.to_thread(self.storage.empty_jev_logs_trash)
-                msg = f"已彻底清空日志回收站（共 {purged_cnt} 条）"
+                msg = f"已清空 {removed_cnt} 条未收藏评估日志（已收藏记录保持保留）"
             elif action == "export_full_backup":
                 def _export_backup_sync():
                     bk = self.storage.export_full_backup()
@@ -1056,7 +1033,6 @@ class SchedulePlugin(Star):
                     "jev_check_interval_min",
                     "chat_cooldown_hours",
                     "trash_retention_days",
-                    "jev_log_retention_days",
                 ):
                     if key in body:
                         updates[key] = body[key]
