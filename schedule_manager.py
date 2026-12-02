@@ -800,7 +800,10 @@ class ScheduleManager:
         for c in ov["courses"][:4]:
             flag = "" if c.get("remind", True) else "(静)"
             phase = "(进行中)" if c.get("status") == "ongoing" else ""
-            course_parts.append(f"{c['start_time']} {c['title']}{phase}{flag}")
+            c_start = str(c.get("start_time") or "").strip()
+            c_end = str(c.get("end_time") or "").strip()
+            c_time = f"{c_start}-{c_end}" if c_start and c_end else c_start
+            course_parts.append(f"{c_time} {c['title']}{phase}{flag}")
         if len(ov["courses"]) > 4:
             course_parts.append(f"等{len(ov['courses'])}门")
         courses_str = "、".join(course_parts) if course_parts else "无课"
@@ -809,8 +812,12 @@ class ScheduleManager:
         for s in ov["today_schedules"][:3]:
             if s.get("done"):
                 continue
-            t = s.get("start_time")
-            t_str = f"{t} " if t and t != "00:00" else ""
+            t = str(s.get("start_time") or "").strip()
+            t_end = str(s.get("end_time") or "").strip()
+            if t and t != "00:00":
+                t_str = f"{t}-{t_end} " if t_end and t_end != "00:00" else f"{t} "
+            else:
+                t_str = ""
             phase = "(进行中)" if s.get("status") == "ongoing" else ""
             sched_parts.append(f"{t_str}{s['title']}{phase}")
         if len(ov["pending_schedules"]) > 3:
@@ -2132,7 +2139,8 @@ class ScheduleManager:
                 f"- 上课/日程期间暂停主动搭话 (pause_jev_during_busy): {cur.get('pause_jev_during_busy')}\n"
                 f"- 潜意识判断模型哨兵 (enable_jev_sentinel): {cur.get('enable_jev_sentinel')}\n"
                 f"- 主动关心冷却小时 (chat_cooldown_hours): {cur.get('chat_cooldown_hours')}\n"
-                f"- 回收站自动清除天数 (trash_retention_days): {cur.get('trash_retention_days', 7)}"
+                f"- 回收站自动清除天数 (trash_retention_days): {cur.get('trash_retention_days', 7)}\n"
+                f"- 主动唤醒执行引擎 (wakeup_mode: auto/agent_turn/legacy_llm): {cur.get('wakeup_mode', 'auto')}"
             )
 
         bool_keys = {
@@ -2161,6 +2169,11 @@ class ScheduleManager:
                 clean_updates[k] = min(180, _coerce_int(raw_v, int(cur.get(k, 30)), minimum=0))
             elif k == "trash_retention_days":
                 clean_updates[k] = min(90, _coerce_int(raw_v, int(cur.get(k, 7)), minimum=1))
+            elif k == "wakeup_mode":
+                wm_val = str(raw_v or "").strip().lower()
+                if wm_val not in ("auto", "agent_turn", "legacy_llm"):
+                    raise ValueError(f"wakeup_mode 无效：{raw_v}（可选 auto / agent_turn / legacy_llm）")
+                clean_updates[k] = wm_val
             elif k == "chat_cooldown_hours":
                 try:
                     clean_updates[k] = round(max(0.1, min(72.0, float(raw_v))), 2)

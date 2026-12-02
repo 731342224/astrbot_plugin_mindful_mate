@@ -4,6 +4,36 @@
 
 ---
 
+## [v2.9.2] - 2026-12-02
+### 🕒 AI 实时视角补全课程与日程完整起止时间 (`HH:MM-HH:MM`)
+- **无感状态看板展示下课/结束时间**：
+  - 修复 [schedule_manager.py](schedule_manager.py) `_format_banner_from_overview()` 此前仅显示上课/开始时间的问题，现同步拼接完整起止时间（如 `14:00-15:40 模拟电子技术`、`15:00-16:30 实验室周会`），主模型随时知晓何时下课与何时散会。
+- **决策状态卡与轨道 A 闹钟同步补齐结束时间**：
+  - [proactive_engine.py](proactive_engine.py) 的 `_build_jev_status_card()`（单次日程）与课前/日程准点闹钟提示同步包含 `start_time-end_time`，决策模型与闹钟提醒语气更精准。
+
+---
+
+## [v2.9.1] - 2026-12-02
+### 🐛 修复 AstrBot v4.30.0 `metadata.yaml` ViewSpec 校验失败导致中文名与侧边栏标题回退
+- **兼容 AstrBot `v4.30.0` `ViewSpec` 严格模型校验 (`extra_forbidden`)**：
+  - 将 [metadata.yaml](metadata.yaml) `views[0]` 下的 `desc` 字段修正为合法字段 `description`，解决 Pydantic `Extra inputs are not permitted` 导致整份元数据回退默认的问题，恢复插件中文展示名 `心跳日程伴侣`、侧边栏标题及版本兼容性徽章。
+
+---
+
+## [v2.9.0] - 2026-12-02
+### 🚀 双兼容主动唤醒引擎：无缝接入 AstrBot v4.30+ 官方完整 Agent 工作流 (`ctx.agent.run_turn`)
+- **双兼容唤醒架构与设置页自由切换 (`wakeup_mode`)**：
+  - 在「⚙️ 设置 → 🔔 提醒与偏好」与 `settings.json` 新增 **「主动唤醒执行引擎 (`wakeup_mode`)」**，支持三种策略热切换：
+    1. **`auto`（默认·自动识别）**：检测到 AstrBot ≥ `v4.30` 暴露 `ctx.agent.run_turn()` 时自动走**官方完整 Agent 工作流**；旧版 AstrBot 自动平滑回退至经典直连模式（`llm_generate`）。
+    2. **`agent_turn`（官方完整 Agent 工作流）**：直接唤起正式 Agent Turn（无需用户先发消息），主动推送时原生接入当前会话人格、事件溯源历史、全部 `@llm_tool` / MCP / Skills 与 Hooks，并发走同一会话串行排队且由系统自动发消息与落盘历史。
+    3. **`legacy_llm`（经典直连模式）**：保留手工聚合历史 + `llm_generate` + `send_message` 的稳定轻量通道，不额外触发其他工具或插件循环。
+- **零重复看板注入 + 历史清洗兼容**：
+  - 走 `ctx.agent.run_turn()` 时自动复用 `@filter.on_llm_request()` 的 `mark_as_temp()` 无感看板注入，避免看板写入事件溯源历史；`_load_recent_dialogue()` 同步识别 `[主动唤醒指令...]` 触发记录，继续精确标出 `assistant(上次主动发过)` 防连发提示。
+- **环境探测与测试反馈透明化**：
+  - 侧边栏设置页实时显示当前 AstrBot 是否支持 `ctx.agent.run_turn()` 及当前生效引擎；「⚡ 发送测试唤醒消息」结果与评估日志同步标注实际执行引擎。
+
+---
+
 ## [v2.8.2] - 2026-11-30
 ### 🧹 评估日志 100 条轻量化滚动 + 连续拦截折叠 & 日程角标计数修复
 - **评估日志取消回收站，改为最近 100 条滚动上限（⭐ 收藏夹永久免疫）**：

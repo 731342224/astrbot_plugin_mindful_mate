@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./logo.png" alt="心跳日程伴侣封面" width="220" />
   <h1>💓 心跳日程伴侣 (<code>astrbot_plugin_mindful_mate</code>)</h1>
-  <p><b>v2.8.2</b> · 适配 <code>AstrBot &gt;= 4.16</code></p>
+  <p><b>v2.9.2</b> · 适配 <code>AstrBot &gt;= 4.16</code></p>
   <p>集 <b>固定课表 · 单次日程 · 周期任务与详细要求 · 今日已完成清单 · 回收站 · 原生 Jev / Kev-4B 主动陪伴</b> 于一体的四模块全生命周期日程伴侣，采用极简四界面设计集成于 AstrBot 单侧边栏。</p>
 </div>
 
@@ -89,7 +89,7 @@
 ## 🚀 安装、无损迁移与首次使用建议
 
 ### 安装方式
-1. 在 AstrBot 管理后台「插件」页面上传发布压缩包 **`astrbot_plugin_mindful_mate_v2.8.2.zip`**（解压后顶层目录名为 `astrbot_plugin_mindful_mate`）。
+1. 在 AstrBot 管理后台「插件」页面上传发布压缩包 **`astrbot_plugin_mindful_mate_v2.9.2.zip`**（解压后顶层目录名为 `astrbot_plugin_mindful_mate`）。
 2. 如需导入导出 `.ics` 日历或使用原生网络依赖，请确保环境满足 `requirements.txt`：
    - `aiohttp>=3.9.0`
    - `icalendar>=5.0.0`
@@ -141,6 +141,7 @@
 | :--- | :--- | :--- | :--- |
 | `enable_proactive_reminder` | 🔔 提醒与偏好 | `false` | 主动提醒总开关，支持热启停 |
 | `enable_context_banner` | 🔔 提醒与偏好 | `true` | 对话时通过临时片段附着今日状态看板，不破坏前缀缓存 |
+| `wakeup_mode` | 🔔 提醒与偏好 | `"auto"` | 主动唤醒引擎：`auto`（新版自动走 `ctx.agent.run_turn`，旧版回退）/ `agent_turn` / `legacy_llm` |
 | `enable_course_reminders` | 🔔 提醒与偏好 | `true` | 分模块独立开关：仅控制固定课程闹钟 |
 | `enable_schedule_reminders` | 🔔 提醒与偏好 | `true` | 分模块独立开关：仅控制单次日程闹钟 |
 | `enable_daily_task_reminders` | 🔔 提醒与偏好 | `true` | 分模块独立开关：控制定时必达每日任务闹钟 |
@@ -164,6 +165,15 @@
 ---
 
 ## 📑 更新日志
+
+### `v2.9.2` (2026-12-02)
+- **AI 实时视角补全下课与结束时间**：在无感状态看板、`status_card` 单次日程以及课前/日程闹钟提示中同步展示完整 `HH:MM-HH:MM` 起止时段（如 `14:00-15:40 模拟电子技术`），AI 可直接得知几点上课与几点下课。
+
+### `v2.9.1` (2026-12-02)
+- **修复 AstrBot v4.30.0 插件中文名与侧边栏标题显示异常**：修正 `metadata.yaml` 中 `views` 下的字段名 `desc` 为 `description`，通过新版 `ViewSpec` 严格校验，恢复「心跳日程伴侣」中文展示名、侧边栏标题及版本徽章。
+
+### `v2.9.0` (2026-12-02)
+- **双兼容主动唤醒引擎 (`ctx.agent.run_turn` + `wakeup_mode`)**：支持在「⚙️ 设置」选择 `自动识别 / 官方完整 Agent 工作流 / 经典直连模式`。AstrBot ≥ `v4.30` 下主动发消息可直接跑完整 Agent 流程（支持全部工具、MCP、记忆与事件溯源，且复用无感临时看板不污染历史），旧版 AstrBot 自动平滑回退经典通道。
 
 ### `v2.8.2` (2026-11-30)
 - **评估日志轻量化 + 连续拦截折叠 & 日程角标修复**：取消日志回收站，改用最近 **100** 条滚动上限（⭐ 收藏夹永久免疫），连续同类「暂不打扰」原地折叠为单卡并展示 `×N 连续拦截` 与时间跨度，工具栏新增一键 **「🧹 清暂不打扰」**；修复顶栏「日程」在全部完成后仍显示总数的角标问题。

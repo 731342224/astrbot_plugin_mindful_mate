@@ -107,12 +107,14 @@ const state = {
     jev_check_interval_min: 45,
     chat_cooldown_hours: 3.0,
     trash_retention_days: 7,
+    wakeup_mode: "auto",
   },
   clearJevKeyPending: false,
   settingsBaseline: null,
   sessionState: { active_umo: "", pinned_umo: "", target_umo: "", sessions: {}, jev_logs: [] },
   proactiveRunning: false,
   jevMode: { mode: "unconfigured", label: "检测中..." },
+  wakeupModeInfo: null,
   advanceSync: null,
   eventFilter: "all",
 };
@@ -348,6 +350,9 @@ async function loadOverview(preserveSelectedWeek = false) {
     }
     if (payload && payload.jev_mode) {
       state.jevMode = payload.jev_mode;
+    }
+    if (payload && payload.wakeup_mode_info) {
+      state.wakeupModeInfo = payload.wakeup_mode_info;
     }
     if (payload && payload.advance_sync) {
       state.advanceSync = payload.advance_sync;
@@ -3829,6 +3834,17 @@ function renderProactiveTab() {
   if (document.getElementById("psDefaultCourseAdv")) document.getElementById("psDefaultCourseAdv").value = String(st.default_course_advance_min ?? 30);
   if (document.getElementById("psDefaultSchedAdv")) document.getElementById("psDefaultSchedAdv").value = String(st.default_schedule_advance_min ?? 30);
   if (document.getElementById("psEnableBanner")) document.getElementById("psEnableBanner").checked = st.enable_context_banner !== false;
+  if (document.getElementById("psWakeupMode")) document.getElementById("psWakeupMode").value = st.wakeup_mode || "auto";
+  const wakeupHintEl = document.getElementById("psWakeupModeHint");
+  if (wakeupHintEl) {
+    const wi = state.wakeupModeInfo;
+    if (wi && wi.label) {
+      const envBadge = wi.agent_turn_supported ? "✓ 当前 AstrBot 已支持 ctx.agent.run_turn" : "ℹ 当前 AstrBot 尚未提供 ctx.agent.run_turn";
+      wakeupHintEl.textContent = `${envBadge} · 当前生效：${wi.label}`;
+    } else {
+      wakeupHintEl.textContent = "自动识别：AstrBot ≥ v4.30 优先走官方完整 Agent 工作流（支持全部工具/MCP/记忆与事件溯源），旧版自动回退经典直连模式。";
+    }
+  }
   if (document.getElementById("psMuteHardQuiet")) document.getElementById("psMuteHardQuiet").checked = Boolean(st.mute_hard_reminders_in_quiet);
   if (document.getElementById("psPauseBusy")) document.getElementById("psPauseBusy").checked = st.pause_jev_during_busy !== false;
   if (document.getElementById("psEnableJev")) document.getElementById("psEnableJev").checked = st.enable_jev_sentinel !== false;
@@ -4183,6 +4199,7 @@ function readSettingsFormSnapshot() {
   return JSON.stringify({
     enable_proactive_reminder: Boolean(document.getElementById("psEnableProactive")?.checked),
     enable_context_banner: Boolean(document.getElementById("psEnableBanner")?.checked),
+    wakeup_mode: document.getElementById("psWakeupMode")?.value || "auto",
     enable_course_reminders: Boolean(document.getElementById("psEnableCourseRem")?.checked),
     enable_schedule_reminders: Boolean(document.getElementById("psEnableSchedRem")?.checked),
     enable_daily_task_reminders: Boolean(document.getElementById("psEnableDailyRem")?.checked),
@@ -4228,6 +4245,7 @@ async function handleRescanJudgeSources() {
     const res = await callBridgeApi("proactive/settings", "POST", { action: "rescan" });
     const data = res?.data || res;
     if (data.jev_mode) state.jevMode = data.jev_mode;
+    if (data.wakeup_mode_info) state.wakeupModeInfo = data.wakeup_mode_info;
     if (Array.isArray(data.available_providers)) state.availableProviders = data.available_providers;
     renderTopbar();
     renderProactiveTab();
@@ -4252,6 +4270,7 @@ async function handleSaveProactiveSettings(e) {
     default_course_advance_min: parseAdvanceMinutes(document.getElementById("psDefaultCourseAdv")?.value, 30),
     default_schedule_advance_min: parseAdvanceMinutes(document.getElementById("psDefaultSchedAdv")?.value, 30),
     enable_context_banner: document.getElementById("psEnableBanner").checked,
+    wakeup_mode: document.getElementById("psWakeupMode")?.value || "auto",
     jev_provider_id: document.getElementById("psJevProviderSelect")?.value || "",
     jev_protocol: document.getElementById("psJevProtocol")?.value || "auto",
     jev_threshold: parseFloat(document.getElementById("psJevThreshold")?.value || "0.65") || 0.65,
@@ -4277,6 +4296,7 @@ async function handleSaveProactiveSettings(e) {
     if (data.session_state) state.sessionState = data.session_state;
     if (typeof data.proactive_running === "boolean") state.proactiveRunning = data.proactive_running;
     if (data.jev_mode) state.jevMode = data.jev_mode;
+    if (data.wakeup_mode_info) state.wakeupModeInfo = data.wakeup_mode_info;
     if (Array.isArray(data.available_providers)) state.availableProviders = data.available_providers;
     if (Array.isArray(data.courses)) state.courses = data.courses;
     if (Array.isArray(data.events)) state.events = data.events;
@@ -4354,7 +4374,14 @@ async function handleTestWakeup() {
     const data = res?.data || res;
     if (box) {
       box.style.display = "block";
-      box.innerHTML = `<strong>✅ 推送成功</strong>（目标：<code>${escapeHtml(data.umo || "")}</code>）\n\n${escapeHtml(
+      const engLabel =
+        data.wakeup_engine === "agent_run_turn"
+          ? "官方 Agent 工作流"
+          : data.wakeup_engine === "legacy_llm"
+          ? "经典直连模式"
+          : "";
+      const engHtml = engLabel ? `｜引擎：<code>${escapeHtml(engLabel)}</code>` : "";
+      box.innerHTML = `<strong>✅ 推送成功</strong>（目标：<code>${escapeHtml(data.umo || "")}</code>${engHtml}）\n\n${escapeHtml(
         data.preview || ""
       )}`;
     }

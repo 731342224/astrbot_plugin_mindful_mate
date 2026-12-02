@@ -19,6 +19,11 @@ except ImportError:
 from astrbot.api import logger
 from astrbot.api.event import MessageChain
 
+try:
+    from astrbot.api.agents import PlainInput
+except ImportError:
+    PlainInput = None
+
 from .schedule_manager import ScheduleManager
 from .storage import ScheduleStorage, mask_secret
 
@@ -100,7 +105,10 @@ def _extract_text_from_msg(msg: Dict[str, Any]) -> str:
     return str(content or "").strip()
 
 
-_SYNTHETIC_PROACTIVE_USER_RE = re.compile(r"^\s*[（(]系统定时关注[：:][^）)]+[）)]\s*$")
+_SYNTHETIC_PROACTIVE_USER_RE = re.compile(
+    r"^\s*(?:[（(]系统定时关注[：:][^）)]+[）)]\s*$|(?:\[实时状态看板[^\]]*\]\s*)?\[主动唤醒指令)",
+    flags=re.DOTALL,
+)
 _CRONJOB_USER_RE = re.compile(r"^\s*Output\s+your\s+last\s+task\s+result\s+below\.?\s*$", flags=re.IGNORECASE)
 _CRONJOB_ASSISTANT_RE = re.compile(r"^\s*\[CronJob\]", flags=re.IGNORECASE)
 _SYSTEM_REMINDER_RE = re.compile(r"<system_reminder>([\s\S]*?)</system_reminder>", flags=re.IGNORECASE)
@@ -580,6 +588,42 @@ class ProactiveEngine:
     @property
     def is_running(self) -> bool:
         return self._running and self._task is not None and not self._task.done()
+
+    def supports_agent_turn(self) -> bool:
+        """检测当前 AstrBot 运行时是否支持官方 ctx.agent.run_turn()（v4.30+）。"""
+        agent = getattr(self.context, "agent", None)
+        return bool(PlainInput is not None and agent is not None and callable(getattr(agent, "run_turn", None)))
+
+    def get_wakeup_mode_info(self) -> Dict[str, Any]:
+        """返回主动唤醒执行引擎的配置模式、环境支持度与实际生效通道。"""
+        rt = self.storage.get_runtime_settings(self.plugin_config)
+        configured = str(rt.get("wakeup_mode") or "auto").strip().lower()
+        if configured not in ("auto", "agent_turn", "legacy_llm"):
+            configured = "auto"
+        supported = self.supports_agent_turn()
+        if configured == "legacy_llm":
+            effective = "legacy_llm"
+            label = "经典直连模式 (llm_generate)"
+        elif configured == "agent_turn":
+            effective = "agent_turn" if supported else "unavailable"
+            label = (
+                "官方完整 Agent 工作流 (ctx.agent.run_turn)"
+                if supported
+                else "未检测到 ctx.agent.run_turn（需 AstrBot ≥ v4.30）"
+            )
+        else:
+            effective = "agent_turn" if supported else "legacy_llm"
+            label = (
+                "自动识别 → 官方 Agent 工作流 (ctx.agent.run_turn)"
+                if supported
+                else "自动识别 → 经典直连模式（当前 AstrBot 未暴露 ctx.agent.run_turn）"
+            )
+        return {
+            "configured_mode": configured,
+            "agent_turn_supported": supported,
+            "effective_mode": effective,
+            "label": label,
+        }
 
     def _decide_protocol(
         self,
@@ -1148,9 +1192,11 @@ class ProactiveEngine:
                 self._inflight_keys.add(dedup_key)
                 try:
                     loc_str = f"（地点：{course['location']}）" if course.get("location") else ""
+                    end_hhmm = str(course.get("end_time", "") or "").strip()
+                    course_span = f"{start_hhmm}-{end_hhmm}" if end_hhmm else start_hhmm
                     time_hint = f"还有约 {advance_min} 分钟" if advance_min > 0 else "马上就要开始"
                     reason = (
-                        f"课程准点提醒：用户在 {target_d_str} {start_hhmm} 有一门固定课程《{course['title']}》{loc_str}，"
+                        f"课程准点提醒：用户在 {target_d_str} {course_span} 有一门固定课程《{course['title']}》{loc_str}，"
                         f"现在距离上课{time_hint}，请用符合你当前人设的口吻自然地提醒对方准备上课。"
                     )
                     res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="course_alarm")
@@ -1194,9 +1240,11 @@ class ProactiveEngine:
                 try:
                     loc_str = f"（地点：{sched['location']}）" if sched.get("location") else ""
                     note_str = f"，备注：{sched['note']}" if sched.get("note") else ""
+                    end_hhmm = str(sched.get("end_time", "") or "").strip()
+                    sched_span = f"{start_hhmm}-{end_hhmm}" if end_hhmm and end_hhmm != "00:00" else start_hhmm
                     time_hint = f"还有约 {advance_min} 分钟" if advance_min > 0 else "马上就要开始"
                     reason = (
-                        f"单次日程提醒：用户在 {target_d_str} {start_hhmm} 安排了日程《{sched['title']}》{loc_str}{note_str}，"
+                        f"单次日程提醒：用户在 {target_d_str} {sched_span} 安排了日程《{sched['title']}》{loc_str}{note_str}，"
                         f"距离开始{time_hint}，请用你的人设自然提醒对方。"
                     )
                     res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="schedule_alarm")
@@ -1423,6 +1471,8 @@ class ProactiveEngine:
             full_txt = str(res.get("preview", ""))
             log_entry["sent_preview"] = full_txt[:160]
             log_entry["sent_full"] = full_txt
+            if res.get("wakeup_engine"):
+                log_entry["wakeup_engine"] = res["wakeup_engine"]
         await asyncio.to_thread(self.storage.append_jev_log, log_entry)
         return bool(res.get("ok"))
 
@@ -1487,7 +1537,12 @@ class ProactiveEngine:
         for s in overview.get("today_schedules", []):
             phase = f" [{s['status_label']}]" if s.get("status_label") else ""
             note = f"（备注:{s['note']}）" if s.get("note") else ""
-            t = s.get("start_time") or "全天"
+            t_start = str(s.get("start_time") or "").strip()
+            t_end = str(s.get("end_time") or "").strip()
+            if t_start and t_start != "00:00":
+                t = f"{t_start}-{t_end}" if t_end and t_end != "00:00" else t_start
+            else:
+                t = "全天"
             sched_items.append(f"{t} {s['title']}{phase}{note}")
         sched_txt = "；".join(sched_items) or "无今日日程"
 
@@ -1897,6 +1952,259 @@ class ProactiveEngine:
 
         return _extract_persona_fields(persona_obj)
 
+    async def _record_wakeup_success(
+        self,
+        umo: str,
+        reason: str,
+        trigger_type: str,
+        reply_text: str,
+        wakeup_engine: str,
+    ) -> Dict[str, Any]:
+        if trigger_type != "manual_test":
+            await asyncio.to_thread(self.storage.mark_proactive_sent)
+        engine_cn = (
+            "官方 Agent 工作流 (ctx.agent.run_turn)"
+            if wakeup_engine == "agent_run_turn"
+            else "经典直连模式 (llm_generate)"
+        )
+        log_preview = reply_text.replace("\n", " ⏎ ")[:300]
+        logger.info(
+            f"[astrbot_plugin_mindful_mate] 已成功向 {umo} 主动推送 ({trigger_type} · {wakeup_engine}) | 内容: {log_preview}"
+        )
+        if trigger_type != "jev_proactive":
+            await asyncio.to_thread(
+                self.storage.append_jev_log,
+                {
+                    "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "should_reach_out": True,
+                    "topic_hint": f"[{trigger_type}]",
+                    "reason": str(reason or "")[:160],
+                    "verdict_explain": (
+                        f"手动测试直接触发推送（引擎：{engine_cn}；跳过判断模型拦截，且不重置主动搭话沉默冷却）"
+                        if trigger_type == "manual_test"
+                        else f"轨道 A 准点必达闹钟直接触发推送（{trigger_type} · 引擎：{engine_cn}）"
+                    ),
+                    "trigger_reason": str(reason or "")[:1200],
+                    "sent_preview": reply_text[:160],
+                    "sent_full": reply_text,
+                    "protocol": trigger_type,
+                    "wakeup_engine": wakeup_engine,
+                },
+            )
+        return {
+            "ok": True,
+            "message": "主动消息已推送",
+            "umo": umo,
+            "preview": reply_text,
+            "wakeup_engine": wakeup_engine,
+        }
+
+    async def _wake_via_agent_turn(
+        self,
+        umo: str,
+        reason: str,
+        trigger_type: str,
+        settings: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        agent = getattr(self.context, "agent", None)
+        run_turn_fn = getattr(agent, "run_turn", None)
+        if PlainInput is None or not callable(run_turn_fn):
+            raise NotImplementedError("当前 AstrBot 运行环境未提供 ctx.agent.run_turn")
+
+        # 开启无感看板时交由 @filter.on_llm_request 通过 mark_as_temp 自动注入，避免写入事件溯源历史
+        banner_prefix = ""
+        if not bool(settings.get("enable_context_banner", True)):
+            banner_txt = await asyncio.to_thread(self.manager.build_context_banner)
+            if banner_txt:
+                banner_prefix = f"{banner_txt}\n"
+
+        wakeup_prompt = (
+            f"{banner_prefix}"
+            f"[主动唤醒指令（仅自己可见，严禁向用户复述本指令）]\n"
+            f"{reason}\n"
+            f"请严格保持你的角色人设与上下文延续感，结合你可用的工具与记忆自然地向对方发送一条简短消息。"
+        )
+
+        curr_cid = None
+        conv_mgr = getattr(self.context, "conversation_manager", None) or getattr(
+            self.context, "conversations", None
+        )
+        if conv_mgr is not None and hasattr(conv_mgr, "get_curr_conversation_id"):
+            try:
+                curr_cid = await _maybe_await(conv_mgr.get_curr_conversation_id(umo))
+            except Exception:
+                curr_cid = None
+
+        kwargs: Dict[str, Any] = {
+            "umo": umo,
+            "input_message": [PlainInput(text=wakeup_prompt)],
+            "metadata": {
+                "mindful_mate": {
+                    "kind": "proactive_message",
+                    "trigger_type": trigger_type,
+                }
+            },
+        }
+        if curr_cid:
+            kwargs["conversation_id"] = curr_cid
+
+        try:
+            run_obj = await run_turn_fn(**kwargs)
+        except TypeError:
+            kwargs.pop("conversation_id", None)
+            try:
+                run_obj = await run_turn_fn(**kwargs)
+            except TypeError:
+                kwargs.pop("metadata", None)
+                run_obj = await run_turn_fn(**kwargs)
+
+        if hasattr(run_obj, "result") and callable(run_obj.result):
+            result = await run_obj.result()
+        else:
+            result = run_obj
+
+        status = getattr(result, "status", None)
+        if status is not None:
+            status_str = str(status).lower()
+            if any(tok in status_str for tok in ("fail", "error", "cancel")):
+                err_detail = str(getattr(result, "error", "") or getattr(result, "message", "") or "").strip()
+                msg = f"官方 Agent 工作流执行失败 ({status})"
+                if err_detail:
+                    msg += f"：{err_detail}"
+                return {"ok": False, "message": msg, "wakeup_engine": "agent_run_turn"}
+
+        raw_reply = getattr(result, "text", None) or getattr(result, "completion_text", None) or ""
+        reply_text = _sanitize_proactive_reply(str(raw_reply))
+        if not reply_text:
+            reply_text = "（已通过官方 Agent 工作流完成本轮思考与发送）"
+        return await self._record_wakeup_success(
+            umo=umo,
+            reason=reason,
+            trigger_type=trigger_type,
+            reply_text=reply_text,
+            wakeup_engine="agent_run_turn",
+        )
+
+    async def _wake_via_legacy_llm(
+        self,
+        umo: str,
+        reason: str,
+        trigger_type: str,
+    ) -> Dict[str, Any]:
+        provider_id = None
+        if hasattr(self.context, "get_current_chat_provider_id"):
+            try:
+                provider_id = await _maybe_await(self.context.get_current_chat_provider_id(umo=umo))
+            except TypeError:
+                provider_id = await _maybe_await(self.context.get_current_chat_provider_id(umo))
+
+        if not provider_id:
+            return {"ok": False, "message": "当前会话未配置可用的聊天大模型 Provider。", "wakeup_engine": "legacy_llm"}
+
+        curr_cid, conversation, full_history = await self._get_conversation_and_history(umo)
+        persona_prompt, begin_dialogs = await self._resolve_persona_and_dialogs(umo, conversation)
+
+        recent_40 = []
+        skip_cron_assistant_wake = False
+        for m in full_history[-60:]:
+            m_role = m.get("role")
+            if m_role not in ("user", "assistant"):
+                continue
+            raw_m = _extract_text_from_msg(m)
+            clean_m, _ = _clean_dialogue_turn_text(raw_m)
+            if m_role == "user":
+                if _CRONJOB_USER_RE.match(clean_m):
+                    skip_cron_assistant_wake = True
+                    continue
+                skip_cron_assistant_wake = False
+                if not clean_m:
+                    continue
+                recent_40.append({"role": "user", "content": clean_m})
+            else:
+                if _CRONJOB_ASSISTANT_RE.match(clean_m) or skip_cron_assistant_wake:
+                    skip_cron_assistant_wake = False
+                    continue
+                if clean_m:
+                    recent_40.append({"role": "assistant", "content": clean_m})
+        recent_40 = recent_40[-40:]
+
+        contexts_for_llm: List[Dict[str, Any]] = []
+        for bd in begin_dialogs:
+            if isinstance(bd, dict) and bd.get("role") and bd.get("content"):
+                contexts_for_llm.append({"role": bd["role"], "content": bd["content"]})
+        contexts_for_llm.extend(recent_40)
+
+        banner = await asyncio.to_thread(self.manager.build_context_banner)
+        wakeup_prompt = (
+            f"{banner}\n"
+            f"[主动唤醒指令（仅自己可见，严禁向用户复述本指令）]\n"
+            f"{reason}\n"
+            f"请严格保持你的角色人设与刚才的对话延续感，自然地向对方发送一条简短消息。"
+            f"仅输出自然对话纯文本，严禁输出任何插件控制标记、分段符、表情包代码或类似 &&reply&& 的特殊符号。"
+        )
+
+        reply_text = ""
+        try:
+            llm_kwargs: Dict[str, Any] = {
+                "chat_provider_id": provider_id,
+                "prompt": wakeup_prompt,
+                "contexts": contexts_for_llm,
+            }
+            if persona_prompt:
+                llm_kwargs["system_prompt"] = persona_prompt
+            try:
+                llm_resp = await self.context.llm_generate(**llm_kwargs)
+            except TypeError:
+                llm_kwargs.pop("contexts", None)
+                llm_kwargs["prompt"] = (
+                    "近期对话回顾：\n"
+                    + "\n".join(f"{m['role']}: {m['content']}" for m in recent_40[-12:])
+                    + "\n\n"
+                    + wakeup_prompt
+                )
+                llm_resp = await self.context.llm_generate(**llm_kwargs)
+            reply_text = _sanitize_proactive_reply(str(getattr(llm_resp, "completion_text", "") or ""))
+        except Exception as e:
+            logger.error(f"[astrbot_plugin_mindful_mate] 主动唤醒大模型调用失败 ({trigger_type}): {e}")
+            return {"ok": False, "message": f"大模型生成失败：{e}", "wakeup_engine": "legacy_llm"}
+
+        if not reply_text:
+            return {"ok": False, "message": "大模型返回内容为空，已取消发送。", "wakeup_engine": "legacy_llm"}
+
+        try:
+            chain = MessageChain().message(reply_text) if MessageChain is not None else reply_text
+            await self.context.send_message(umo, chain)
+        except Exception as e:
+            logger.error(f"[astrbot_plugin_mindful_mate] 跨平台推送消息失败 ({umo}): {e}")
+            return {"ok": False, "message": f"跨平台消息推送失败：{e}", "wakeup_engine": "legacy_llm"}
+
+        conv_mgr = getattr(self.context, "conversation_manager", None) or getattr(
+            self.context, "conversations", None
+        )
+        if conv_mgr is not None and curr_cid and hasattr(conv_mgr, "update_conversation"):
+            updated_history = list(full_history)
+            if not updated_history or updated_history[-1].get("role") == "assistant":
+                updated_history.append({"role": "user", "content": f"（系统定时关注：{trigger_type}）"})
+            updated_history.append({"role": "assistant", "content": reply_text})
+            try:
+                await _maybe_await(
+                    conv_mgr.update_conversation(
+                        unified_msg_origin=umo,
+                        conversation_id=curr_cid,
+                        history=updated_history,
+                    )
+                )
+            except Exception as e:
+                logger.warning(f"[astrbot_plugin_mindful_mate] 写回主动消息对话历史失败: {e}")
+
+        return await self._record_wakeup_success(
+            umo=umo,
+            reason=reason,
+            trigger_type=trigger_type,
+            reply_text=reply_text,
+            wakeup_engine="legacy_llm",
+        )
+
     async def _wake_and_send(
         self,
         umo: str,
@@ -1907,141 +2215,35 @@ class ProactiveEngine:
             if not umo:
                 return {"ok": False, "message": "尚未记录活跃私聊会话 (unified_msg_origin)，请先与机器人私聊一次。"}
 
-            provider_id = None
-            if hasattr(self.context, "get_current_chat_provider_id"):
+            settings = await asyncio.to_thread(self.storage.get_runtime_settings, self.plugin_config)
+            mode = str(settings.get("wakeup_mode") or "auto").strip().lower()
+            can_agent = self.supports_agent_turn()
+
+            if mode == "agent_turn":
+                if not can_agent:
+                    return {
+                        "ok": False,
+                        "message": "当前 AstrBot 环境尚未支持官方 Agent 工作流 (ctx.agent.run_turn，需 AstrBot ≥ v4.30)；请在设置中改为「自动识别」或「经典直连模式」。",
+                        "wakeup_engine": "agent_run_turn",
+                    }
                 try:
-                    provider_id = await _maybe_await(self.context.get_current_chat_provider_id(umo=umo))
-                except TypeError:
-                    provider_id = await _maybe_await(self.context.get_current_chat_provider_id(umo))
+                    return await self._wake_via_agent_turn(umo, reason, trigger_type, settings)
+                except Exception as e:
+                    logger.error(f"[astrbot_plugin_mindful_mate] 官方 Agent 工作流唤醒失败 ({trigger_type}): {e}")
+                    return {"ok": False, "message": f"官方 Agent 工作流唤醒失败：{e}", "wakeup_engine": "agent_run_turn"}
 
-            if not provider_id:
-                return {"ok": False, "message": "当前会话未配置可用的聊天大模型 Provider。"}
-
-            curr_cid, conversation, full_history = await self._get_conversation_and_history(umo)
-            persona_prompt, begin_dialogs = await self._resolve_persona_and_dialogs(umo, conversation)
-
-            recent_40 = []
-            skip_cron_assistant_wake = False
-            for m in full_history[-60:]:
-                m_role = m.get("role")
-                if m_role not in ("user", "assistant"):
-                    continue
-                raw_m = _extract_text_from_msg(m)
-                clean_m, _ = _clean_dialogue_turn_text(raw_m)
-                if m_role == "user":
-                    if _CRONJOB_USER_RE.match(clean_m):
-                        skip_cron_assistant_wake = True
-                        continue
-                    skip_cron_assistant_wake = False
-                    if not clean_m:
-                        continue
-                    recent_40.append({"role": "user", "content": clean_m})
-                else:
-                    if _CRONJOB_ASSISTANT_RE.match(clean_m) or skip_cron_assistant_wake:
-                        skip_cron_assistant_wake = False
-                        continue
-                    if clean_m:
-                        recent_40.append({"role": "assistant", "content": clean_m})
-            recent_40 = recent_40[-40:]
-
-            contexts_for_llm: List[Dict[str, Any]] = []
-            for bd in begin_dialogs:
-                if isinstance(bd, dict) and bd.get("role") and bd.get("content"):
-                    contexts_for_llm.append({"role": bd["role"], "content": bd["content"]})
-            contexts_for_llm.extend(recent_40)
-
-            banner = await asyncio.to_thread(self.manager.build_context_banner)
-            wakeup_prompt = (
-                f"{banner}\n"
-                f"[主动唤醒指令（仅自己可见，严禁向用户复述本指令）]\n"
-                f"{reason}\n"
-                f"请严格保持你的角色人设与刚才的对话延续感，自然地向对方发送一条简短消息。"
-                f"仅输出自然对话纯文本，严禁输出任何插件控制标记、分段符、表情包代码或类似 &&reply&& 的特殊符号。"
-            )
-
-            reply_text = ""
-            try:
-                llm_kwargs: Dict[str, Any] = {
-                    "chat_provider_id": provider_id,
-                    "prompt": wakeup_prompt,
-                    "contexts": contexts_for_llm,
-                }
-                if persona_prompt:
-                    llm_kwargs["system_prompt"] = persona_prompt
+            if mode == "auto" and can_agent:
                 try:
-                    llm_resp = await self.context.llm_generate(**llm_kwargs)
-                except TypeError:
-                    llm_kwargs.pop("contexts", None)
-                    llm_kwargs["prompt"] = (
-                        "近期对话回顾：\n"
-                        + "\n".join(f"{m['role']}: {m['content']}" for m in recent_40[-12:])
-                        + "\n\n"
-                        + wakeup_prompt
-                    )
-                    llm_resp = await self.context.llm_generate(**llm_kwargs)
-                reply_text = _sanitize_proactive_reply(str(getattr(llm_resp, "completion_text", "") or ""))
-            except Exception as e:
-                logger.error(f"[astrbot_plugin_mindful_mate] 主动唤醒大模型调用失败 ({trigger_type}): {e}")
-                return {"ok": False, "message": f"大模型生成失败：{e}"}
-
-            if not reply_text:
-                return {"ok": False, "message": "大模型返回内容为空，已取消发送。"}
-
-            try:
-                chain = MessageChain().message(reply_text) if MessageChain is not None else reply_text
-                await self.context.send_message(umo, chain)
-            except Exception as e:
-                logger.error(f"[astrbot_plugin_mindful_mate] 跨平台推送消息失败 ({umo}): {e}")
-                return {"ok": False, "message": f"跨平台消息推送失败：{e}"}
-
-            conv_mgr = getattr(self.context, "conversation_manager", None) or getattr(
-                self.context, "conversations", None
-            )
-            if conv_mgr is not None and curr_cid and hasattr(conv_mgr, "update_conversation"):
-                updated_history = list(full_history)
-                if not updated_history or updated_history[-1].get("role") == "assistant":
-                    updated_history.append({"role": "user", "content": f"（系统定时关注：{trigger_type}）"})
-                updated_history.append({"role": "assistant", "content": reply_text})
-                try:
-                    await _maybe_await(
-                        conv_mgr.update_conversation(
-                            unified_msg_origin=umo,
-                            conversation_id=curr_cid,
-                            history=updated_history,
-                        )
+                    return await self._wake_via_agent_turn(umo, reason, trigger_type, settings)
+                except (AttributeError, NotImplementedError, TypeError) as e:
+                    logger.warning(
+                        f"[astrbot_plugin_mindful_mate] ctx.agent.run_turn 调用不兼容，已自动回退经典直连模式: {e}"
                     )
                 except Exception as e:
-                    logger.warning(f"[astrbot_plugin_mindful_mate] 写回主动消息对话历史失败: {e}")
+                    logger.error(f"[astrbot_plugin_mindful_mate] 官方 Agent 工作流唤醒异常 ({trigger_type}): {e}")
+                    return {"ok": False, "message": f"官方 Agent 工作流唤醒失败：{e}", "wakeup_engine": "agent_run_turn"}
 
-            if trigger_type != "manual_test":
-                await asyncio.to_thread(self.storage.mark_proactive_sent)
-            log_preview = reply_text.replace("\n", " ⏎ ")[:300]
-            logger.info(
-                f"[astrbot_plugin_mindful_mate] 已成功向 {umo} 主动推送 ({trigger_type}) | 内容: {log_preview}"
-            )
-            if trigger_type != "jev_proactive":
-                await asyncio.to_thread(
-                    self.storage.append_jev_log,
-                    {
-                        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        "should_reach_out": True,
-                        "topic_hint": f"[{trigger_type}]",
-                        "reason": str(reason or "")[:160],
-                        "verdict_explain": "手动测试直接触发推送（跳过判断模型拦截，且不重置主动搭话沉默冷却）"
-                        if trigger_type == "manual_test"
-                        else f"轨道 A 准点必达闹钟直接触发推送（{trigger_type}）",
-                        "trigger_reason": str(reason or "")[:1200],
-                        "sent_preview": reply_text[:160],
-                        "sent_full": reply_text,
-                        "protocol": trigger_type,
-                    },
-                )
-            return {
-                "ok": True,
-                "message": "主动消息已推送",
-                "umo": umo,
-                "preview": reply_text,
-            }
+            return await self._wake_via_legacy_llm(umo, reason, trigger_type)
 
     async def trigger_test_wakeup(self, custom_note: str = "") -> Dict[str, Any]:
         """供侧边栏“一键测试唤醒”按钮调用，立即验证完整人设与跨平台推送（不重置冷却）。"""

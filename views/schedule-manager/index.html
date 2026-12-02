@@ -592,6 +592,20 @@
                     </label>
                   </div>
                 </div>
+
+                <div class="setting-row setting-row-wrap">
+                  <div class="setting-row-info">
+                    <div class="setting-row-title">主动唤醒执行引擎</div>
+                    <div class="setting-row-desc" id="psWakeupModeHint">自动识别：AstrBot ≥ v4.30 优先走官方完整 Agent 工作流（支持全部工具/MCP/记忆与事件溯源），旧版自动回退经典直连模式。</div>
+                  </div>
+                  <div class="setting-row-control" style="min-width: 248px;">
+                    <select id="psWakeupMode" class="form-select">
+                      <option value="auto">自动识别（新版走 Agent，旧版回退）</option>
+                      <option value="agent_turn">官方完整 Agent 工作流 (ctx.agent.run_turn)</option>
+                      <option value="legacy_llm">经典直连模式 (llm_generate)</option>
+                    </select>
+                  </div>
+                </div>
               </div>
             </div>
 

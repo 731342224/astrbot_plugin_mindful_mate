@@ -32,7 +32,7 @@ BANNER_PREFIX = "[实时状态看板 |"
     PLUGIN_NAME,
     "夜玄",
     "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生决策模型主动陪伴管家",
-    "2.8.2",
+    "2.9.2",
     "https://github.com/731342224/astrbot_plugin_schedule",
 )
 class SchedulePlugin(Star):
@@ -53,7 +53,7 @@ class SchedulePlugin(Star):
 
         self._register_web_apis()
         logger.info(
-            f"[{PLUGIN_NAME}] v2.8.2 已初始化 | 数据目录: {self.storage.data_dir} | "
+            f"[{PLUGIN_NAME}] v2.9.2 已初始化 | 数据目录: {self.storage.data_dir} | "
             f"主动引擎: {'启用' if self.proactive_engine else '关闭'}"
         )
 
@@ -91,6 +91,10 @@ class SchedulePlugin(Star):
     def _get_jev_mode_info(self) -> Dict[str, Any]:
         engine = self.proactive_engine or self._build_proactive_engine()
         return engine.get_jev_mode_info()
+
+    def _get_wakeup_mode_info(self) -> Dict[str, Any]:
+        engine = self.proactive_engine or self._build_proactive_engine()
+        return engine.get_wakeup_mode_info()
 
     def _list_available_providers(self) -> List[Dict[str, Any]]:
         engine = self.proactive_engine or self._build_proactive_engine()
@@ -495,6 +499,7 @@ class SchedulePlugin(Star):
                     "session_state": self.storage.get_session_state(),
                     "proactive_running": self._is_proactive_running(),
                     "jev_mode": self._get_jev_mode_info(),
+                    "wakeup_mode_info": self._get_wakeup_mode_info(),
                     "available_providers": self._list_available_providers(),
                 }
 
@@ -1033,6 +1038,7 @@ class SchedulePlugin(Star):
                     "jev_check_interval_min",
                     "chat_cooldown_hours",
                     "trash_retention_days",
+                    "wakeup_mode",
                 ):
                     if key in body:
                         updates[key] = body[key]
@@ -1054,6 +1060,7 @@ class SchedulePlugin(Star):
                     "session_state": self.storage.get_session_state(),
                     "proactive_running": self._is_proactive_running(),
                     "jev_mode": self._get_jev_mode_info(),
+                    "wakeup_mode_info": self._get_wakeup_mode_info(),
                     "available_providers": self._list_available_providers(),
                     "courses": self._serialize_courses(),
                     "events": self._serialize_events(),

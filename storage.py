@@ -50,6 +50,7 @@ DEFAULT_RUNTIME_SETTINGS: Dict[str, Any] = {
     "jev_check_interval_min": 45,
     "chat_cooldown_hours": 3.0,
     "trash_retention_days": 7,
+    "wakeup_mode": "auto",
 }
 
 COURSE_PALETTE = [
@@ -1281,6 +1282,10 @@ class ScheduleStorage:
         if proto not in ("auto", "systemone", "openai_chat"):
             proto = "auto"
 
+        wm = str(_val("wakeup_mode")).strip().lower()
+        if wm not in ("auto", "agent_turn", "legacy_llm"):
+            wm = "auto"
+
         raw_cd = _val("chat_cooldown_hours")
         try:
             cd_val = max(0.0, min(72.0, float(raw_cd)))
@@ -1309,6 +1314,7 @@ class ScheduleStorage:
             "jev_check_interval_min": _coerce_int(_val("jev_check_interval_min"), 45, minimum=1),
             "chat_cooldown_hours": cd_val,
             "trash_retention_days": min(90, _coerce_int(_val("trash_retention_days"), 7, minimum=1)),
+            "wakeup_mode": wm,
         }
 
     def _purge_legacy_settings_overrides(self) -> None:
