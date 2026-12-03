@@ -33,7 +33,7 @@ BANNER_PREFIX = "[实时状态看板 |"
     "夜玄",
     "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生决策模型主动陪伴管家",
     "2.9.3",
-    "https://github.com/731342224/astrbot_plugin_schedule",
+    "https://github.com/731342224/astrbot_plugin_mindful_mate",
 )
 class SchedulePlugin(Star):
     """AstrBot 智能课表、日程与主动陪伴插件主入口"""
