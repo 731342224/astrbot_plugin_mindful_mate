@@ -4,6 +4,13 @@
 
 ---
 
+## [v2.9.4] - 2026-12-03
+### 🔗 修正插件仓库地址
+- **修正 GitHub 仓库链接**：
+  - 将 [main.py](main.py) `@register(...)` 与 [metadata.yaml](metadata.yaml) `repo` 字段中的仓库地址统一更新为 `https://github.com/731342224/astrbot_plugin_mindful_mate`。
+
+---
+
 ## [v2.9.3] - 2026-12-03
 ### 📱 控制面板全面适配手机端与窄屏视图
 - **三段式响应式断点 (`<= 820px` / `<= 640px` / `<= 400px`)**：
