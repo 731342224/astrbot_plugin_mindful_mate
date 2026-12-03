@@ -2,7 +2,7 @@
 <html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>心跳日程伴侣</title>
   <link rel="stylesheet" href="./style.css" />
 </head>
@@ -137,7 +137,7 @@
               </div>
               <form id="todayDailyTaskForm" class="memo-add-row">
                 <input type="text" id="todayDailyTitle" class="form-input" placeholder="如：吃维生素 / 背单词..." required />
-                <input type="time" id="todayDailyTime" class="form-input" style="width: 102px;" title="可选固定时间；留空为弹性关心" />
+                <input type="time" id="todayDailyTime" class="form-input today-daily-time-input" title="可选固定时间；留空为弹性关心" />
                 <label class="toggle-label" title="设了时间并开启必达：到点 100% 提醒，不经决策模型">
                   <input type="checkbox" id="todayDailyRemind" /> <span>必达</span>
                 </label>
@@ -495,11 +495,10 @@
               <input
                 type="search"
                 id="courseSearchInput"
-                class="form-input"
+                class="form-input course-search-input"
                 placeholder="搜索课名 / 教师 / 教室..."
-                style="width: 210px;"
               />
-              <select id="courseDayFilterSelect" class="form-select" style="width: 115px;">
+              <select id="courseDayFilterSelect" class="form-select course-day-filter">
                 <option value="0">全部星期</option>
                 <option value="1">周一</option>
                 <option value="2">周二</option>
@@ -598,7 +597,7 @@
                     <div class="setting-row-title">主动唤醒执行引擎</div>
                     <div class="setting-row-desc" id="psWakeupModeHint">自动识别：AstrBot ≥ v4.30 优先走官方完整 Agent 工作流（支持全部工具/MCP/记忆与事件溯源），旧版自动回退经典直连模式。</div>
                   </div>
-                  <div class="setting-row-control" style="min-width: 248px;">
+                  <div class="setting-row-control setting-control-wide">
                     <select id="psWakeupMode" class="form-select">
                       <option value="auto">自动识别（新版走 Agent，旧版回退）</option>
                       <option value="agent_turn">官方完整 Agent 工作流 (ctx.agent.run_turn)</option>
@@ -688,7 +687,7 @@
                       <button type="button" class="btn btn-outline btn-xs" id="presetQuietNapBtn">夜间+午休 00:30-08:00, 12:30-14:00</button>
                     </div>
                   </div>
-                  <div class="setting-row-control" style="min-width: 240px;">
+                  <div class="setting-row-control setting-control-wide">
                     <input type="text" id="psQuietHours" class="form-input" placeholder="00:30-08:00, 12:30-14:00" />
                   </div>
                 </div>
