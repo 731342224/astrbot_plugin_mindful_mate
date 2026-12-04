@@ -1322,12 +1322,71 @@ class ProactiveEngine:
 
     # ------------------ 轨道 B：前置拦截 + 原生判断模型 (Jev / Kev-4B) ------------------
 
+    @staticmethod
+    def _compute_just_finished_window_min(check_interval_min: int) -> int:
+        """根据巡检周期自适应计算「刚结束」黄金窗口（35~60 分钟），兼顾抓到下课瞬间与避免久后重复触发。"""
+        interval = max(1, int(check_interval_min or 45))
+        return min(60, max(35, interval + 15))
+
+    @staticmethod
+    def _is_item_freshly_finished(
+        item: Dict[str, Any],
+        now: datetime,
+        window_min: int,
+        last_interaction_ts: float,
+    ) -> bool:
+        if item.get("status") != "ended":
+            return False
+        raw_since = item.get("minutes_since_end")
+        if not isinstance(raw_since, (int, float)):
+            return False
+        since_end = int(raw_since)
+        if since_end < 0 or since_end > max(1, int(window_min or 60)):
+            return False
+        if last_interaction_ts > 0:
+            end_ts = (now.replace(second=0, microsecond=0) - timedelta(minutes=since_end)).timestamp()
+            if last_interaction_ts >= end_ts:
+                return False
+        return True
+
+    @classmethod
+    def _has_fresh_just_finished_item(
+        cls,
+        overview: Dict[str, Any],
+        now: datetime,
+        window_min: int,
+        last_interaction_ts: float,
+    ) -> bool:
+        for item in overview.get("courses", []):
+            if cls._is_item_freshly_finished(item, now, window_min, last_interaction_ts):
+                return True
+        for item in overview.get("today_schedules", []):
+            if cls._is_item_freshly_finished(item, now, window_min, last_interaction_ts):
+                return True
+        return False
+
+    @classmethod
+    def _format_card_phase_label(
+        cls,
+        item: Dict[str, Any],
+        now: datetime,
+        window_min: int,
+        last_interaction_ts: float,
+    ) -> str:
+        raw_label = str(item.get("status_label") or "").strip()
+        if item.get("status") != "ended" or item.get("minutes_since_end") is None:
+            return raw_label
+        if cls._is_item_freshly_finished(item, now, window_min, last_interaction_ts):
+            return f"刚结束 {int(item['minutes_since_end'])} 分钟"
+        return "已结束"
+
     async def _evaluate_decision(
         self,
         resolved: Dict[str, Any],
         status_card: str,
         target_umo: str,
         threshold: float,
+        timeout_sec: int = 25,
     ) -> Dict[str, Any]:
         mode = resolved.get("mode")
         protocol = resolved.get("protocol", "openai_chat")
@@ -1339,23 +1398,31 @@ class ProactiveEngine:
                     model=resolved["model"],
                     status_card=status_card,
                     threshold=threshold,
+                    timeout_sec=timeout_sec,
                 )
             return await self._call_openai_judge(
                 api_base=resolved["api_base"],
                 api_key=resolved["api_key"],
                 model=resolved["model"],
                 status_card=status_card,
+                timeout_sec=timeout_sec,
             )
         if mode == "main_llm":
             return await self._call_jev_via_main_llm(target_umo, status_card)
         return {"should_reach_out": False, "probability": 0.0, "reason": "unconfigured", "topic_hint": "", "protocol": "none"}
 
     def _apply_decision_guards(
-        self, decision: Dict[str, Any], overview: Dict[str, Any], now: datetime
+        self,
+        decision: Dict[str, Any],
+        overview: Dict[str, Any],
+        now: datetime,
+        just_finished_window_min: int = 60,
+        last_interaction_ts: float = 0.0,
     ) -> Dict[str, Any]:
-        """代码级硬兜底：若当前没有全天弹性或已过点的待打卡任务，强制拦截 daily_task_nudge 防止提前催促未到点任务。"""
+        """代码级硬兜底：防止提前催促未到点定时任务，以及对已聊过或超窗的课程/日程误触发 just_finished。"""
         guarded = dict(decision)
-        if guarded.get("should_reach_out") and str(guarded.get("topic_category", "")).strip() == "daily_task_nudge":
+        topic_cat = str(guarded.get("topic_category", "")).strip()
+        if guarded.get("should_reach_out") and topic_cat == "daily_task_nudge":
             actionable, _ = self.manager.classify_pending_daily_tasks(overview.get("daily_tasks", []), now)
             if not actionable:
                 guarded["should_reach_out"] = False
@@ -1367,6 +1434,18 @@ class ProactiveEngine:
                 )
                 guarded["verdict_explain"] = (
                     "虽然判断模型偏向发起每日任务提醒，但代码核对当前没有全天弹性或已过点的未打卡任务（定时任务未到点前交给本地闹钟），已硬性拦截防提前催促。"
+                )
+        elif guarded.get("should_reach_out") and topic_cat == "just_finished":
+            if not self._has_fresh_just_finished_item(overview, now, just_finished_window_min, last_interaction_ts):
+                guarded["should_reach_out"] = False
+                prev_reason = str(guarded.get("reason", "") or "").strip()
+                guarded["reason"] = (
+                    f"{prev_reason}｜已拦截：当前无 {just_finished_window_min} 分钟内刚结束且课后未互动的课程或日程"
+                    if prev_reason
+                    else f"已拦截：当前无 {just_finished_window_min} 分钟内刚结束且课后未互动的课程或日程"
+                )
+                guarded["verdict_explain"] = (
+                    f"虽然判断模型偏向发起「刚结束」问候 (just_finished)，但代码核对今日已结束课程/日程均已超过 {just_finished_window_min} 分钟窗口或结束之后已有互动，已硬性拦截防旧事重提。"
                 )
         return guarded
 
@@ -1412,6 +1491,7 @@ class ProactiveEngine:
 
         self.storage.mark_jev_checked(now_ts)
         overview = self.manager.get_today_overview(base_dt=now)
+        interval_min = max(1, int(settings.get("jev_check_interval_min", 45) or 45))
         return {
             "settings": settings,
             "resolved": resolved,
@@ -1419,6 +1499,9 @@ class ProactiveEngine:
             "overview": overview,
             "silence_hours": round((now_ts - last_chat_ts) / 3600.0, 1),
             "threshold": float(settings.get("jev_threshold", 0.65) or 0.65),
+            "just_finished_window_min": self._compute_just_finished_window_min(interval_min),
+            "last_interaction_ts": max(last_chat_ts, last_proactive_ts),
+            "timeout_sec": min(180, max(5, int(settings.get("jev_timeout_sec", 25) or 25))),
         }
 
     async def _check_jev_sentinel(self, now: datetime) -> bool:
@@ -1431,12 +1514,34 @@ class ProactiveEngine:
         overview = prep["overview"]
         silence_hours = prep["silence_hours"]
         threshold = prep["threshold"]
+        just_finished_window_min = prep["just_finished_window_min"]
+        last_interaction_ts = prep["last_interaction_ts"]
+        timeout_sec = prep["timeout_sec"]
 
         # 第二级：调用决策模型评估
         recent_turns = await self._load_recent_dialogue(target_umo, max_messages=10)
-        status_card = self._build_jev_status_card(now, silence_hours, overview, recent_turns)
-        decision = await self._evaluate_decision(resolved, status_card, target_umo, threshold)
-        decision = self._apply_decision_guards(decision, overview, now)
+        status_card = self._build_jev_status_card(
+            now,
+            silence_hours,
+            overview,
+            recent_turns,
+            just_finished_window_min=just_finished_window_min,
+            last_interaction_ts=last_interaction_ts,
+        )
+        decision = await self._evaluate_decision(
+            resolved,
+            status_card,
+            target_umo,
+            threshold,
+            timeout_sec=timeout_sec,
+        )
+        decision = self._apply_decision_guards(
+            decision,
+            overview,
+            now,
+            just_finished_window_min=just_finished_window_min,
+            last_interaction_ts=last_interaction_ts,
+        )
 
         should = bool(decision.get("should_reach_out"))
         log_entry: Dict[str, Any] = {
@@ -1476,6 +1581,63 @@ class ProactiveEngine:
         await asyncio.to_thread(self.storage.append_jev_log, log_entry)
         return bool(res.get("ok"))
 
+    def _inspect_sentinel_preflight(
+        self,
+        settings: Dict[str, Any],
+        session_state: Dict[str, Any],
+        target_umo: str,
+        cur_dt: datetime,
+    ) -> Dict[str, Any]:
+        """检查真实后台巡检是否会被前置硬规则拦截，供试测卡片清晰提示。"""
+        reasons: List[str] = []
+        if not settings.get("enable_proactive_reminder", False):
+            reasons.append("主动后台引擎未开启")
+        if not settings.get("enable_jev_sentinel", True):
+            reasons.append("决策哨兵未启用")
+        if not target_umo:
+            reasons.append("尚未绑定目标私聊会话")
+        if self.manager.is_in_quiet_hours(settings.get("quiet_hours", ""), cur_dt):
+            reasons.append("当前处于免打扰时段")
+        if settings.get("pause_jev_during_busy", True):
+            busy_item = self.manager.get_ongoing_busy_item(now=cur_dt)
+            if busy_item is not None:
+                reasons.append(f"当前正在进行《{busy_item.get('title', '安排')}》（忙碌暂停中）")
+
+        cooldown_hours = max(0.0, float(settings.get("chat_cooldown_hours", 3.0) or 3.0))
+        cooldown_sec = cooldown_hours * 3600.0
+        now_ts = cur_dt.timestamp()
+        last_chat_ts = float(session_state.get("last_chat_ts", 0.0) or 0.0)
+        last_proactive_ts = float(session_state.get("last_proactive_ts", 0.0) or 0.0)
+
+        silence_minutes: Optional[int] = None
+        if last_chat_ts <= 0:
+            reasons.append("尚无目标私聊活跃记录")
+        else:
+            chat_elapsed = max(0.0, now_ts - last_chat_ts)
+            silence_minutes = int(chat_elapsed // 60)
+            if chat_elapsed < cooldown_sec:
+                remain_min = max(1, int((cooldown_sec - chat_elapsed + 59) // 60))
+                reasons.append(
+                    f"私聊沉默冷却中（距上次私聊 {silence_minutes} 分钟 < 设定 {cooldown_hours:g} 小时，约 {remain_min} 分钟后放行）"
+                )
+
+        if last_proactive_ts > 0:
+            proactive_elapsed = max(0.0, now_ts - last_proactive_ts)
+            if proactive_elapsed < cooldown_sec:
+                p_elapsed_min = int(proactive_elapsed // 60)
+                p_remain_min = max(1, int((cooldown_sec - proactive_elapsed + 59) // 60))
+                reasons.append(
+                    f"主动搭话冷却中（距上次主动发消息 {p_elapsed_min} 分钟 < 设定 {cooldown_hours:g} 小时，约 {p_remain_min} 分钟后放行）"
+                )
+
+        return {
+            "would_block": bool(reasons),
+            "reasons": reasons,
+            "summary": "；".join(reasons) if reasons else "满足全部前置条件，后台真实巡检将会正常评估",
+            "silence_minutes": silence_minutes,
+            "cooldown_hours": cooldown_hours,
+        }
+
     async def test_jev_decision(self, now: Optional[datetime] = None) -> Dict[str, Any]:
         """侧边栏「立即测一次判别打分」干跑接口：忽略冷却与免打扰，直接返回决策模型的概率打分与话题选择，不发消息。"""
         cur_dt = now or datetime.now()
@@ -1485,21 +1647,46 @@ class ProactiveEngine:
             t_umo = self.storage.get_target_umo()
             ss = self.storage.get_session_state()
             ov = self.manager.get_today_overview(base_dt=cur_dt)
-            return st, resv, t_umo, ss, ov
+            pf = self._inspect_sentinel_preflight(st, ss, t_umo, cur_dt)
+            return st, resv, t_umo, ss, ov, pf
 
-        settings, resolved, target_umo, session_state, overview = await asyncio.to_thread(_prepare_test_sync)
+        settings, resolved, target_umo, session_state, overview, preflight = await asyncio.to_thread(_prepare_test_sync)
         if not resolved.get("configured"):
             return {"ok": False, "message": resolved.get("source_label", "未配置决策模型")}
 
         last_chat_ts = float(session_state.get("last_chat_ts", 0.0) or 0.0)
+        last_proactive_ts = float(session_state.get("last_proactive_ts", 0.0) or 0.0)
+        last_interaction_ts = max(last_chat_ts, last_proactive_ts)
         silence_hours = round((cur_dt.timestamp() - last_chat_ts) / 3600.0, 1) if last_chat_ts > 0 else 0.0
         recent_turns = await self._load_recent_dialogue(target_umo, max_messages=10) if target_umo else []
         threshold = float(settings.get("jev_threshold", 0.65) or 0.65)
+        interval_min = max(1, int(settings.get("jev_check_interval_min", 45) or 45))
+        just_finished_window_min = self._compute_just_finished_window_min(interval_min)
+        timeout_sec = min(180, max(5, int(settings.get("jev_timeout_sec", 25) or 25)))
 
-        status_card = self._build_jev_status_card(cur_dt, silence_hours, overview, recent_turns)
+        status_card = self._build_jev_status_card(
+            cur_dt,
+            silence_hours,
+            overview,
+            recent_turns,
+            just_finished_window_min=just_finished_window_min,
+            last_interaction_ts=last_interaction_ts,
+        )
         t0 = time.monotonic()
-        decision = await self._evaluate_decision(resolved, status_card, target_umo or "test", threshold)
-        decision = self._apply_decision_guards(decision, overview, cur_dt)
+        decision = await self._evaluate_decision(
+            resolved,
+            status_card,
+            target_umo or "test",
+            threshold,
+            timeout_sec=timeout_sec,
+        )
+        decision = self._apply_decision_guards(
+            decision,
+            overview,
+            cur_dt,
+            just_finished_window_min=just_finished_window_min,
+            last_interaction_ts=last_interaction_ts,
+        )
         latency_ms = int((time.monotonic() - t0) * 1000)
 
         return {
@@ -1518,6 +1705,10 @@ class ProactiveEngine:
             "reason": decision.get("reason", ""),
             "verdict_explain": decision.get("verdict_explain") or decision.get("reason", ""),
             "latency_ms": latency_ms,
+            "preflight": preflight,
+            "status_card": status_card,
+            "recent_turns_count": len(recent_turns),
+            "target_umo": target_umo or "",
         }
 
     def _build_jev_status_card(
@@ -1526,16 +1717,20 @@ class ProactiveEngine:
         silence_hours: float,
         overview: Dict[str, Any],
         recent_turns: List[Dict[str, Any]],
+        just_finished_window_min: int = 60,
+        last_interaction_ts: float = 0.0,
     ) -> str:
         course_items = []
         for c in overview.get("courses", []):
-            phase = f" [{c['status_label']}]" if c.get("status_label") else ""
+            phase_lbl = self._format_card_phase_label(c, now, just_finished_window_min, last_interaction_ts)
+            phase = f" [{phase_lbl}]" if phase_lbl else ""
             course_items.append(f"{c['start_time']}-{c['end_time']} {c['title']}{phase}")
         courses_txt = "；".join(course_items) or "今日无课"
 
         sched_items = []
         for s in overview.get("today_schedules", []):
-            phase = f" [{s['status_label']}]" if s.get("status_label") else ""
+            phase_lbl = self._format_card_phase_label(s, now, just_finished_window_min, last_interaction_ts)
+            phase = f" [{phase_lbl}]" if phase_lbl else ""
             note = f"（备注:{s['note']}）" if s.get("note") else ""
             t_start = str(s.get("start_time") or "").strip()
             t_end = str(s.get("end_time") or "").strip()
@@ -1716,7 +1911,9 @@ class ProactiveEngine:
         model: str,
         status_card: str,
         threshold: float,
+        timeout_sec: int = 25,
     ) -> Dict[str, Any]:
+        eff_timeout = min(180, max(5, int(timeout_sec or 25)))
         clean_base = api_base.rstrip("/")
         url = clean_base if clean_base.endswith("/systemone") else f"{clean_base}/systemone"
         headers = {
@@ -1764,7 +1961,8 @@ class ProactiveEngine:
         }
         try:
             session = await self._get_http_session()
-            async with session.post(url, headers=headers, json=payload) as resp:
+            req_timeout = aiohttp.ClientTimeout(total=eff_timeout)
+            async with session.post(url, headers=headers, json=payload, timeout=req_timeout) as resp:
                 if resp.status >= 400:
                     err_txt = await resp.text()
                     logger.warning(f"[astrbot_plugin_mindful_mate] SystemOne 接口返回 {resp.status}: {err_txt[:200]}")
@@ -1777,6 +1975,16 @@ class ProactiveEngine:
                     }
                 data = await resp.json()
                 return self._parse_systemone_response(data if isinstance(data, dict) else {}, threshold)
+        except asyncio.TimeoutError:
+            msg = f"请求决策模型超时（>{eff_timeout}s）"
+            logger.warning(f"[astrbot_plugin_mindful_mate] {msg}")
+            return {
+                "should_reach_out": False,
+                "probability": 0.0,
+                "reason": msg,
+                "topic_hint": "",
+                "protocol": "systemone",
+            }
         except Exception as e:
             logger.warning(f"[astrbot_plugin_mindful_mate] 调用 SystemOne 判断模型失败: {e}")
             return {
@@ -1797,7 +2005,15 @@ class ProactiveEngine:
             "严格只输出 JSON：{\"should_reach_out\": true/false, \"reason\": \"简短原因\", \"topic_hint\": \"建议切入点\"}"
         )
 
-    async def _call_openai_judge(self, api_base: str, api_key: str, model: str, status_card: str) -> Dict[str, Any]:
+    async def _call_openai_judge(
+        self,
+        api_base: str,
+        api_key: str,
+        model: str,
+        status_card: str,
+        timeout_sec: int = 25,
+    ) -> Dict[str, Any]:
+        eff_timeout = min(180, max(5, int(timeout_sec or 25)))
         clean_base = api_base.rstrip("/")
         url = clean_base if clean_base.endswith("/chat/completions") else f"{clean_base}/chat/completions"
         headers = {
@@ -1815,7 +2031,8 @@ class ProactiveEngine:
         }
         try:
             session = await self._get_http_session()
-            async with session.post(url, headers=headers, json=payload) as resp:
+            req_timeout = aiohttp.ClientTimeout(total=eff_timeout)
+            async with session.post(url, headers=headers, json=payload, timeout=req_timeout) as resp:
                 if resp.status >= 400:
                     err_txt = await resp.text()
                     logger.warning(f"[astrbot_plugin_mindful_mate] 判断模型 Chat 接口返回 {resp.status}: {err_txt[:200]}")
@@ -1825,6 +2042,10 @@ class ProactiveEngine:
                 parsed = _parse_jev_json(content)
                 parsed["protocol"] = "openai_chat"
                 return parsed
+        except asyncio.TimeoutError:
+            msg = f"请求决策模型超时（>{eff_timeout}s）"
+            logger.warning(f"[astrbot_plugin_mindful_mate] {msg}")
+            return {"should_reach_out": False, "reason": msg, "protocol": "openai_chat"}
         except Exception as e:
             logger.warning(f"[astrbot_plugin_mindful_mate] 调用判断模型失败: {e}")
             return {"should_reach_out": False, "reason": str(e), "protocol": "openai_chat"}

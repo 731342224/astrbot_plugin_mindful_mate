@@ -105,6 +105,7 @@ const state = {
     has_jev_api_key: false,
     jev_api_key_masked: "",
     jev_check_interval_min: 45,
+    jev_timeout_sec: 25,
     chat_cooldown_hours: 3.0,
     trash_retention_days: 7,
     wakeup_mode: "auto",
@@ -3827,6 +3828,7 @@ function renderProactiveTab() {
   if (document.getElementById("psQuietHours")) document.getElementById("psQuietHours").value = st.quiet_hours || "";
   if (document.getElementById("psJevInterval")) document.getElementById("psJevInterval").value = String(st.jev_check_interval_min ?? 45);
   if (document.getElementById("psCooldownHours")) document.getElementById("psCooldownHours").value = String(st.chat_cooldown_hours ?? 3.0);
+  if (document.getElementById("psJevTimeout")) document.getElementById("psJevTimeout").value = String(st.jev_timeout_sec ?? 25);
   if (document.getElementById("psEnableProactive")) document.getElementById("psEnableProactive").checked = Boolean(st.enable_proactive_reminder);
   if (document.getElementById("psEnableCourseRem")) document.getElementById("psEnableCourseRem").checked = st.enable_course_reminders !== false;
   if (document.getElementById("psEnableSchedRem")) document.getElementById("psEnableSchedRem").checked = st.enable_schedule_reminders !== false;
@@ -4214,6 +4216,7 @@ function readSettingsFormSnapshot() {
     jev_threshold: normFloat("psJevThreshold", 0.65, 2),
     jev_check_interval_min: normInt("psJevInterval", 45),
     chat_cooldown_hours: normFloat("psCooldownHours", 3.0, 2),
+    jev_timeout_sec: normInt("psJevTimeout", 25),
     jev_fallback_to_main_llm: Boolean(document.getElementById("psJevFallback")?.checked),
     jev_api_base: document.getElementById("psJevApiBase")?.value.trim() || "",
     jev_model: document.getElementById("psJevModel")?.value.trim() || "",
@@ -4283,6 +4286,7 @@ async function handleSaveProactiveSettings(e) {
     jev_fallback_to_main_llm: document.getElementById("psJevFallback").checked,
     jev_check_interval_min: parseInt(document.getElementById("psJevInterval").value, 10) || 45,
     chat_cooldown_hours: parseFloat(document.getElementById("psCooldownHours").value) || 3.0,
+    jev_timeout_sec: parseInt(document.getElementById("psJevTimeout")?.value, 10) || 25,
   };
   if (state.clearJevKeyPending) {
     payload.clear_jev_api_key = true;
@@ -4330,13 +4334,34 @@ async function handleTestJudge() {
       box.style.display = "block";
       const probTxt = typeof data.probability === "number" ? `${(data.probability * 100).toFixed(1)}%` : "N/A";
       const verdict = data.should_reach_out ? "✅ 达到阈值，建议主动搭话" : "⏸️ 未达阈值或暂不打扰";
+      const preflight = data.preflight || null;
+      const preflightHtml = preflight
+        ? preflight.would_block
+          ? `<div class="judge-preflight-banner is-blocked">🛡️ 真实巡检拦截提示：${escapeHtml(
+              preflight.summary || ""
+            )}（本次试测仅强制调用模型验通，真实后台巡检不会触发发送）</div>`
+          : `<div class="judge-preflight-banner is-pass">🟢 真实巡检前置检查：${escapeHtml(
+              preflight.summary || ""
+            )}</div>`
+        : "";
+      const turnsCnt = Number.isFinite(Number(data.recent_turns_count)) ? Number(data.recent_turns_count) : 0;
+      const statusCardHtml = data.status_card
+        ? `<details class="judge-status-card-details">` +
+          `<summary>📋 展开本次发给决策模型的完整状态卡（已读取 ${turnsCnt} 条近期对话）</summary>` +
+          `<pre class="log-detail-pre">${escapeHtml(data.status_card)}</pre>` +
+          `</details>`
+        : "";
       box.innerHTML =
+        `${preflightHtml}` +
         `<strong>🧪 判别试测结果：${verdict}</strong>\n` +
         `来源：${escapeHtml(data.source_label || "")}｜耗时：${data.latency_ms ?? 0}ms\n` +
         `概率 (noul)：<b>${probTxt}</b>（阈值 ${data.threshold}）｜方向：<code>${escapeHtml(
           data.topic_category || "-"
         )}</code>｜时机分：${data.score ?? "-"}\n` +
-        `说明：${escapeHtml(data.verdict_explain || data.reason || "")}${data.topic_hint ? "\n切入建议：" + escapeHtml(data.topic_hint) : ""}`;
+        `说明：${escapeHtml(data.verdict_explain || data.reason || "")}${
+          data.topic_hint ? "\n切入建议：" + escapeHtml(data.topic_hint) : ""
+        }` +
+        `${statusCardHtml}`;
     }
     showToast("判断模型试测完成", "success");
   } catch (err) {
