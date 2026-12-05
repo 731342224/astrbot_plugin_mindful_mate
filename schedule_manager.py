@@ -2194,7 +2194,7 @@ class ScheduleManager:
         note_extra = f"（已跳过受限字段：{', '.join(ignored_keys)}）" if ignored_keys else ""
         return f"已更新设置并实时写入 settings.json（无需重载插件）：{changed_summary}{note_extra}"
 
-    # ------------------ 自然语言文本格式化与单一聚合 LLM 分发 ------------------
+    # ------------------ 自然语言文本格式化与高容错 LLM 动作分发 ------------------
 
     def format_week_schedule_summary(
         self, week_num: Optional[int] = None, profile_id: Optional[str] = None
@@ -2382,10 +2382,38 @@ class ScheduleManager:
         interval_days: Optional[int] = None,
         repeat_weekdays: Any = None,
     ) -> str:
-        """单一聚合工具动作分发器。"""
-        act = str(action or "list_all").strip().lower()
+        """领域工具统一动作分发器（支持常见动词别名与周期自动推导）。"""
+        raw_act = str(action or "list_all").strip().lower()
+        action_aliases = {
+            "list": "list_all",
+            "query_all": "list_all",
+            "all": "list_all",
+            "query": "query_day",
+            "get": "query_day",
+            "toggle": "toggle_course_remind",
+            "toggle_remind": "toggle_course_remind",
+            "cancel": "cancel_course",
+            "remove_course": "delete_course",
+            "switch": "switch_profile",
+            "new_profile": "create_profile",
+            "add_event": "add_schedule",
+            "edit_schedule": "update_schedule",
+            "done_schedule": "complete_schedule",
+            "finish_schedule": "complete_schedule",
+            "delete_event": "delete_schedule",
+            "remove_schedule": "delete_schedule",
+            "done_memo": "complete_memo",
+            "finish_memo": "complete_memo",
+            "remove_memo": "delete_memo",
+            "done_daily_task": "complete_daily_task",
+            "finish_daily_task": "complete_daily_task",
+            "checkin_daily_task": "complete_daily_task",
+            "edit_daily_task": "update_daily_task",
+            "remove_daily_task": "delete_daily_task",
+        }
+        act = action_aliases.get(raw_act, raw_act)
 
-        if act in ("list_all", "list", "query_all"):
+        if act == "list_all":
             if date_str and date_str.strip().lower() not in ("", "all"):
                 if date_str.strip().lower() in ("today", "tomorrow", "day_after_tomorrow", "this_week", "next_week", "profiles", "memos"):
                     return self.format_schedule_query(date_str=date_str, profile_name=profile_name)
@@ -2504,7 +2532,11 @@ class ScheduleManager:
             )
             return f"已更新日程《{evt.title}》：{evt.date} {evt.start_time}｜提醒：{'开启' if evt.remind else '关闭'}（今日与日程视图已同步）。"
 
-        if act in ("delete_schedule", "delete_event"):
+        if act == "complete_schedule":
+            evt = self.update_schedule(target=target, done=True)
+            return f"已将单次日程《{evt.title}》标记为已完成（{evt.date}）。"
+
+        if act == "delete_schedule":
             removed = self.delete_schedule(target=target, date_str=date_str if date_str else None)
             if not removed:
                 return f"未找到匹配 '{target}' 的日程或停课记录。"
@@ -2537,15 +2569,25 @@ class ScheduleManager:
                         extra = loaded
                 except Exception:
                     pass
-            eff_desc = str(description).strip() if str(description or "").strip() else str(extra.get("description") or "")
+            eff_desc = (
+                str(description).strip()
+                or str(extra.get("description") or "").strip()
+                or str(note or "").strip()
+            )
             eff_checklist = self._parse_checklist_input(checklist)
             if eff_checklist is None and "checklist" in extra:
                 eff_checklist = self._parse_checklist_input(extra.get("checklist"))
-            eff_repeat_type = str(repeat_type).strip().lower() if str(repeat_type or "").strip() else str(extra.get("repeat_type") or "daily")
             eff_interval = interval_days if (interval_days is not None and int(interval_days) >= 1) else extra.get("interval_days", 1)
             eff_weekdays = self._parse_weekday_list(repeat_weekdays)
             if eff_weekdays is None and "repeat_weekdays" in extra:
                 eff_weekdays = self._parse_weekday_list(extra.get("repeat_weekdays"))
+            raw_rt = str(repeat_type or "").strip().lower() or str(extra.get("repeat_type") or "").strip().lower()
+            if eff_weekdays and raw_rt in ("", "daily"):
+                eff_repeat_type = "weekdays"
+            elif eff_interval is not None and int(eff_interval) > 1 and raw_rt in ("", "daily"):
+                eff_repeat_type = "interval"
+            else:
+                eff_repeat_type = raw_rt or "daily"
             task = self.add_daily_task(
                 title=target,
                 time_str=start_time,
@@ -2599,11 +2641,17 @@ class ScheduleManager:
             upd_checklist = self._parse_checklist_input(checklist)
             if upd_checklist is None and "checklist" in extra:
                 upd_checklist = self._parse_checklist_input(extra.get("checklist"))
-            upd_repeat_type = str(repeat_type).strip().lower() if str(repeat_type or "").strip() else (extra.get("repeat_type") if "repeat_type" in extra else None)
             upd_interval = interval_days if (interval_days is not None and int(interval_days) >= 1) else (extra.get("interval_days") if "interval_days" in extra else None)
             upd_weekdays = self._parse_weekday_list(repeat_weekdays)
             if upd_weekdays is None and "repeat_weekdays" in extra:
                 upd_weekdays = self._parse_weekday_list(extra.get("repeat_weekdays"))
+            raw_upd_rt = str(repeat_type).strip().lower() if str(repeat_type or "").strip() else (str(extra.get("repeat_type") or "").strip().lower() if "repeat_type" in extra else None)
+            if upd_weekdays and raw_upd_rt in (None, "", "daily"):
+                upd_repeat_type = "weekdays"
+            elif upd_interval is not None and int(upd_interval) > 1 and raw_upd_rt in (None, "", "daily"):
+                upd_repeat_type = "interval"
+            else:
+                upd_repeat_type = raw_upd_rt
             task = self.update_daily_task(
                 target=target,
                 time_str=start_time if start_time else None,
@@ -2667,7 +2715,7 @@ class ScheduleManager:
 
         raise ValueError(
             f"不支持的操作 action='{action}'。可用值：list_all, query_day, toggle_course_remind, "
-            "add_course, delete_course, add_schedule, update_schedule, delete_schedule, cancel_course, "
+            "add_course, delete_course, add_schedule, update_schedule, complete_schedule, delete_schedule, cancel_course, "
             "add_memo, complete_memo, delete_memo, add_daily_task, complete_daily_task, update_daily_task, "
             "delete_daily_task, update_quiet_hours, update_settings, switch_profile, create_profile。"
         )

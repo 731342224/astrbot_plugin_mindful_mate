@@ -1,4 +1,4 @@
-"""AstrBot 薄胶水入口：负责生命周期调度、私聊追踪锁定、单一聚合 @llm_tool、全模型安全的无感看板与统一侧边栏 API。"""
+"""AstrBot 薄胶水入口：负责生命周期调度、私聊追踪锁定、5 领域精简 @llm_tool、全模型安全的无感看板与统一侧边栏 API。"""
 
 import asyncio
 from pathlib import Path
@@ -32,7 +32,7 @@ BANNER_PREFIX = "[实时状态看板 |"
     PLUGIN_NAME,
     "夜玄",
     "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生决策模型主动陪伴管家",
-    "2.9.6",
+    "2.10.0",
     "https://github.com/731342224/astrbot_plugin_mindful_mate",
 )
 class SchedulePlugin(Star):
@@ -53,7 +53,7 @@ class SchedulePlugin(Star):
 
         self._register_web_apis()
         logger.info(
-            f"[{PLUGIN_NAME}] v2.9.6 已初始化 | 数据目录: {self.storage.data_dir} | "
+            f"[{PLUGIN_NAME}] v2.10.0 已初始化 | 数据目录: {self.storage.data_dir} | "
             f"主动引擎: {'启用' if self.proactive_engine else '关闭'}"
         )
 
@@ -227,12 +227,165 @@ class SchedulePlugin(Star):
     # 3. 单一聚合 @llm_tool（支持主动顺手记录课程、日程与备忘）
     # =========================================================================
 
-    @llm_tool(name="manage_courses_and_schedules")
-    async def manage_courses_and_schedules(
+    async def _run_llm_action(self, tool_label: str, **kwargs: Any) -> str:
+        """统一在线程池执行 ScheduleManager LLM 动作，确保不阻塞事件循环。"""
+        try:
+            return await asyncio.to_thread(self.manager.handle_llm_action, **kwargs)
+        except Exception as e:
+            logger.error(f"[{PLUGIN_NAME}] {tool_label} 执行异常: {e}")
+            return f"操作失败：{e}"
+
+    @llm_tool(name="query_schedule")
+    async def query_schedule(
         self,
         event: AstrMessageEvent,
-        action: str = "list_all",
-        target: str = "",
+        date_str: str = "today",
+        profile_name: str = "",
+    ) -> str:
+        """只读查询课表、单次日程、周期任务或备忘（如“我明天有什么课”、“查看本周安排”、“有哪些备忘”）。
+
+        Args:
+            date_str(string): 查询范围："today"、"tomorrow"、"day_after_tomorrow"、"this_week"、"next_week"、"daily"（周期任务）、"memos"（备忘）、"all"（完整总表）或 "YYYY-MM-DD"。
+            profile_name(string): 可选指定课表档案名，留空查当前课表。
+        """
+        clean_date = str(date_str or "today").strip()
+        action = "list_all" if clean_date.lower() in ("all", "list_all") else "query_day"
+        return await self._run_llm_action(
+            "query_schedule",
+            action=action,
+            date_str=clean_date or "today",
+            profile_name=profile_name,
+        )
+
+    @llm_tool(name="manage_event_or_memo")
+    async def manage_event_or_memo(
+        self,
+        event: AstrMessageEvent,
+        action: str = "add_schedule",
+        title: str = "",
+        date_str: str = "today",
+        start_time: str = "",
+        end_time: str = "",
+        location: str = "",
+        note: str = "",
+        enable_remind: Optional[bool] = None,
+        advance_min: Optional[int] = None,
+        today_only: bool = False,
+    ) -> str:
+        """管理单次定时日程（如“明天两点开会”、“周五去拔牙”）与无钟点随手备忘（如“记得买牛奶”）。用户隐含提及行程时应主动调用。
+
+        Args:
+            action(string): 操作："add_schedule"（记单次日程）、"update_schedule"（修改日程/时间/开关提醒）、"complete_schedule"（标记日程已完成）、"delete_schedule"（删日程）、"add_memo"（记无钟点备忘）、"complete_memo"（完成备忘）、"delete_memo"（删备忘）。
+            title(string): 日程标题或备忘内容（删除/修改/完成时填关键词即可）。
+            date_str(string): 日期，如 "today"、"tomorrow"、"day_after_tomorrow"、"YYYY-MM-DD"。
+            start_time(string): 开始时间 "HH:MM"，如 "14:30"（全天事件可留空）。
+            end_time(string): 结束时间 "HH:MM"（可选）。
+            location(string): 地点（可选）。
+            note(string): 备注、感受或细节，如 "带身份证"、"有点紧张"（可选）。
+            enable_remind(boolean): 是否响闹钟（默认 true；仅需知晓而不响铃时传 false）。
+            advance_min(number): 提前提醒分钟数，如 15、30、60（可选）。
+            today_only(boolean): 仅临时调整今天的某条日程提醒时传 true，否则 false。
+        """
+        raw = str(action or "add_schedule").strip().lower()
+        act_map = {
+            "add": "add_schedule",
+            "create": "add_schedule",
+            "update": "update_schedule",
+            "edit": "update_schedule",
+            "complete": "complete_schedule",
+            "done": "complete_schedule",
+            "finish": "complete_schedule",
+            "delete": "delete_schedule",
+            "remove": "delete_schedule",
+            "memo": "add_memo",
+        }
+        mapped = act_map.get(raw, raw)
+        return await self._run_llm_action(
+            "manage_event_or_memo",
+            action=mapped,
+            target=title,
+            date_str=date_str,
+            start_time=start_time,
+            end_time=end_time,
+            location=location,
+            note=note,
+            enable_remind=enable_remind,
+            advance_min=advance_min,
+            today_only=today_only,
+        )
+
+    @llm_tool(name="manage_daily_task")
+    async def manage_daily_task(
+        self,
+        event: AstrMessageEvent,
+        action: str = "add",
+        title: str = "",
+        time_str: str = "",
+        enable_remind: Optional[bool] = None,
+        advance_min: Optional[int] = None,
+        repeat_type: str = "",
+        interval_days: Optional[int] = None,
+        repeat_weekdays: str = "",
+        description: str = "",
+        checklist: str = "",
+        today_only: bool = False,
+    ) -> str:
+        """管理重复周期任务与每日习惯打卡（如“每天21点吃维生素”、“每周一三五健身”、“隔天敷面膜”、“我今天背完单词了”）。
+
+        Args:
+            action(string): 操作："add"（新建周期任务）、"complete"（今日打卡/完成任务）、"update"（修改时间/周期/要求/开关）、"delete"（删除周期任务）。
+            title(string): 任务名称或关键词（如 "吃维生素"、"背单词"）。
+            time_str(string): 固定时间 "HH:MM"，如 "21:00"（不填则为全天弹性任务）。
+            enable_remind(boolean): 是否准点必达提醒（true=到点必提醒；false=弹性关心）。
+            advance_min(number): 提前提醒分钟数（默认 15，可选）。
+            repeat_type(string): 周期模式："daily"（每天）、"interval"（隔N天）、"weekdays"（指定星期）。
+            interval_days(number): 隔几天一次（如 2 表示每 2 天一次）。
+            repeat_weekdays(string): 指定星期执行（如 "1,3,5" 或 "周一,周三,周五"）。
+            description(string): 详细要求或验收标准（可选）。
+            checklist(string): 子步骤清单，分号或换行分隔（如 "热身10分钟; 拉伸"）。
+            today_only(boolean): 仅今天临时取消或修改某任务提醒而不改长期模板时传 true。
+        """
+        raw = str(action or "add").strip().lower()
+        act_map = {
+            "add": "add_daily_task",
+            "create": "add_daily_task",
+            "add_daily_task": "add_daily_task",
+            "complete": "complete_daily_task",
+            "done": "complete_daily_task",
+            "check": "complete_daily_task",
+            "checkin": "complete_daily_task",
+            "finish": "complete_daily_task",
+            "complete_daily_task": "complete_daily_task",
+            "update": "update_daily_task",
+            "edit": "update_daily_task",
+            "toggle": "update_daily_task",
+            "update_daily_task": "update_daily_task",
+            "delete": "delete_daily_task",
+            "remove": "delete_daily_task",
+            "delete_daily_task": "delete_daily_task",
+        }
+        mapped = act_map.get(raw, raw)
+        return await self._run_llm_action(
+            "manage_daily_task",
+            action=mapped,
+            target=title,
+            start_time=time_str,
+            enable_remind=enable_remind,
+            advance_min=advance_min,
+            repeat_type=repeat_type,
+            interval_days=interval_days,
+            repeat_weekdays=repeat_weekdays,
+            description=description,
+            checklist=checklist,
+            today_only=today_only,
+        )
+
+    @llm_tool(name="manage_course")
+    async def manage_course(
+        self,
+        event: AstrMessageEvent,
+        action: str = "toggle_remind",
+        course_name: str = "",
         date_str: str = "today",
         day_of_week: str = "",
         start_time: str = "",
@@ -242,81 +395,125 @@ class SchedulePlugin(Star):
         weeks: str = "",
         location: str = "",
         teacher: str = "",
-        note: str = "",
         enable_remind: Optional[bool] = None,
         advance_min: Optional[int] = None,
-        quiet_hours: str = "",
-        profile_name: str = "",
-        settings_json: str = "",
         today_only: bool = False,
-        description: str = "",
-        checklist: str = "",
-        repeat_type: str = "",
-        interval_days: Optional[int] = None,
-        repeat_weekdays: str = "",
+        note: str = "",
     ) -> str:
-        """统一管理固定课表、单次日程、每日任务打卡、随手备忘录、单课提醒开关与提醒设置。
-        当用户在聊天中自然提到具体的课程安排、即将到来的单次行程（如“明天下午两点去拔牙/开会/约饭”）、每天或按固定周期坚持的习惯/任务（如“每周一三五提醒我练口语”、“隔天去健身”或“我今天背完单词了”）、临时停课或待办事项，或要求调整免打扰、上课期间是否暂停搭话、闹钟总开关等偏好时，即使未显式说“帮我记一下”，也应主动调用本工具处理（配置唯一存于 settings.json，切勿手工修改 state.json）。
+        """管理固定课表：开关某节课闹钟、临时停课、增删固定课程或切换课表档案（如“今天高数先别提醒”、“下周二英语停课”、“周五第3-4节加一门物理”）。
 
         Args:
-            action(string): 操作类型。可选值："list_all"（查看全周课表、待办日程、周期任务与备忘总表）、"query_day"（查询指定日期日程，配合 date_str 使用；传 "daily" 可查今日周期任务）、"toggle_course_remind"（按课程名称/简称或 ID 开关单门课提醒或调整提前分钟数）、"add_course"（新增固定课程）、"delete_course"（删除固定课程）、"add_schedule"（新增单次定时日程）、"update_schedule"（更新单次日程、标记完成或开关提醒）、"delete_schedule"（将单次日程或停课记录移入回收站）、"cancel_course"（标记某门课当日停课）、"add_memo"（记一条无钟点备忘）、"complete_memo"（将备忘标记为完成）、"delete_memo"（将备忘移入回收站）、"add_daily_task"（新增周期重复任务/习惯，支持 daily/interval/weekdays 与详细要求/子清单）、"complete_daily_task"（打卡完成今日周期任务）、"update_daily_task"（修改周期任务时间、周期、详细要求、子清单或开关）、"delete_daily_task"（将周期任务移入回收站）、"update_quiet_hours"（修改免打扰时段，如 "00:30-08:00, 12:30-14:00"）、"update_settings"（查看或修改常用提醒设置：不传 settings_json 为查看；传入 JSON 可改 quiet_hours、pause_jev_during_busy、enable_course_reminders、enable_schedule_reminders、enable_daily_task_reminders、default_course_advance_min、default_schedule_advance_min、mute_hard_reminders_in_quiet、enable_proactive_reminder、enable_jev_sentinel、chat_cooldown_hours、trash_retention_days，修改后实时热生效）、"switch_profile"（切换课表档案）、"create_profile"（新建课表档案）。
-            target(string): 目标名称、内容或 ID（课程名、日程标题、备忘内容、课表名或对应 ID）。
-            date_str(string): 日期参数，支持 "today"、"tomorrow"、"day_after_tomorrow"、"this_week"、"next_week"、"YYYY-MM-DD" 等。
-            day_of_week(string): 星期几（如 "1"~"7" 或 "周一"~"周日"，仅 add_course 使用）。
-            start_time(string): 开始时间（24 小时制 "HH:MM"，如 "14:30"）。
-            end_time(string): 结束时间（24 小时制 "HH:MM"，如 "16:00"）。
-            start_period(number): 起始节次（如 1，可选）。
-            end_period(number): 结束节次（如 2，可选）。
-            weeks(string): 上课周次表达式（如 "1-16"、"1-15单"、"2-16双"，可选）。
-            location(string): 教室或活动地点（可选）。
+            action(string): 操作："toggle_remind"（开关某门课提醒/改提前分钟）、"cancel_course"（标记某天停课）、"add_course"（新增固定课）、"delete_course"（删固定课）、"switch_profile"（切换课表）、"create_profile"（新建课表）。
+            course_name(string): 课程名称、简称或课表档案名。
+            date_str(string): 日期（仅停课或 today_only=true 临时调整当天时使用，如 "today"、"tomorrow"、"YYYY-MM-DD"）。
+            day_of_week(string): 星期几（如 "1"~"7" 或 "周一"~"周日"，仅 add_course 必填）。
+            start_time(string): 上课时间 "HH:MM"（可选，若提供 start_period 可不填）。
+            end_time(string): 下课时间 "HH:MM"（可选）。
+            start_period(number): 起始节次，如 1（add_course 可选）。
+            end_period(number): 结束节次，如 2（add_course 可选）。
+            weeks(string): 上课周次，如 "1-16"、"1-15单"（add_course 可选）。
+            location(string): 上课教室（可选）。
             teacher(string): 任课教师（可选）。
-            note(string): 备注信息或用户提及的感受/细节（可选，如 "有点紧张"、"带身份证"）。
-            enable_remind(boolean): 是否开启准点闹钟提醒（true/false；仅需知晓而不响闹钟可传 false）。
-            advance_min(number): 提前提醒分钟数（如 15、30、60）。
-            quiet_hours(string): 免打扰时间段字符串（如 "00:30-08:00, 12:30-14:00"）。
-            profile_name(string): 可选指定课表档案名称。
-            settings_json(string): 仅 action="update_settings" 时使用，JSON 对象字符串，如 '{"pause_jev_during_busy": false, "enable_course_reminders": true, "quiet_hours": "23:45-07:00"}'。
-            today_only(boolean): 仅当用户在说“今天/今晚临时开关某节课/日程/任务”（如“今天这节高数先别提醒”、“今晚那个任务关了”），不影响下周或以后长期设置时传 true；若是要永久修改模板则传 false（默认）。
-            description(string): 周期任务（add_daily_task/update_daily_task）的详细要求或验收标准（可选）。
-            checklist(string): 周期任务的可选子步骤清单，支持用换行或分号分隔（如 "热身10分钟; 卧推4组; 拉伸"）。
-            repeat_type(string): 周期任务重复模式（"daily" 每天、"interval" 隔 N 天、"weekdays" 指定星期）。
-            interval_days(number): 当 repeat_type="interval" 时填写间隔天数（如 2 表示每隔 2 天）。
-            repeat_weekdays(string): 当 repeat_type="weekdays" 时填写执行星期，支持数字或中文（如 "1,3,5" 或 "周一,周三,周五"）。
+            enable_remind(boolean): 是否开启课前闹钟（true/false）。
+            advance_min(number): 课前提前提醒分钟数，如 15、30。
+            today_only(boolean): 说“今天这节课先别提醒，下周照常”时传 true；永久关闭传 false。
+            note(string): 停课原因等备注（可选）。
         """
+        raw = str(action or "toggle_remind").strip().lower()
+        act_map = {
+            "toggle": "toggle_course_remind",
+            "toggle_remind": "toggle_course_remind",
+            "toggle_course_remind": "toggle_course_remind",
+            "cancel": "cancel_course",
+            "cancel_course": "cancel_course",
+            "add": "add_course",
+            "add_course": "add_course",
+            "delete": "delete_course",
+            "remove": "delete_course",
+            "delete_course": "delete_course",
+            "switch": "switch_profile",
+            "switch_profile": "switch_profile",
+            "create": "create_profile",
+            "create_profile": "create_profile",
+        }
+        mapped = act_map.get(raw, raw)
+        return await self._run_llm_action(
+            "manage_course",
+            action=mapped,
+            target=course_name,
+            date_str=date_str,
+            day_of_week=day_of_week,
+            start_time=start_time,
+            end_time=end_time,
+            start_period=start_period,
+            end_period=end_period,
+            weeks=weeks,
+            location=location,
+            teacher=teacher,
+            note=note,
+            enable_remind=enable_remind,
+            advance_min=advance_min,
+            today_only=today_only,
+        )
+
+    @llm_tool(name="manage_reminder_settings")
+    async def manage_reminder_settings(
+        self,
+        event: AstrMessageEvent,
+        action: str = "get",
+        quiet_hours: Optional[str] = None,
+        pause_jev_during_busy: Optional[bool] = None,
+        mute_hard_reminders_in_quiet: Optional[bool] = None,
+        enable_proactive_reminder: Optional[bool] = None,
+        enable_jev_sentinel: Optional[bool] = None,
+        enable_course_reminders: Optional[bool] = None,
+        enable_schedule_reminders: Optional[bool] = None,
+        enable_daily_task_reminders: Optional[bool] = None,
+        default_course_advance_min: Optional[int] = None,
+        default_schedule_advance_min: Optional[int] = None,
+        chat_cooldown_hours: Optional[float] = None,
+    ) -> str:
+        """查看或修改插件提醒与免打扰设置（如“设置凌晨到八点免打扰”、“上课期间别主动找我”、“关闭全部课程闹钟”、“课程默认提前20分钟提醒”）。无需手写 JSON。
+
+        Args:
+            action(string): "get"（查看当前全部设置）或 "update"（修改传入的设置项，传入任意参数时自动按更新处理）。
+            quiet_hours(string): 免打扰时间段，逗号分隔，如 "00:30-08:00, 12:30-14:00"；传空字符串 "" 清空。
+            pause_jev_during_busy(boolean): 上课或日程进行中是否暂停闲聊搭话（true/false）。
+            mute_hard_reminders_in_quiet(boolean): 免打扰期间是否连同准点硬闹钟一起静音（true/false）。
+            enable_proactive_reminder(boolean): 主动提醒与陪伴总开关（true/false）。
+            enable_jev_sentinel(boolean): 潜意识决策陪伴哨兵开关（true/false）。
+            enable_course_reminders(boolean): 固定课程准点闹钟总闸（true/false）。
+            enable_schedule_reminders(boolean): 单次日程准点闹钟总闸（true/false）。
+            enable_daily_task_reminders(boolean): 每日任务必达闹钟总闸（true/false）。
+            default_course_advance_min(number): 课程默认提前提醒分钟数（0~180）。
+            default_schedule_advance_min(number): 日程默认提前提醒分钟数（0~180）。
+            chat_cooldown_hours(number): 主动搭话沉默冷却小时数（0.1~72）。
+        """
+        raw_candidates: Dict[str, Any] = {
+            "quiet_hours": quiet_hours,
+            "pause_jev_during_busy": pause_jev_during_busy,
+            "mute_hard_reminders_in_quiet": mute_hard_reminders_in_quiet,
+            "enable_proactive_reminder": enable_proactive_reminder,
+            "enable_jev_sentinel": enable_jev_sentinel,
+            "enable_course_reminders": enable_course_reminders,
+            "enable_schedule_reminders": enable_schedule_reminders,
+            "enable_daily_task_reminders": enable_daily_task_reminders,
+            "default_course_advance_min": default_course_advance_min,
+            "default_schedule_advance_min": default_schedule_advance_min,
+            "chat_cooldown_hours": chat_cooldown_hours,
+        }
+        updates = {k: v for k, v in raw_candidates.items() if v is not None}
         try:
-            result = await asyncio.to_thread(
-                self.manager.handle_llm_action,
-                action=action,
-                target=target,
-                date_str=date_str,
-                day_of_week=day_of_week,
-                start_time=start_time,
-                end_time=end_time,
-                start_period=start_period,
-                end_period=end_period,
-                weeks=weeks,
-                location=location,
-                teacher=teacher,
-                note=note,
-                enable_remind=enable_remind,
-                advance_min=advance_min,
-                quiet_hours=quiet_hours,
-                profile_name=profile_name,
-                settings_json=settings_json,
-                today_only=today_only,
-                description=description,
-                checklist=checklist,
-                repeat_type=repeat_type,
-                interval_days=interval_days,
-                repeat_weekdays=repeat_weekdays,
-            )
-            if str(action or "").strip().lower() in ("update_quiet_hours", "update_settings"):
+            if updates:
+                res = await asyncio.to_thread(self.manager.update_runtime_preferences, updates)
                 rt = await asyncio.to_thread(self.storage.get_runtime_settings, self.plugin_config)
                 await self._apply_runtime_settings(rt)
-            return result
+                return res
+            _ = action
+            return await asyncio.to_thread(self.manager.update_runtime_preferences, None)
         except Exception as e:
-            logger.error(f"[{PLUGIN_NAME}] manage_courses_and_schedules 执行异常: {e}")
-            return f"课表/日程操作失败：{e}"
+            logger.error(f"[{PLUGIN_NAME}] manage_reminder_settings 执行异常: {e}")
+            return f"提醒设置更新失败：{e}"
 
     # =========================================================================
     # 4. 前缀缓存 & 全模型安全的无感状态看板 (on_llm_request)

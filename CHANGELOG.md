@@ -4,6 +4,20 @@
 
 ---
 
+## [v2.10.0] - 2026-12-05
+### 🧩 面向轻量模型的 5 领域精简工具架构升级（大幅提升填参与选工具准确率）
+- **将原 23 参超级工具拆分为 5 个边界互斥、强类型的领域 `@llm_tool`**（[main.py](main.py)）：
+  1. `query_schedule`：只读查询课表/日程/周期任务/备忘/完整总表（仅 2 参）。
+  2. `manage_event_or_memo`：单次定时日程（含新增/更新/标记完成/删除）与随手备忘录。
+  3. `manage_daily_task`：周期重复任务与每日习惯打卡（支持 `daily` / `interval` / `weekdays`、详细要求与子清单）。
+  4. `manage_course`：固定课表专属（单课提醒开关、`today_only` 仅今日隔离、停课、增删课程、切换/新建档案）。
+  5. `manage_reminder_settings`：提醒与免打扰偏好设置——**彻底移除手写 `settings_json` 嵌套字符串**，全部改用原生平铺强类型参数，并直接热生效至 `settings.json`。
+- **后端高容错与智能自动推导**（[schedule_manager.py](schedule_manager.py)）：
+  - `handle_llm_action()` 新增 `complete_schedule` 支持与常见动词别名映射（如 `done` / `finish` / `check` / `checkin` / `remove` / `toggle`）。
+  - 新增周期自动推导：传入 `repeat_weekdays` 时自动推导 `repeat_type="weekdays"`；传入 `interval_days > 1` 时自动推导 `repeat_type="interval"`；`description` 为空时自动用 `note` 兜底。
+
+---
+
 ## [v2.9.6] - 2026-12-04
 ### 🎯 智能「刚结束」防误判三层联动 + 决策模型自定义超时
 - **三层联动彻底解决下课久后与刚聊过仍误判 `just_finished`**：
