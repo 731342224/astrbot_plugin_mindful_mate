@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./logo.png" alt="心跳日程伴侣封面" width="220" />
   <h1>💓 心跳日程伴侣 (<code>astrbot_plugin_mindful_mate</code>)</h1>
-  <p><b>v2.10.0</b> · 适配 <code>AstrBot &gt;= 4.16</code></p>
+  <p><b>v2.10.2</b> · 适配 <code>AstrBot &gt;= 4.16</code></p>
   <p>集 <b>固定课表 · 单次日程 · 周期任务与详细要求 · 今日已完成清单 · 回收站 · 原生 Jev / Kev-4B 主动陪伴</b> 于一体的四模块全生命周期日程伴侣，采用极简四界面设计集成于 AstrBot 单侧边栏。</p>
 </div>
 
@@ -89,7 +89,7 @@
 ## 🚀 安装、无损迁移与首次使用建议
 
 ### 安装方式
-1. 在 AstrBot 管理后台「插件」页面上传发布压缩包 **`astrbot_plugin_mindful_mate_v2.10.0.zip`**（解压后顶层目录名为 `astrbot_plugin_mindful_mate`）。
+1. 在 AstrBot 管理后台「插件」页面上传发布压缩包 **`astrbot_plugin_mindful_mate_v2.10.2.zip`**（解压后顶层目录名为 `astrbot_plugin_mindful_mate`）。
 2. 如需导入导出 `.ics` 日历或使用原生网络依赖，请确保环境满足 `requirements.txt`：
    - `aiohttp>=3.9.0`
    - `icalendar>=5.0.0`
@@ -165,6 +165,12 @@
 ---
 
 ## 📑 更新日志
+
+### `v2.10.2` (2026-12-05)
+- **修复多步工具链后台回执漏网 & 扩宽历史扫描深度**：放宽底层历史扫描窗口至 `max(400, max_messages * 16)` 防止工具调用帧稀释真实对话轮数，彻底拦截 `【后台...】` 多步工具调用后的最终回执帧；评估日志状态卡上限放宽至 4000 字，试测卡片时机分规范化为 2 位小数。
+
+### `v2.10.1` (2026-12-05)
+- **自定义决策模型对话轮数 + 后台指令过滤**：设置页新增 **`决策携带对话轮数（1~20 轮）`**（默认 4 轮，热生效）；同步过滤 `【后台定期日记整理】` 等伪装为用户的后台插件指令及回执，并微调周末/空闲时段 `casual_checkin` 描述（保留 `dnd_no_topic` 安全一票否决）。
 
 ### `v2.10.0` (2026-12-05)
 - **面向轻量模型的 5 领域精简 `@llm_tool` 架构升级**：将原单一大工具拆分为 `query_schedule`、`manage_event_or_memo`、`manage_daily_task`、`manage_course`、`manage_reminder_settings` 5 个边界互斥的领域小工具，彻底淘汰手拼 `settings_json`，并在后端补充常见动词别名兼容与 `repeat_weekdays`/`interval_days` 周期自动推导，显著提升 Flash 等快速模型的工具选择与填参准确率。

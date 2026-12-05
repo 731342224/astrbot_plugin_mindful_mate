@@ -111,6 +111,10 @@ _SYNTHETIC_PROACTIVE_USER_RE = re.compile(
 )
 _CRONJOB_USER_RE = re.compile(r"^\s*Output\s+your\s+last\s+task\s+result\s+below\.?\s*$", flags=re.IGNORECASE)
 _CRONJOB_ASSISTANT_RE = re.compile(r"^\s*\[CronJob\]", flags=re.IGNORECASE)
+_BACKGROUND_TASK_USER_RE = re.compile(
+    r"^\s*(?:【(?:后台|定时|系统任务|自动整理|定期)[^】]{0,24}】|\[(?:后台|定时|系统任务|CronJob)[^\]]{0,24}\])",
+    flags=re.IGNORECASE,
+)
 _SYSTEM_REMINDER_RE = re.compile(r"<system_reminder>([\s\S]*?)</system_reminder>", flags=re.IGNORECASE)
 _REMINDER_DT_TIME_RE = re.compile(
     r"(?:Current\s+datetime\s*:\s*[^<\r\n]*?|(?:\d{4}-\d{2}-\d{2}\s+))(\d{1,2}:\d{2})\b",
@@ -1502,6 +1506,7 @@ class ProactiveEngine:
             "just_finished_window_min": self._compute_just_finished_window_min(interval_min),
             "last_interaction_ts": max(last_chat_ts, last_proactive_ts),
             "timeout_sec": min(180, max(5, int(settings.get("jev_timeout_sec", 25) or 25))),
+            "context_turns": min(20, max(1, int(settings.get("jev_context_turns", 4) or 4))),
         }
 
     async def _check_jev_sentinel(self, now: datetime) -> bool:
@@ -1517,9 +1522,10 @@ class ProactiveEngine:
         just_finished_window_min = prep["just_finished_window_min"]
         last_interaction_ts = prep["last_interaction_ts"]
         timeout_sec = prep["timeout_sec"]
+        context_turns = prep["context_turns"]
 
         # 第二级：调用决策模型评估
-        recent_turns = await self._load_recent_dialogue(target_umo, max_messages=10)
+        recent_turns = await self._load_recent_dialogue(target_umo, max_messages=context_turns * 2)
         status_card = self._build_jev_status_card(
             now,
             silence_hours,
@@ -1527,6 +1533,7 @@ class ProactiveEngine:
             recent_turns,
             just_finished_window_min=just_finished_window_min,
             last_interaction_ts=last_interaction_ts,
+            context_turns=context_turns,
         )
         decision = await self._evaluate_decision(
             resolved,
@@ -1557,7 +1564,7 @@ class ProactiveEngine:
             "topic_hint": str(decision.get("topic_hint", ""))[:90],
             "protocol": decision.get("protocol", resolved.get("protocol")),
             "mode": resolved.get("source", resolved.get("mode")),
-            "status_card": str(status_card or "")[:1800],
+            "status_card": str(status_card or "")[:4000],
         }
 
         if not should:
@@ -1658,7 +1665,8 @@ class ProactiveEngine:
         last_proactive_ts = float(session_state.get("last_proactive_ts", 0.0) or 0.0)
         last_interaction_ts = max(last_chat_ts, last_proactive_ts)
         silence_hours = round((cur_dt.timestamp() - last_chat_ts) / 3600.0, 1) if last_chat_ts > 0 else 0.0
-        recent_turns = await self._load_recent_dialogue(target_umo, max_messages=10) if target_umo else []
+        context_turns = min(20, max(1, int(settings.get("jev_context_turns", 4) or 4)))
+        recent_turns = await self._load_recent_dialogue(target_umo, max_messages=context_turns * 2) if target_umo else []
         threshold = float(settings.get("jev_threshold", 0.65) or 0.65)
         interval_min = max(1, int(settings.get("jev_check_interval_min", 45) or 45))
         just_finished_window_min = self._compute_just_finished_window_min(interval_min)
@@ -1671,6 +1679,7 @@ class ProactiveEngine:
             recent_turns,
             just_finished_window_min=just_finished_window_min,
             last_interaction_ts=last_interaction_ts,
+            context_turns=context_turns,
         )
         t0 = time.monotonic()
         decision = await self._evaluate_decision(
@@ -1708,6 +1717,7 @@ class ProactiveEngine:
             "preflight": preflight,
             "status_card": status_card,
             "recent_turns_count": len(recent_turns),
+            "context_turns": context_turns,
             "target_umo": target_umo or "",
         }
 
@@ -1719,6 +1729,7 @@ class ProactiveEngine:
         recent_turns: List[Dict[str, Any]],
         just_finished_window_min: int = 60,
         last_interaction_ts: float = 0.0,
+        context_turns: int = 4,
     ) -> str:
         course_items = []
         for c in overview.get("courses", []):
@@ -1777,7 +1788,8 @@ class ProactiveEngine:
             daily_txt = "今日无周期任务"
 
         memo_txt = "；".join(m["content"] for m in overview.get("memos", [])[:5]) or "无未完成备忘"
-        visible_turns = recent_turns[-8:]
+        eff_turns = min(20, max(1, int(context_turns or 4)))
+        visible_turns = recent_turns[-(eff_turns * 2) :]
         formatted_turns: List[str] = []
         for t in visible_turns:
             role_lbl = "assistant(上次主动发过)" if t.get("is_proactive") else str(t.get("role", "user"))
@@ -1798,7 +1810,7 @@ class ProactiveEngine:
             f"今日每日任务打卡：{daily_txt}\n"
             f"未完成备忘录：{memo_txt}\n"
             f"{unanswered_line}"
-            f"最近对话（3~5轮）：\n{turns_txt}"
+            f"最近对话（最多 {eff_turns} 轮）：\n{turns_txt}"
         )
 
     @staticmethod
@@ -1940,7 +1952,7 @@ class ProactiveEngine:
                         "upcoming_care": "An upcoming schedule with emotional note or care-worthy plan is approaching.",
                         "daily_task_nudge": "There is at least one all-day flexible or already-due/overdue unchecked daily task listed under 当下待打卡 (never for future timed tasks before their scheduled time).",
                         "memo_followup": "There are unfinished casual memos suitable to mention lightly.",
-                        "casual_checkin": "Long enough silence and pleasant context for a casual warm greeting.",
+                        "casual_checkin": "Long enough silence and relaxed/free context (including weekends or empty schedule days) for a light, natural follow-up on recent chat topics (weather, meals, rest, plans) or a warm casual greeting.",
                         "dnd_resting": "Do NOT disturb: user is likely sleeping, resting, showering, or in a private wind-down period.",
                         "dnd_busy": "Do NOT disturb: user is currently in class, doing an experiment, or focused on work.",
                         "dnd_just_chatted": "Do NOT disturb: user just ended a conversation, said goodbye, or last message was already an unanswered proactive ping.",
@@ -2102,12 +2114,13 @@ class ProactiveEngine:
         history = _parse_history_list(getattr(conversation, "history", None) if conversation else [])
         return curr_cid, conversation, history
 
-    async def _load_recent_dialogue(self, umo: str, max_messages: int = 10) -> List[Dict[str, Any]]:
+    async def _load_recent_dialogue(self, umo: str, max_messages: int = 8) -> List[Dict[str, Any]]:
         _, _, history = await self._get_conversation_and_history(umo)
         cleaned: List[Dict[str, Any]] = []
         next_assistant_is_proactive = False
         skip_next_cron_assistant = False
-        for msg in history[-(max_messages * 6) :]:
+        scan_limit = max(400, max_messages * 16)
+        for msg in history[-scan_limit:]:
             role = str(msg.get("role", "user"))
             if role not in ("user", "assistant"):
                 continue
@@ -2118,7 +2131,7 @@ class ProactiveEngine:
                 continue
             text, hhmm = _clean_dialogue_turn_text(raw_text)
             if role == "user":
-                if _CRONJOB_USER_RE.match(text):
+                if _CRONJOB_USER_RE.match(text) or _BACKGROUND_TASK_USER_RE.match(text):
                     skip_next_cron_assistant = True
                     next_assistant_is_proactive = False
                     continue
@@ -2127,8 +2140,12 @@ class ProactiveEngine:
                     next_assistant_is_proactive = False
                     continue
             else:
-                if _CRONJOB_ASSISTANT_RE.match(text) or skip_next_cron_assistant:
+                if _CRONJOB_ASSISTANT_RE.match(text):
                     skip_next_cron_assistant = False
+                    next_assistant_is_proactive = False
+                    continue
+                if skip_next_cron_assistant:
+                    # 保持跳过该后台指令后的全部 assistant 帧（含多步 tool_calls 空帧与最终总结帧），直到下一条 user 消息
                     next_assistant_is_proactive = False
                     continue
                 if not text:
@@ -2327,14 +2344,14 @@ class ProactiveEngine:
 
         recent_40 = []
         skip_cron_assistant_wake = False
-        for m in full_history[-60:]:
+        for m in full_history[-240:]:
             m_role = m.get("role")
             if m_role not in ("user", "assistant"):
                 continue
             raw_m = _extract_text_from_msg(m)
             clean_m, _ = _clean_dialogue_turn_text(raw_m)
             if m_role == "user":
-                if _CRONJOB_USER_RE.match(clean_m):
+                if _CRONJOB_USER_RE.match(clean_m) or _BACKGROUND_TASK_USER_RE.match(clean_m):
                     skip_cron_assistant_wake = True
                     continue
                 skip_cron_assistant_wake = False
@@ -2342,8 +2359,10 @@ class ProactiveEngine:
                     continue
                 recent_40.append({"role": "user", "content": clean_m})
             else:
-                if _CRONJOB_ASSISTANT_RE.match(clean_m) or skip_cron_assistant_wake:
+                if _CRONJOB_ASSISTANT_RE.match(clean_m):
                     skip_cron_assistant_wake = False
+                    continue
+                if skip_cron_assistant_wake:
                     continue
                 if clean_m:
                     recent_40.append({"role": "assistant", "content": clean_m})

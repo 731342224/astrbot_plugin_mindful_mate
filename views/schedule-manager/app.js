@@ -106,6 +106,7 @@ const state = {
     jev_api_key_masked: "",
     jev_check_interval_min: 45,
     jev_timeout_sec: 25,
+    jev_context_turns: 4,
     chat_cooldown_hours: 3.0,
     trash_retention_days: 7,
     wakeup_mode: "auto",
@@ -3829,6 +3830,7 @@ function renderProactiveTab() {
   if (document.getElementById("psJevInterval")) document.getElementById("psJevInterval").value = String(st.jev_check_interval_min ?? 45);
   if (document.getElementById("psCooldownHours")) document.getElementById("psCooldownHours").value = String(st.chat_cooldown_hours ?? 3.0);
   if (document.getElementById("psJevTimeout")) document.getElementById("psJevTimeout").value = String(st.jev_timeout_sec ?? 25);
+  if (document.getElementById("psJevContextTurns")) document.getElementById("psJevContextTurns").value = String(st.jev_context_turns ?? 4);
   if (document.getElementById("psEnableProactive")) document.getElementById("psEnableProactive").checked = Boolean(st.enable_proactive_reminder);
   if (document.getElementById("psEnableCourseRem")) document.getElementById("psEnableCourseRem").checked = st.enable_course_reminders !== false;
   if (document.getElementById("psEnableSchedRem")) document.getElementById("psEnableSchedRem").checked = st.enable_schedule_reminders !== false;
@@ -4217,6 +4219,7 @@ function readSettingsFormSnapshot() {
     jev_check_interval_min: normInt("psJevInterval", 45),
     chat_cooldown_hours: normFloat("psCooldownHours", 3.0, 2),
     jev_timeout_sec: normInt("psJevTimeout", 25),
+    jev_context_turns: normInt("psJevContextTurns", 4),
     jev_fallback_to_main_llm: Boolean(document.getElementById("psJevFallback")?.checked),
     jev_api_base: document.getElementById("psJevApiBase")?.value.trim() || "",
     jev_model: document.getElementById("psJevModel")?.value.trim() || "",
@@ -4287,6 +4290,7 @@ async function handleSaveProactiveSettings(e) {
     jev_check_interval_min: parseInt(document.getElementById("psJevInterval").value, 10) || 45,
     chat_cooldown_hours: parseFloat(document.getElementById("psCooldownHours").value) || 3.0,
     jev_timeout_sec: parseInt(document.getElementById("psJevTimeout")?.value, 10) || 25,
+    jev_context_turns: parseInt(document.getElementById("psJevContextTurns")?.value, 10) || 4,
   };
   if (state.clearJevKeyPending) {
     payload.clear_jev_api_key = true;
@@ -4333,6 +4337,10 @@ async function handleTestJudge() {
     if (box) {
       box.style.display = "block";
       const probTxt = typeof data.probability === "number" ? `${(data.probability * 100).toFixed(1)}%` : "N/A";
+      const scoreTxt =
+        typeof data.score === "number" && Number.isFinite(data.score)
+          ? String(Number(data.score.toFixed(2)))
+          : escapeHtml(String(data.score ?? "-"));
       const verdict = data.should_reach_out ? "✅ 达到阈值，建议主动搭话" : "⏸️ 未达阈值或暂不打扰";
       const preflight = data.preflight || null;
       const preflightHtml = preflight
@@ -4345,9 +4353,10 @@ async function handleTestJudge() {
             )}</div>`
         : "";
       const turnsCnt = Number.isFinite(Number(data.recent_turns_count)) ? Number(data.recent_turns_count) : 0;
+      const cfgTurns = Number.isFinite(Number(data.context_turns)) ? Number(data.context_turns) : 4;
       const statusCardHtml = data.status_card
         ? `<details class="judge-status-card-details">` +
-          `<summary>📋 展开本次发给决策模型的完整状态卡（已读取 ${turnsCnt} 条近期对话）</summary>` +
+          `<summary>📋 展开本次发给决策模型的完整状态卡（已读取 ${turnsCnt} 条近期对话 / 上限 ${cfgTurns} 轮）</summary>` +
           `<pre class="log-detail-pre">${escapeHtml(data.status_card)}</pre>` +
           `</details>`
         : "";
@@ -4357,7 +4366,7 @@ async function handleTestJudge() {
         `来源：${escapeHtml(data.source_label || "")}｜耗时：${data.latency_ms ?? 0}ms\n` +
         `概率 (noul)：<b>${probTxt}</b>（阈值 ${data.threshold}）｜方向：<code>${escapeHtml(
           data.topic_category || "-"
-        )}</code>｜时机分：${data.score ?? "-"}\n` +
+        )}</code>｜时机分：${scoreTxt}\n` +
         `说明：${escapeHtml(data.verdict_explain || data.reason || "")}${
           data.topic_hint ? "\n切入建议：" + escapeHtml(data.topic_hint) : ""
         }` +

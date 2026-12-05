@@ -770,7 +770,7 @@
                 </div>
               </div>
 
-              <div class="form-row-3" style="margin-top: 10px;">
+              <div class="form-row-2" style="margin-top: 10px;">
                 <div class="form-group">
                   <label for="psJevInterval">决策模型巡检周期（分钟）</label>
                   <input type="number" id="psJevInterval" class="form-input" min="1" max="1440" value="45" />
@@ -779,9 +779,16 @@
                   <label for="psCooldownHours">主动搭话沉默冷却（小时）</label>
                   <input type="number" id="psCooldownHours" class="form-input" step="0.5" min="0" max="72" value="3.0" />
                 </div>
+              </div>
+
+              <div class="form-row-2" style="margin-top: 10px;">
                 <div class="form-group">
                   <label for="psJevTimeout">决策模型超时（秒，5~180）</label>
                   <input type="number" id="psJevTimeout" class="form-input" min="5" max="180" value="25" />
+                </div>
+                <div class="form-group">
+                  <label for="psJevContextTurns">决策携带对话轮数（1~20 轮）</label>
+                  <input type="number" id="psJevContextTurns" class="form-input" min="1" max="20" value="4" />
                 </div>
               </div>
 
