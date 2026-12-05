@@ -4000,12 +4000,21 @@ function renderJevLogs() {
     const isExpanded = state.expandedLogKeys.has(logKey);
 
     const contextSnap = String(log.status_card || log.trigger_reason || "").trim();
+    const innerThought = String(log.inner_thought || "").trim();
     const detailHtml = isExpanded
       ? `<div class="log-detail-panel">
           ${
+            innerThought
+              ? `<div class="log-detail-section">
+                   <div class="log-detail-label">💭 模型内心权衡</div>
+                   <pre class="log-detail-pre">${escapeHtml(innerThought)}</pre>
+                 </div>`
+              : ""
+          }
+          ${
             explainText
               ? `<div class="log-detail-section">
-                   <div class="log-detail-label">💡 判定理由与拦截说明</div>
+                   <div class="log-detail-label">💡 判定说明</div>
                    <pre class="log-detail-pre">${escapeHtml(explainText)}</pre>
                  </div>`
               : ""
@@ -4368,6 +4377,8 @@ async function handleTestJudge() {
           data.topic_category || "-"
         )}</code>｜时机分：${scoreTxt}\n` +
         `说明：${escapeHtml(data.verdict_explain || data.reason || "")}${
+          data.inner_thought ? "\n💭 内心权衡：" + escapeHtml(data.inner_thought) : ""
+        }${
           data.topic_hint ? "\n切入建议：" + escapeHtml(data.topic_hint) : ""
         }` +
         `${statusCardHtml}`;

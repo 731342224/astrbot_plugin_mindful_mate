@@ -474,18 +474,29 @@ class ScheduleManager:
             enriched["minutes_since_end"] = None
             return enriched
 
-        if enriched.get("done"):
-            enriched["status"] = "done"
-            enriched["status_label"] = "已完成"
-            enriched["minutes_to_start"] = None
-            enriched["minutes_since_end"] = None
-            return enriched
-
         today_d = now_dt.date()
         start_str = str(enriched.get("start_time") or "").strip()
         end_str = str(enriched.get("end_time") or "").strip()
         s_min = _time_to_minutes(start_str)
         e_min = _time_to_minutes(end_str)
+        default_dur = 60 if enriched.get("kind") == "custom_event" else 30
+        eff_end = (
+            (e_min if (e_min is not None and e_min > s_min) else (s_min + default_dur))
+            if s_min is not None
+            else None
+        )
+        cur_min = now_dt.hour * 60 + now_dt.minute
+
+        if enriched.get("done"):
+            enriched["status"] = "done"
+            enriched["status_label"] = "已完成"
+            enriched["minutes_to_start"] = None
+            if target_date == today_d and eff_end is not None and cur_min >= eff_end:
+                enriched["minutes_since_end"] = cur_min - eff_end
+                enriched["effective_end_time"] = f"{(eff_end // 60) % 24:02d}:{eff_end % 60:02d}"
+            else:
+                enriched["minutes_since_end"] = None
+            return enriched
 
         if enriched.get("kind") == "custom_event" and (not start_str or start_str == "00:00"):
             enriched["status"] = "all_day"
@@ -507,15 +518,13 @@ class ScheduleManager:
             enriched["minutes_since_end"] = None
             return enriched
 
-        cur_min = now_dt.hour * 60 + now_dt.minute
-        if s_min is None:
+        if s_min is None or eff_end is None:
             enriched["status"] = "all_day"
             enriched["status_label"] = "全天"
             enriched["minutes_to_start"] = None
             enriched["minutes_since_end"] = None
             return enriched
 
-        eff_end = e_min if (e_min is not None and e_min > s_min) else (s_min + 30)
         if cur_min < s_min:
             diff = s_min - cur_min
             enriched["status"] = "upcoming"
@@ -534,6 +543,7 @@ class ScheduleManager:
             enriched["status_label"] = f"刚结束 {since_end} 分钟" if since_end <= 90 else "已结束"
             enriched["minutes_to_start"] = None
             enriched["minutes_since_end"] = since_end
+            enriched["effective_end_time"] = f"{(eff_end // 60) % 24:02d}:{eff_end % 60:02d}"
         return enriched
 
     def get_day_overview(

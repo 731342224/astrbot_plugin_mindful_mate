@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./logo.png" alt="心跳日程伴侣封面" width="220" />
   <h1>💓 心跳日程伴侣 (<code>astrbot_plugin_mindful_mate</code>)</h1>
-  <p><b>v2.10.2</b> · 适配 <code>AstrBot &gt;= 4.16</code></p>
+  <p><b>v2.11.0</b> · 适配 <code>AstrBot &gt;= 4.16</code></p>
   <p>集 <b>固定课表 · 单次日程 · 周期任务与详细要求 · 今日已完成清单 · 回收站 · 原生 Jev / Kev-4B 主动陪伴</b> 于一体的四模块全生命周期日程伴侣，采用极简四界面设计集成于 AstrBot 单侧边栏。</p>
 </div>
 
@@ -89,7 +89,7 @@
 ## 🚀 安装、无损迁移与首次使用建议
 
 ### 安装方式
-1. 在 AstrBot 管理后台「插件」页面上传发布压缩包 **`astrbot_plugin_mindful_mate_v2.10.2.zip`**（解压后顶层目录名为 `astrbot_plugin_mindful_mate`）。
+1. 在 AstrBot 管理后台「插件」页面上传发布压缩包 **`astrbot_plugin_mindful_mate_v2.11.0.zip`**（解压后顶层目录名为 `astrbot_plugin_mindful_mate`）。
 2. 如需导入导出 `.ics` 日历或使用原生网络依赖，请确保环境满足 `requirements.txt`：
    - `aiohttp>=3.9.0`
    - `icalendar>=5.0.0`
@@ -165,6 +165,9 @@
 ---
 
 ## 📑 更新日志
+
+### `v2.11.0` (2026-12-05)
+- **三桶人话上下文 + 单一决策权 + 防连环轰炸重构**：修复自动完结日程丢失结束时间差的 Bug；决策状态卡重构为「此刻状态 / 眼下鲜活的事件 / 今天更早结束的事 / 今日后续安排」三桶快照，移除事后 `just_finished` 硬拦截把决策主权归还模型；新增单事件已关怀去重与未回复防连环轰炸冷却；SystemOne 新增 `unfinished_thread`，Chat 协议新增第一人称内心权衡 `inner_thought`。
 
 ### `v2.10.2` (2026-12-05)
 - **修复多步工具链后台回执漏网 & 扩宽历史扫描深度**：放宽底层历史扫描窗口至 `max(400, max_messages * 16)` 防止工具调用帧稀释真实对话轮数，彻底拦截 `【后台...】` 多步工具调用后的最终回执帧；评估日志状态卡上限放宽至 4000 字，试测卡片时机分规范化为 2 位小数。

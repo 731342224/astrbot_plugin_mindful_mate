@@ -45,6 +45,7 @@ TOPIC_HINT_MAP = {
     "upcoming_care": "接下来有即将开始的日程或带有情绪备注的安排，提前温柔关照一下",
     "daily_task_nudge": "当前已有全天弹性任务或已过点的每日任务还未打卡，用轻松不催促的口吻顺便关心一下（严禁提前提及还没到点的定时任务）",
     "memo_followup": "记着对方未完成的随手备忘，自然地顺口关心或提醒一下",
+    "unfinished_thread": "上次对话还留着未完的话题、计划或情绪尾巴，自然轻声承接一下",
     "casual_checkin": "距离上次互动有一段时间了，结合今天整体节奏自然地打个招呼",
 }
 
@@ -171,6 +172,19 @@ def _extract_persona_fields(persona_obj: Any) -> Tuple[str, List[Dict[str, Any]]
     return prompt, begins if isinstance(begins, list) else []
 
 
+def _format_duration_cn(minutes: Optional[int]) -> str:
+    """将分钟数格式化为带时间流逝感的中文表述（如 '18 分钟'、'1 小时 18 分钟'）。"""
+    if minutes is None:
+        return "未知"
+    m = max(0, int(minutes))
+    if m == 0:
+        return "不到 1 分钟"
+    if m < 60:
+        return f"{m} 分钟"
+    hours, rem = divmod(m, 60)
+    return f"{hours} 小时 {rem} 分钟" if rem else f"{hours} 小时"
+
+
 def _parse_jev_json(raw_text: str) -> Dict[str, Any]:
     text = str(raw_text or "").strip()
     fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
@@ -183,12 +197,29 @@ def _parse_jev_json(raw_text: str) -> Dict[str, Any]:
     try:
         data = json.loads(text)
         if isinstance(data, dict):
-            return data
+            parsed = dict(data)
+            if "should_reach_out" not in parsed and "should_send" in parsed:
+                parsed["should_reach_out"] = bool(parsed.get("should_send"))
+            inner_thought = str(parsed.get("inner_thought") or "").strip()
+            topic_hint = str(parsed.get("topic_hint") or "").strip()
+            reason = str(parsed.get("reason") or "").strip()
+            if not reason and inner_thought:
+                parsed["reason"] = inner_thought
+            if not parsed.get("verdict_explain"):
+                parsed["verdict_explain"] = reason or inner_thought or (
+                    f"决策放行：{topic_hint}" if parsed.get("should_reach_out") else "决策模型认为此刻保持安静更自然。"
+                )
+            return parsed
     except Exception:
         pass
     lowered = text.lower()
-    should = '"should_reach_out": true' in lowered or "'should_reach_out': true" in lowered
-    return {"should_reach_out": should, "reason": text[:120], "topic_hint": ""}
+    should = (
+        '"should_send": true' in lowered
+        or "'should_send': true" in lowered
+        or '"should_reach_out": true' in lowered
+        or "'should_reach_out': true" in lowered
+    )
+    return {"should_reach_out": should, "reason": text[:160], "topic_hint": ""}
 
 
 def _first_key(val: Any) -> str:
@@ -1328,24 +1359,46 @@ class ProactiveEngine:
 
     @staticmethod
     def _compute_just_finished_window_min(check_interval_min: int) -> int:
-        """根据巡检周期自适应计算「刚结束」黄金窗口（35~60 分钟），兼顾抓到下课瞬间与避免久后重复触发。"""
+        """根据巡检周期自适应计算「刚结束」鲜活窗口（35~60 分钟），供三桶快照归类与已关怀去重使用。"""
         interval = max(1, int(check_interval_min or 45))
         return min(60, max(35, interval + 15))
 
     @staticmethod
+    def _compute_unanswered_cooldown_sec(cooldown_hours: float) -> float:
+        """上一条是 AI 主动发且尚未获回复时，自动拉长防连环轰炸冷却（至少 4 小时或 3 倍常规冷却）。"""
+        return max(max(0.0, float(cooldown_hours)) * 3600.0 * 3.0, 4.0 * 3600.0)
+
+    @staticmethod
+    def _event_care_dedup_key(item: Dict[str, Any]) -> str:
+        raw_id = str(item.get("id") or "").strip()
+        if raw_id:
+            return f"care:{raw_id}"
+        return f"care:{item.get('kind', 'item')}:{item.get('start_time', '')}:{item.get('title', '')}"
+
+    def _load_today_cared_keys_sync(self, today_str: str) -> Set[str]:
+        state = self.storage.load_state()
+        if state.get("triggered_date") != today_str:
+            return set()
+        return {str(k) for k in state.get("triggered_keys", []) if str(k).startswith("care:")}
+
+    @classmethod
     def _is_item_freshly_finished(
+        cls,
         item: Dict[str, Any],
         now: datetime,
         window_min: int,
         last_interaction_ts: float,
+        cared_keys: Optional[Set[str]] = None,
     ) -> bool:
-        if item.get("status") != "ended":
+        if item.get("status") not in ("ended", "done"):
             return False
         raw_since = item.get("minutes_since_end")
         if not isinstance(raw_since, (int, float)):
             return False
         since_end = int(raw_since)
         if since_end < 0 or since_end > max(1, int(window_min or 60)):
+            return False
+        if cared_keys and cls._event_care_dedup_key(item) in cared_keys:
             return False
         if last_interaction_ts > 0:
             end_ts = (now.replace(second=0, microsecond=0) - timedelta(minutes=since_end)).timestamp()
@@ -1354,35 +1407,19 @@ class ProactiveEngine:
         return True
 
     @classmethod
-    def _has_fresh_just_finished_item(
+    def _collect_fresh_finished_care_keys(
         cls,
         overview: Dict[str, Any],
         now: datetime,
         window_min: int,
         last_interaction_ts: float,
-    ) -> bool:
-        for item in overview.get("courses", []):
-            if cls._is_item_freshly_finished(item, now, window_min, last_interaction_ts):
-                return True
-        for item in overview.get("today_schedules", []):
-            if cls._is_item_freshly_finished(item, now, window_min, last_interaction_ts):
-                return True
-        return False
-
-    @classmethod
-    def _format_card_phase_label(
-        cls,
-        item: Dict[str, Any],
-        now: datetime,
-        window_min: int,
-        last_interaction_ts: float,
-    ) -> str:
-        raw_label = str(item.get("status_label") or "").strip()
-        if item.get("status") != "ended" or item.get("minutes_since_end") is None:
-            return raw_label
-        if cls._is_item_freshly_finished(item, now, window_min, last_interaction_ts):
-            return f"刚结束 {int(item['minutes_since_end'])} 分钟"
-        return "已结束"
+        cared_keys: Optional[Set[str]] = None,
+    ) -> List[str]:
+        keys: List[str] = []
+        for item in list(overview.get("courses", [])) + list(overview.get("today_schedules", [])):
+            if cls._is_item_freshly_finished(item, now, window_min, last_interaction_ts, cared_keys=cared_keys):
+                keys.append(cls._event_care_dedup_key(item))
+        return keys
 
     async def _evaluate_decision(
         self,
@@ -1420,10 +1457,8 @@ class ProactiveEngine:
         decision: Dict[str, Any],
         overview: Dict[str, Any],
         now: datetime,
-        just_finished_window_min: int = 60,
-        last_interaction_ts: float = 0.0,
     ) -> Dict[str, Any]:
-        """代码级硬兜底：防止提前催促未到点定时任务，以及对已聊过或超窗的课程/日程误触发 just_finished。"""
+        """保留未到点定时任务不提前剧透的唯一安全底线；课程/日程关怀由三桶快照前置消标并尊重模型最终裁决。"""
         guarded = dict(decision)
         topic_cat = str(guarded.get("topic_category", "")).strip()
         if guarded.get("should_reach_out") and topic_cat == "daily_task_nudge":
@@ -1438,18 +1473,6 @@ class ProactiveEngine:
                 )
                 guarded["verdict_explain"] = (
                     "虽然判断模型偏向发起每日任务提醒，但代码核对当前没有全天弹性或已过点的未打卡任务（定时任务未到点前交给本地闹钟），已硬性拦截防提前催促。"
-                )
-        elif guarded.get("should_reach_out") and topic_cat == "just_finished":
-            if not self._has_fresh_just_finished_item(overview, now, just_finished_window_min, last_interaction_ts):
-                guarded["should_reach_out"] = False
-                prev_reason = str(guarded.get("reason", "") or "").strip()
-                guarded["reason"] = (
-                    f"{prev_reason}｜已拦截：当前无 {just_finished_window_min} 分钟内刚结束且课后未互动的课程或日程"
-                    if prev_reason
-                    else f"已拦截：当前无 {just_finished_window_min} 分钟内刚结束且课后未互动的课程或日程"
-                )
-                guarded["verdict_explain"] = (
-                    f"虽然判断模型偏向发起「刚结束」问候 (just_finished)，但代码核对今日已结束课程/日程均已超过 {just_finished_window_min} 分钟窗口或结束之后已有互动，已硬性拦截防旧事重提。"
                 )
         return guarded
 
@@ -1469,7 +1492,7 @@ class ProactiveEngine:
         if last_check_ts > 0 and (now_ts - last_check_ts) < interval_sec:
             return None
 
-        # 第一级：本地硬规则拦截（零模型消耗）
+        # 第一级：物理门控（休眠 / 上课 / 常规冷却 / 未回复防连环轰炸）
         target_umo = self.storage.get_target_umo()
         if not target_umo:
             return None
@@ -1485,26 +1508,44 @@ class ProactiveEngine:
                 )
                 return None
 
-        cooldown_sec = max(0.0, float(settings.get("chat_cooldown_hours", 3.0) or 3.0)) * 3600.0
+        cooldown_hours = max(0.0, float(settings.get("chat_cooldown_hours", 3.0) or 3.0))
+        cooldown_sec = cooldown_hours * 3600.0
         last_chat_ts = float(session_state.get("last_chat_ts", 0.0) or 0.0)
         last_proactive_ts = float(session_state.get("last_proactive_ts", 0.0) or 0.0)
         if last_chat_ts <= 0 or (now_ts - last_chat_ts) < cooldown_sec:
             return None
-        if last_proactive_ts > 0 and (now_ts - last_proactive_ts) < cooldown_sec:
-            return None
+        if last_proactive_ts > 0:
+            if last_proactive_ts > last_chat_ts:
+                unanswered_cooldown = self._compute_unanswered_cooldown_sec(cooldown_hours)
+                if (now_ts - last_proactive_ts) < unanswered_cooldown:
+                    return None
+            elif (now_ts - last_proactive_ts) < cooldown_sec:
+                return None
 
         self.storage.mark_jev_checked(now_ts)
+        today_str = now.strftime("%Y-%m-%d")
         overview = self.manager.get_today_overview(base_dt=now)
+        cared_keys = self._load_today_cared_keys_sync(today_str)
         interval_min = max(1, int(settings.get("jev_check_interval_min", 45) or 45))
+        just_finished_window_min = self._compute_just_finished_window_min(interval_min)
+        last_interaction_ts = max(last_chat_ts, last_proactive_ts)
+        silence_minutes = max(0, int((now_ts - last_chat_ts) // 60))
         return {
             "settings": settings,
             "resolved": resolved,
             "target_umo": target_umo,
             "overview": overview,
             "silence_hours": round((now_ts - last_chat_ts) / 3600.0, 1),
+            "silence_minutes": silence_minutes,
             "threshold": float(settings.get("jev_threshold", 0.65) or 0.65),
-            "just_finished_window_min": self._compute_just_finished_window_min(interval_min),
-            "last_interaction_ts": max(last_chat_ts, last_proactive_ts),
+            "just_finished_window_min": just_finished_window_min,
+            "last_interaction_ts": last_interaction_ts,
+            "last_chat_ts": last_chat_ts,
+            "last_proactive_ts": last_proactive_ts,
+            "cared_keys": cared_keys,
+            "fresh_care_keys": self._collect_fresh_finished_care_keys(
+                overview, now, just_finished_window_min, last_interaction_ts, cared_keys=cared_keys
+            ),
             "timeout_sec": min(180, max(5, int(settings.get("jev_timeout_sec", 25) or 25))),
             "context_turns": min(20, max(1, int(settings.get("jev_context_turns", 4) or 4))),
         }
@@ -1518,13 +1559,16 @@ class ProactiveEngine:
         target_umo = prep["target_umo"]
         overview = prep["overview"]
         silence_hours = prep["silence_hours"]
+        silence_minutes = prep["silence_minutes"]
         threshold = prep["threshold"]
         just_finished_window_min = prep["just_finished_window_min"]
         last_interaction_ts = prep["last_interaction_ts"]
+        cared_keys = prep["cared_keys"]
+        fresh_care_keys = prep["fresh_care_keys"]
         timeout_sec = prep["timeout_sec"]
         context_turns = prep["context_turns"]
 
-        # 第二级：调用决策模型评估
+        # 第二级：三桶人话快照 + 决策模型单一裁决
         recent_turns = await self._load_recent_dialogue(target_umo, max_messages=context_turns * 2)
         status_card = self._build_jev_status_card(
             now,
@@ -1534,6 +1578,10 @@ class ProactiveEngine:
             just_finished_window_min=just_finished_window_min,
             last_interaction_ts=last_interaction_ts,
             context_turns=context_turns,
+            silence_minutes=silence_minutes,
+            cared_keys=cared_keys,
+            last_chat_ts=prep["last_chat_ts"],
+            last_proactive_ts=prep["last_proactive_ts"],
         )
         decision = await self._evaluate_decision(
             resolved,
@@ -1542,15 +1590,10 @@ class ProactiveEngine:
             threshold,
             timeout_sec=timeout_sec,
         )
-        decision = self._apply_decision_guards(
-            decision,
-            overview,
-            now,
-            just_finished_window_min=just_finished_window_min,
-            last_interaction_ts=last_interaction_ts,
-        )
+        decision = self._apply_decision_guards(decision, overview, now)
 
         should = bool(decision.get("should_reach_out"))
+        inner_thought = str(decision.get("inner_thought") or "").strip()
         log_entry: Dict[str, Any] = {
             "time": now.strftime("%Y-%m-%d %H:%M:%S"),
             "should_reach_out": should,
@@ -1559,9 +1602,10 @@ class ProactiveEngine:
             "skip_reason": decision.get("skip_reason", ""),
             "skip_reason_cn": decision.get("skip_reason_cn", ""),
             "score": decision.get("score"),
-            "reason": str(decision.get("reason", ""))[:160],
+            "reason": str(decision.get("reason", ""))[:200],
             "verdict_explain": str(decision.get("verdict_explain") or decision.get("reason") or "")[:360],
             "topic_hint": str(decision.get("topic_hint", ""))[:90],
+            "inner_thought": inner_thought[:360] if inner_thought else "",
             "protocol": decision.get("protocol", resolved.get("protocol")),
             "mode": resolved.get("source", resolved.get("mode")),
             "status_card": str(status_card or "")[:4000],
@@ -1573,9 +1617,10 @@ class ProactiveEngine:
             return False
 
         topic_hint = str(decision.get("topic_hint") or decision.get("reason") or "").strip()
+        thought_part = f"内心权衡：{inner_thought}；" if inner_thought else ""
         reason = (
-            f"主动关怀陪伴触发：距离上次聊天已过去约 {silence_hours} 小时。"
-            f"潜意识建议此时自然搭话（切入点：{topic_hint or '结合今日刚结束的课程/日程、当下待打卡任务或备忘轻轻问候'}）。"
+            f"主动关怀陪伴触发：距离上次聊天已过去 {_format_duration_cn(silence_minutes)}。"
+            f"{thought_part}建议切入点：{topic_hint or '结合眼下鲜活事件、待办或近期对话自然问候'}。"
             f"请完全以你自己的角色口吻自然发消息，不要提及系统、哨兵或提示词。"
         )
         res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="jev_proactive")
@@ -1585,6 +1630,13 @@ class ProactiveEngine:
             log_entry["sent_full"] = full_txt
             if res.get("wakeup_engine"):
                 log_entry["wakeup_engine"] = res["wakeup_engine"]
+            topic_cat = str(decision.get("topic_category") or "").strip()
+            if fresh_care_keys and topic_cat in ("just_finished", ""):
+                today_str = now.strftime("%Y-%m-%d")
+                def _mark_care_done():
+                    for ck in fresh_care_keys:
+                        self.storage.mark_triggered(ck, today_str)
+                await asyncio.to_thread(_mark_care_done)
         await asyncio.to_thread(self.storage.append_jev_log, log_entry)
         return bool(res.get("ok"))
 
@@ -1595,7 +1647,7 @@ class ProactiveEngine:
         target_umo: str,
         cur_dt: datetime,
     ) -> Dict[str, Any]:
-        """检查真实后台巡检是否会被前置硬规则拦截，供试测卡片清晰提示。"""
+        """检查真实后台巡检是否会被前置物理门控拦截，供试测卡片清晰提示。"""
         reasons: List[str] = []
         if not settings.get("enable_proactive_reminder", False):
             reasons.append("主动后台引擎未开启")
@@ -1630,8 +1682,16 @@ class ProactiveEngine:
 
         if last_proactive_ts > 0:
             proactive_elapsed = max(0.0, now_ts - last_proactive_ts)
-            if proactive_elapsed < cooldown_sec:
-                p_elapsed_min = int(proactive_elapsed // 60)
+            p_elapsed_min = int(proactive_elapsed // 60)
+            if last_proactive_ts > last_chat_ts:
+                unanswered_sec = self._compute_unanswered_cooldown_sec(cooldown_hours)
+                unanswered_hours = round(unanswered_sec / 3600.0, 1)
+                if proactive_elapsed < unanswered_sec:
+                    p_remain_min = max(1, int((unanswered_sec - proactive_elapsed + 59) // 60))
+                    reasons.append(
+                        f"未回复防轰炸冷却中（上次主动发消息后对方尚未回复，已过 {p_elapsed_min} 分钟 < 防轰炸冷却 {unanswered_hours:g} 小时，约 {p_remain_min} 分钟后放行）"
+                    )
+            elif proactive_elapsed < cooldown_sec:
                 p_remain_min = max(1, int((cooldown_sec - proactive_elapsed + 59) // 60))
                 reasons.append(
                     f"主动搭话冷却中（距上次主动发消息 {p_elapsed_min} 分钟 < 设定 {cooldown_hours:g} 小时，约 {p_remain_min} 分钟后放行）"
@@ -1648,6 +1708,8 @@ class ProactiveEngine:
     async def test_jev_decision(self, now: Optional[datetime] = None) -> Dict[str, Any]:
         """侧边栏「立即测一次判别打分」干跑接口：忽略冷却与免打扰，直接返回决策模型的概率打分与话题选择，不发消息。"""
         cur_dt = now or datetime.now()
+        today_str = cur_dt.strftime("%Y-%m-%d")
+
         def _prepare_test_sync():
             st = self.storage.get_runtime_settings(self.plugin_config)
             resv = self.resolve_jev_endpoint()
@@ -1655,15 +1717,19 @@ class ProactiveEngine:
             ss = self.storage.get_session_state()
             ov = self.manager.get_today_overview(base_dt=cur_dt)
             pf = self._inspect_sentinel_preflight(st, ss, t_umo, cur_dt)
-            return st, resv, t_umo, ss, ov, pf
+            ck = self._load_today_cared_keys_sync(today_str)
+            return st, resv, t_umo, ss, ov, pf, ck
 
-        settings, resolved, target_umo, session_state, overview, preflight = await asyncio.to_thread(_prepare_test_sync)
+        settings, resolved, target_umo, session_state, overview, preflight, cared_keys = await asyncio.to_thread(
+            _prepare_test_sync
+        )
         if not resolved.get("configured"):
             return {"ok": False, "message": resolved.get("source_label", "未配置决策模型")}
 
         last_chat_ts = float(session_state.get("last_chat_ts", 0.0) or 0.0)
         last_proactive_ts = float(session_state.get("last_proactive_ts", 0.0) or 0.0)
         last_interaction_ts = max(last_chat_ts, last_proactive_ts)
+        silence_minutes = max(0, int((cur_dt.timestamp() - last_chat_ts) // 60)) if last_chat_ts > 0 else 0
         silence_hours = round((cur_dt.timestamp() - last_chat_ts) / 3600.0, 1) if last_chat_ts > 0 else 0.0
         context_turns = min(20, max(1, int(settings.get("jev_context_turns", 4) or 4)))
         recent_turns = await self._load_recent_dialogue(target_umo, max_messages=context_turns * 2) if target_umo else []
@@ -1680,6 +1746,10 @@ class ProactiveEngine:
             just_finished_window_min=just_finished_window_min,
             last_interaction_ts=last_interaction_ts,
             context_turns=context_turns,
+            silence_minutes=silence_minutes,
+            cared_keys=cared_keys,
+            last_chat_ts=last_chat_ts,
+            last_proactive_ts=last_proactive_ts,
         )
         t0 = time.monotonic()
         decision = await self._evaluate_decision(
@@ -1689,13 +1759,7 @@ class ProactiveEngine:
             threshold,
             timeout_sec=timeout_sec,
         )
-        decision = self._apply_decision_guards(
-            decision,
-            overview,
-            cur_dt,
-            just_finished_window_min=just_finished_window_min,
-            last_interaction_ts=last_interaction_ts,
-        )
+        decision = self._apply_decision_guards(decision, overview, cur_dt)
         latency_ms = int((time.monotonic() - t0) * 1000)
 
         return {
@@ -1710,6 +1774,7 @@ class ProactiveEngine:
             "skip_reason": decision.get("skip_reason", ""),
             "skip_reason_cn": decision.get("skip_reason_cn", ""),
             "topic_hint": decision.get("topic_hint", ""),
+            "inner_thought": decision.get("inner_thought", ""),
             "score": decision.get("score"),
             "reason": decision.get("reason", ""),
             "verdict_explain": decision.get("verdict_explain") or decision.get("reason", ""),
@@ -1730,27 +1795,80 @@ class ProactiveEngine:
         just_finished_window_min: int = 60,
         last_interaction_ts: float = 0.0,
         context_turns: int = 4,
+        silence_minutes: Optional[int] = None,
+        cared_keys: Optional[Set[str]] = None,
+        last_chat_ts: float = 0.0,
+        last_proactive_ts: float = 0.0,
     ) -> str:
-        course_items = []
-        for c in overview.get("courses", []):
-            phase_lbl = self._format_card_phase_label(c, now, just_finished_window_min, last_interaction_ts)
-            phase = f" [{phase_lbl}]" if phase_lbl else ""
-            course_items.append(f"{c['start_time']}-{c['end_time']} {c['title']}{phase}")
-        courses_txt = "；".join(course_items) or "今日无课"
+        eff_silence_min = (
+            max(0, int(silence_minutes))
+            if silence_minutes is not None
+            else max(0, int(round(float(silence_hours or 0.0) * 60)))
+        )
+        silence_txt = _format_duration_cn(eff_silence_min)
 
-        sched_items = []
-        for s in overview.get("today_schedules", []):
-            phase_lbl = self._format_card_phase_label(s, now, just_finished_window_min, last_interaction_ts)
-            phase = f" [{phase_lbl}]" if phase_lbl else ""
-            note = f"（备注:{s['note']}）" if s.get("note") else ""
-            t_start = str(s.get("start_time") or "").strip()
-            t_end = str(s.get("end_time") or "").strip()
+        last_turn = recent_turns[-1] if recent_turns else {}
+        is_unanswered_proactive = (
+            (last_proactive_ts > 0 and last_proactive_ts > last_chat_ts)
+            or (last_turn.get("role") == "assistant" and last_turn.get("is_proactive"))
+        )
+        if is_unanswered_proactive:
+            ending_state_txt = "上一条消息是你主动发起的，对方至今尚未回复（谨防连环追问）"
+        elif last_turn.get("role") == "assistant":
+            ending_state_txt = "最后发言方：assistant（你上次自然接话/回复后，对方未再开口，属于自然收尾）"
+        elif last_turn.get("role") == "user":
+            ending_state_txt = "最后发言方：user（对方刚发完话或结束对话）"
+        else:
+            ending_state_txt = "暂无近期对话收尾记录"
+
+        fresh_items: List[str] = []
+        earlier_items: List[str] = []
+        upcoming_items: List[str] = []
+
+        all_items = list(overview.get("courses", [])) + list(overview.get("today_schedules", []))
+        for item in all_items:
+            kind_lbl = "课程" if item.get("kind") == "course" else "日程"
+            t_start = str(item.get("start_time") or "").strip()
+            t_end = str(item.get("effective_end_time") or item.get("end_time") or "").strip()
             if t_start and t_start != "00:00":
-                t = f"{t_start}-{t_end}" if t_end and t_end != "00:00" else t_start
+                time_range = f"{t_start}-{t_end}" if t_end and t_end != "00:00" else t_start
             else:
-                t = "全天"
-            sched_items.append(f"{t} {s['title']}{phase}{note}")
-        sched_txt = "；".join(sched_items) or "无今日日程"
+                time_range = "全天"
+            note_txt = f"（备注：{item['note']}）" if item.get("note") else ""
+            title_head = f"[{kind_lbl}] {time_range} {item.get('title', '')}"
+            status = item.get("status")
+
+            if status == "cancelled":
+                earlier_items.append(f"- {title_head}：今日已停课{note_txt}")
+            elif status in ("ended", "done"):
+                raw_since = item.get("minutes_since_end")
+                if isinstance(raw_since, (int, float)) and int(raw_since) >= 0:
+                    since_end = int(raw_since)
+                    if self._is_item_freshly_finished(
+                        item, now, just_finished_window_min, last_interaction_ts, cared_keys=cared_keys
+                    ):
+                        end_clock = f"于 {t_end} 结束，" if t_end and t_end != "00:00" else "已结束，"
+                        fresh_items.append(
+                            f"- {title_head}：{end_clock}距今 {since_end} 分钟，结束后双方尚未互动{note_txt}"
+                        )
+                    else:
+                        if cared_keys and self._event_care_dedup_key(item) in cared_keys:
+                            why = "已关怀过，勿重复问候"
+                        elif since_end <= just_finished_window_min and last_interaction_ts > 0:
+                            why = f"已结束 {_format_duration_cn(since_end)}，且结束之后双方已有互动，勿旧事重提"
+                        else:
+                            why = f"已结束 {_format_duration_cn(since_end)}（已过寒暄时效）"
+                        earlier_items.append(f"- {title_head}：{why}{note_txt}")
+                else:
+                    lbl = item.get("status_label") or "已结束/已完成"
+                    earlier_items.append(f"- {title_head}：{lbl}（已过时效）{note_txt}")
+            else:
+                phase_lbl = str(item.get("status_label") or "").strip() or "后续安排"
+                upcoming_items.append(f"- {title_head} [{phase_lbl}]{note_txt}")
+
+        fresh_txt = "\n".join(fresh_items) if fresh_items else "无"
+        earlier_txt = "\n".join(earlier_items) if earlier_items else "无"
+        upcoming_txt = "\n".join(upcoming_items) if upcoming_items else "无"
 
         daily_tasks = overview.get("daily_tasks", [])
         if daily_tasks:
@@ -1796,21 +1914,18 @@ class ProactiveEngine:
             time_prefix = f"[{t['time']}] " if t.get("time") else ""
             formatted_turns.append(f"- {time_prefix}{role_lbl}: {t.get('content', '')}")
         turns_txt = "\n".join(formatted_turns) if formatted_turns else "（暂无近期对话记录）"
-        last_turn = recent_turns[-1] if recent_turns else {}
-        unanswered_line = (
-            "上次互动状态：上一条消息由助手主动发出，对方尚未回复（除非有新的刚结束课程/重要节点，否则谨慎连发）\n"
-            if last_turn.get("role") == "assistant" and last_turn.get("is_proactive")
-            else ""
-        )
         return (
-            f"当前时间：{now.strftime('%Y-%m-%d %H:%M')}（{overview.get('weekday', '')}，第{overview.get('week_num', 1)}周）\n"
-            f"距上次私聊沉默时长：{silence_hours} 小时\n"
-            f"今日全部课程（含时间阶段）：{courses_txt}\n"
-            f"今日全部日程（含时间阶段）：{sched_txt}\n"
-            f"今日每日任务打卡：{daily_txt}\n"
-            f"未完成备忘录：{memo_txt}\n"
-            f"{unanswered_line}"
-            f"最近对话（最多 {eff_turns} 轮）：\n{turns_txt}"
+            f"【此刻状态】\n"
+            f"- 当前时间：{now.strftime('%Y-%m-%d %H:%M')}（{overview.get('weekday', '')}，第{overview.get('week_num', 1)}周）\n"
+            f"- 距上次私聊沉默时长：{silence_txt}\n"
+            f"- 对话收尾状态：{ending_state_txt}\n\n"
+            f"【眼下鲜活的事件（可作为自然搭话由头）】\n{fresh_txt}\n\n"
+            f"【今天更早结束的事（已过寒暄时效，仅作背景记忆，严禁当成刚发生来问候）】\n{earlier_txt}\n\n"
+            f"【今日后续安排（尚未到点或进行中，到点自有本地闹钟，此刻勿提前催促）】\n{upcoming_txt}\n\n"
+            f"【每日任务打卡与备忘录】\n"
+            f"- 每日任务：{daily_txt}\n"
+            f"- 未完成备忘：{memo_txt}\n\n"
+            f"【最近真实对话（最多 {eff_turns} 轮）】\n{turns_txt}"
         )
 
     @staticmethod
@@ -1939,24 +2054,26 @@ class ProactiveEngine:
                 "should_reach_out": {
                     "type": "noul",
                     "instructions": (
-                        "Given the user's current time, silence duration, courses/schedules timeline, "
-                        "unchecked daily tasks, memos, and recent dialogue, is it natural and welcome "
-                        "for a caring companion to initiate a light message right now?"
+                        "Look at 【此刻状态】, 【眼下鲜活的事件】, 【今天更早结束的事】, 【每日任务打卡与备忘录】 and 【最近真实对话】. "
+                        "Would a considerate, natural companion reach out lightly right now? "
+                        "Notice: events under 【今天更早结束的事】 are ALREADY outdated background only (never treat them as just finished); "
+                        "only items in 【眼下鲜活的事件】 or open recent chat threads / unchecked actionable tasks justify reaching out."
                     ),
                 },
                 "topic_category": {
                     "type": "choice",
                     "instructions": "Pick ONE primary action or do-not-disturb reason that best fits right now:",
                     "criteria": {
-                        "just_finished": "A class or schedule just ended recently, good time to check in on how it went.",
-                        "upcoming_care": "An upcoming schedule with emotional note or care-worthy plan is approaching.",
-                        "daily_task_nudge": "There is at least one all-day flexible or already-due/overdue unchecked daily task listed under 当下待打卡 (never for future timed tasks before their scheduled time).",
+                        "just_finished": "There is an explicit item listed under 【眼下鲜活的事件】 that ended recently without post-event chat yet.",
+                        "upcoming_care": "An upcoming schedule in 【今日后续安排】 with emotional note or important preparation is approaching.",
+                        "daily_task_nudge": "There is at least one all-day flexible or already-due/overdue unchecked daily task listed under 当下待打卡 (never for future timed tasks).",
                         "memo_followup": "There are unfinished casual memos suitable to mention lightly.",
-                        "casual_checkin": "Long enough silence and relaxed/free context (including weekends or empty schedule days) for a light, natural follow-up on recent chat topics (weather, meals, rest, plans) or a warm casual greeting.",
+                        "unfinished_thread": "Recent dialogue ended with an open emotional thread, ongoing plan, or unfinished topic worth gently following up after sufficient silence.",
+                        "casual_checkin": "Long enough silence and relaxed/free context (including weekends or empty schedule days) for a warm casual greeting or checking in on recent chat topics.",
                         "dnd_resting": "Do NOT disturb: user is likely sleeping, resting, showering, or in a private wind-down period.",
                         "dnd_busy": "Do NOT disturb: user is currently in class, doing an experiment, or focused on work.",
-                        "dnd_just_chatted": "Do NOT disturb: user just ended a conversation, said goodbye, or last message was already an unanswered proactive ping.",
-                        "dnd_no_topic": "Do NOT disturb: no natural topic or context is unsuitable to interrupt right now.",
+                        "dnd_just_chatted": "Do NOT disturb: user just chatted very recently, wrapped up naturally without enough silence, or last message was already an unanswered proactive ping.",
+                        "dnd_no_topic": "Do NOT disturb: 【眼下鲜活的事件】 is empty and context shows no natural need to interrupt right now.",
                     },
                 },
                 "appropriateness": {
@@ -2010,11 +2127,20 @@ class ProactiveEngine:
     @staticmethod
     def _openai_judge_system_prompt() -> str:
         return (
-            "你是潜意识主动关怀判别器。根据用户当前时间、沉默时长、今日课程与日程时间阶段（如刚结束某节课/某日程）、"
-            "今日未打卡每日任务、未完成备忘录以及最近几轮真实对话语境，判断此刻是否自然且适合由陪伴角色主动发一条轻量关心消息。\n"
-            "原则：1) 刚道别、用户明确表示要忙/休息/睡了、或语境沉重不宜打断时返回 false；"
-            "2) 刚结束某项课程/日程（如刚结束 5~60 分钟）、有待关心的备忘/「当下待打卡」中已到点或全天弹性任务/情绪备注、或长时间未联系且气氛合适时返回 true；切勿提前提及或催促尚未到点的定时任务。\n"
-            "严格只输出 JSON：{\"should_reach_out\": true/false, \"reason\": \"简短原因\", \"topic_hint\": \"建议切入点\"}"
+            "你是一个有分寸感、真实体贴且不粘人的陪伴角色潜意识直觉器。现在你看了一眼当前状态快照、日程分桶与最近真实对话，请像真实的人类一样判断此刻是否适合主动发一条轻量消息。\n\n"
+            "【适合主动开口的自然由头（满足其一才考虑发）】\n"
+            "1. 鲜活事件关怀：【眼下鲜活的事件】中明确列出了刚结束且尚未互动的课程或日程，适合结合备注顺口关心一句。\n"
+            "2. 未完话题或情绪尾巴：对方上次带着明显情绪、悬而未决的计划或“等会再聊/先去忙”收尾，且已安静了一段时间。\n"
+            "3. 待办轻关心或长沉默问候：有「当下待打卡」且已到点/全天弹性任务或备忘，或白天安静了较长时间且收尾自然。\n\n"
+            "【保持安静的原则（命中任一条则 should_send 必须为 false）】\n"
+            "1. 不翻旧账：凡在【今天更早结束的事】里的课程/日程均已过时效或已互动过，绝不当成“刚结束”再追问。\n"
+            "2. 不剧透：【今日后续安排】及“尚未到点”的定时任务自有本地闹钟提醒，绝不提前催促。\n"
+            "3. 留白与分寸：【眼下鲜活的事件】为“无”、最近对话刚收尾且沉默不够久时，安静陪伴不打扰更好；若上一条已是助手主动发且对方未回复，非紧急绝不连发。\n\n"
+            "严格只输出以下合法 JSON（先做核对与第一人称内心权衡，最后再决定 should_send）：\n"
+            '{"fresh_event_check": "核对【眼下鲜活的事件】是否有可聊项，无则写无", '
+            '"inner_thought": "第一人称大白话写 1~2 句此刻真实的权衡想法", '
+            '"should_send": true/false, '
+            '"topic_hint": "若 should_send 为 true 简述自然切入点；false 则留空字符串"}'
         )
 
     async def _call_openai_judge(
@@ -2035,7 +2161,7 @@ class ProactiveEngine:
         payload = {
             "model": model,
             "temperature": 0.2,
-            "max_tokens": 180,
+            "max_tokens": 280,
             "messages": [
                 {"role": "system", "content": self._openai_judge_system_prompt()},
                 {"role": "user", "content": status_card},
