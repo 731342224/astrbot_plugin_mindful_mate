@@ -4,6 +4,19 @@
 
 ---
 
+## [v2.11.1] - 2026-12-06
+### 🧠 通用/推理语言模型结构化意愿分与防截断升级
+- **解决推理模型输出截断导致必判暂不打扰的问题**（[proactive_engine.py](proactive_engine.py)）：
+  - 将 `_call_openai_judge()` 的 `max_tokens` 从 `280` 提升至 `2048`，为带思考链的推理模型（如 `mimo-v2.6-pro` 等）留足思维与完整 JSON 空间；
+  - `_parse_jev_json()` 先行剥离 `<think>...</think>` / `<thought>...</thought>` 干扰内容，并在 `finish_reason == "length"`、空内容耗尽 `reasoning_content` 或未闭合 JSON 时显式标记 `parse_error` / `truncated`，不再静默伪装成正常「暂不打扰」。
+- **语言模型通道（`openai_chat`）接入 `jev_threshold` 统一阈值与 `topic_category` 枚举**：
+  - 升级 `_openai_judge_system_prompt()`，明确澄清 `【眼下鲜活的事件】为无` 仅表示无已录入课表/日程（周末与空闲日属常态，非禁聊指令），给出 `0.00~1.00` 意愿分标尺，要求输出 `willingness` 与标准 `topic_category`（含 `dnd_*` 勿扰一票否决）；
+  - `_parse_jev_json()` 统一按 `(willingness >= threshold) and (not is_dnd)` 裁决（保留旧式纯布尔回退兼容），让设置页 **「触发阈值」** 对普通语言模型同样生效。
+- **侧边栏判别试测与评估日志按协议区分展示**（[app.js](views/schedule-manager/app.js)、[index.html](views/schedule-manager/index.html)）：
+  - 试测卡片与评估日志对 `openai_chat` 展示 **「意愿分 (LLM)」**，对 `systemone` 保留 **「概率 (noul)」**；遇到截断或解析异常时以 `⚠️` 醒目标识。
+
+---
+
 ## [v2.11.0] - 2026-12-05
 ### 🧠 类人化决策重构：三桶时间快照 + 单一决策权 + 防连环轰炸
 - **修复过点自动完结日程丢失结束时间差 Bug**（[schedule_manager.py](schedule_manager.py)）：

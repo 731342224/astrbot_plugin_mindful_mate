@@ -65,6 +65,8 @@ SKIP_REASON_MAP = {
     "no_natural_topic": "当前缺少自然、必要的关心切入点，保持安静陪伴",
 }
 
+VALID_TOPIC_CATEGORIES = set(TOPIC_HINT_MAP.keys()) | set(DND_REASON_MAP.keys())
+
 
 def _is_dnd_category(topic_cat: str) -> bool:
     """判断决策分类是否属于勿扰拦截类（兼容旧版 do_not_disturb 与新版 dnd_* 细分标签）。"""
@@ -185,41 +187,142 @@ def _format_duration_cn(minutes: Optional[int]) -> str:
     return f"{hours} 小时 {rem} 分钟" if rem else f"{hours} 小时"
 
 
-def _parse_jev_json(raw_text: str) -> Dict[str, Any]:
-    text = str(raw_text or "").strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)
+def _parse_jev_json(
+    raw_text: str,
+    threshold: float = 0.65,
+    finish_reason: str = "",
+) -> Dict[str, Any]:
+    raw = str(raw_text or "").strip()
+    cleaned = re.sub(r"<(?:think|thought)>[\s\S]*?</(?:think|thought)>", "", raw, flags=re.IGNORECASE).strip()
+    candidate = cleaned
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", candidate, re.DOTALL | re.IGNORECASE)
     if fence:
-        text = fence.group(1)
+        candidate = fence.group(1)
     else:
-        brace = re.search(r"\{.*\}", text, re.DOTALL)
+        brace = re.search(r"\{.*\}", candidate, re.DOTALL)
         if brace:
-            text = brace.group(0)
+            candidate = brace.group(0)
     try:
-        data = json.loads(text)
+        data = json.loads(candidate)
         if isinstance(data, dict):
             parsed = dict(data)
-            if "should_reach_out" not in parsed and "should_send" in parsed:
-                parsed["should_reach_out"] = bool(parsed.get("should_send"))
+            raw_cat = str(parsed.get("topic_category") or "").strip()
+            topic_cat = raw_cat if (raw_cat in VALID_TOPIC_CATEGORIES or raw_cat.startswith("dnd_")) else ""
+            is_dnd = _is_dnd_category(topic_cat)
+
+            prob: Optional[float] = None
+            for score_key in ("willingness", "probability", "confidence"):
+                raw_score = parsed.get(score_key)
+                if raw_score is not None and not isinstance(raw_score, bool):
+                    try:
+                        val = float(raw_score)
+                        if 1.0 < val <= 100.0:
+                            val = val / 100.0
+                        prob = round(min(1.0, max(0.0, val)), 4)
+                        break
+                    except (TypeError, ValueError):
+                        pass
+
+            raw_should: Optional[bool] = None
+            if "should_send" in parsed:
+                raw_should = bool(parsed.get("should_send"))
+            elif "should_reach_out" in parsed:
+                raw_should = bool(parsed.get("should_reach_out"))
+
+            if prob is not None:
+                if topic_cat:
+                    should = (prob >= threshold) and (not is_dnd)
+                else:
+                    should = (prob >= threshold) and (raw_should if raw_should is not None else True)
+                parsed["probability"] = prob
+            else:
+                should = bool(raw_should) and (not is_dnd)
+
+            parsed["should_reach_out"] = should
+            parsed["topic_category"] = topic_cat
+            if is_dnd:
+                parsed["skip_reason"] = topic_cat
+                parsed["skip_reason_cn"] = DND_REASON_MAP.get(topic_cat, "")
+
             inner_thought = str(parsed.get("inner_thought") or "").strip()
             topic_hint = str(parsed.get("topic_hint") or "").strip()
-            reason = str(parsed.get("reason") or "").strip()
-            if not reason and inner_thought:
-                parsed["reason"] = inner_thought
-            if not parsed.get("verdict_explain"):
-                parsed["verdict_explain"] = reason or inner_thought or (
-                    f"决策放行：{topic_hint}" if parsed.get("should_reach_out") else "决策模型认为此刻保持安静更自然。"
-                )
+            if not topic_hint and should and topic_cat in TOPIC_HINT_MAP:
+                topic_hint = TOPIC_HINT_MAP[topic_cat]
+                parsed["topic_hint"] = topic_hint
+
+            if prob is not None:
+                prob_str = _format_prob_for_threshold(prob, threshold)
+                if not str(parsed.get("reason") or "").strip():
+                    parsed["reason"] = f"LLM 意愿分={prob_str}(阈值{threshold:.2f})｜分类={topic_cat or '未标注'}"
+                if not str(parsed.get("verdict_explain") or "").strip():
+                    if should:
+                        parsed["verdict_explain"] = (
+                            f"语言模型意愿分 {prob_str} ≥ 阈值 {threshold:.2f}，方向「{topic_cat or 'natural'}」，放行发送。"
+                        )
+                    elif is_dnd:
+                        detail = DND_REASON_MAP.get(topic_cat, DND_REASON_MAP["do_not_disturb"])
+                        if prob >= threshold:
+                            parsed["verdict_explain"] = (
+                                f"虽然语言模型意愿分 {prob_str} ≥ 阈值 {threshold:.2f}，但方向判定为「请勿打扰 ({topic_cat})」（{detail}），安全一票否决优先拦截。"
+                            )
+                        else:
+                            parsed["verdict_explain"] = (
+                                f"语言模型意愿分 {prob_str} < 阈值 {threshold:.2f}，且判定「请勿打扰 ({topic_cat})」（{detail}），暂不发送。"
+                            )
+                    else:
+                        parsed["verdict_explain"] = (
+                            f"语言模型意愿分 {prob_str} < 阈值 {threshold:.2f}（意向方向：{topic_cat or '无'}），暂不发消息。"
+                        )
+            else:
+                reason = str(parsed.get("reason") or "").strip()
+                if not reason and inner_thought:
+                    parsed["reason"] = inner_thought
+                if not parsed.get("verdict_explain"):
+                    parsed["verdict_explain"] = reason or inner_thought or (
+                        f"决策放行：{topic_hint}" if should else "决策模型认为此刻保持安静更自然。"
+                    )
             return parsed
     except Exception:
         pass
-    lowered = text.lower()
+
+    is_truncated = (
+        str(finish_reason or "").lower() == "length"
+        or (cleaned.startswith("{") and not cleaned.rstrip().endswith("}"))
+        or (not cleaned and bool(raw))
+    )
+    if is_truncated:
+        snippet = (cleaned or raw)[:140]
+        return {
+            "should_reach_out": False,
+            "probability": None,
+            "topic_category": "",
+            "topic_hint": "",
+            "parse_error": True,
+            "truncated": True,
+            "reason": "模型输出被截断，未能生成完整决策 JSON",
+            "verdict_explain": (
+                f"⚠️ 模型输出被截断（finish_reason={finish_reason or 'truncated'}），未能完成决策 JSON，已按安全策略拦截。原始片段：{snippet}"
+            ),
+        }
+
+    lowered = cleaned.lower()
     should = (
         '"should_send": true' in lowered
         or "'should_send': true" in lowered
         or '"should_reach_out": true' in lowered
         or "'should_reach_out': true" in lowered
     )
-    return {"should_reach_out": should, "reason": text[:160], "topic_hint": ""}
+    if should:
+        return {"should_reach_out": True, "reason": cleaned[:160], "topic_hint": ""}
+    return {
+        "should_reach_out": False,
+        "probability": None,
+        "topic_category": "",
+        "topic_hint": "",
+        "parse_error": True,
+        "reason": cleaned[:160] or "模型未返回合法 JSON",
+        "verdict_explain": f"⚠️ 模型未返回合法 JSON，已按安全策略拦截。原始片段：{(cleaned or raw)[:140]}",
+    }
 
 
 def _first_key(val: Any) -> str:
@@ -1446,10 +1549,11 @@ class ProactiveEngine:
                 api_key=resolved["api_key"],
                 model=resolved["model"],
                 status_card=status_card,
+                threshold=threshold,
                 timeout_sec=timeout_sec,
             )
         if mode == "main_llm":
-            return await self._call_jev_via_main_llm(target_umo, status_card)
+            return await self._call_jev_via_main_llm(target_umo, status_card, threshold=threshold)
         return {"should_reach_out": False, "probability": 0.0, "reason": "unconfigured", "topic_hint": "", "protocol": "none"}
 
     def _apply_decision_guards(
@@ -1608,6 +1712,8 @@ class ProactiveEngine:
             "inner_thought": inner_thought[:360] if inner_thought else "",
             "protocol": decision.get("protocol", resolved.get("protocol")),
             "mode": resolved.get("source", resolved.get("mode")),
+            "parse_error": bool(decision.get("parse_error")),
+            "truncated": bool(decision.get("truncated")),
             "status_card": str(status_card or "")[:4000],
         }
 
@@ -1779,6 +1885,8 @@ class ProactiveEngine:
             "reason": decision.get("reason", ""),
             "verdict_explain": decision.get("verdict_explain") or decision.get("reason", ""),
             "latency_ms": latency_ms,
+            "parse_error": bool(decision.get("parse_error")),
+            "truncated": bool(decision.get("truncated")),
             "preflight": preflight,
             "status_card": status_card,
             "recent_turns_count": len(recent_turns),
@@ -2127,20 +2235,32 @@ class ProactiveEngine:
     @staticmethod
     def _openai_judge_system_prompt() -> str:
         return (
-            "你是一个有分寸感、真实体贴且不粘人的陪伴角色潜意识直觉器。现在你看了一眼当前状态快照、日程分桶与最近真实对话，请像真实的人类一样判断此刻是否适合主动发一条轻量消息。\n\n"
-            "【适合主动开口的自然由头（满足其一才考虑发）】\n"
-            "1. 鲜活事件关怀：【眼下鲜活的事件】中明确列出了刚结束且尚未互动的课程或日程，适合结合备注顺口关心一句。\n"
-            "2. 未完话题或情绪尾巴：对方上次带着明显情绪、悬而未决的计划或“等会再聊/先去忙”收尾，且已安静了一段时间。\n"
-            "3. 待办轻关心或长沉默问候：有「当下待打卡」且已到点/全天弹性任务或备忘，或白天安静了较长时间且收尾自然。\n\n"
-            "【保持安静的原则（命中任一条则 should_send 必须为 false）】\n"
+            "你是一个有分寸感、真实体贴且不粘人的陪伴角色潜意识直觉器。现在你看了一眼当前状态快照、日程分桶与最近真实对话，请像真实的人类一样评估此刻主动发一条轻量消息的意愿分（0.00~1.00）。\n\n"
+            "【重要认知澄清】\n"
+            "- 【眼下鲜活的事件】仅统计用户录入过的课表或单次日程；周末或无课日显示“无”是完全正常的，**绝不代表不能发消息**。请同步结合【最近真实对话】中的生活线索（如去吃饭、洗澡、休息、打游戏、情绪或未完约定）与沉默时长综合判断。\n\n"
+            "【适合主动开口的自然由头】\n"
+            "1. 鲜活事件关怀（just_finished）：【眼下鲜活的事件】中明确列出了刚结束且尚未互动的课程或日程，适合结合备注顺口关心一句。\n"
+            "2. 未完话题或生活线索（unfinished_thread）：对方上次提到具体生活动态（如去吃饭、洗澡、出门、睡一会儿）、带着情绪或“等会再聊/先去忙”收尾，且已安静了一段时间。\n"
+            "3. 待办轻关心或日常问候（daily_task_nudge / memo_followup / upcoming_care / casual_checkin）：有「当下待打卡」且已到点/全天弹性任务或备忘，或沉默较久后的轻松问候。\n\n"
+            "【保持安静与勿扰原则（命中任一条应选 dnd_* 并给低分）】\n"
             "1. 不翻旧账：凡在【今天更早结束的事】里的课程/日程均已过时效或已互动过，绝不当成“刚结束”再追问。\n"
             "2. 不剧透：【今日后续安排】及“尚未到点”的定时任务自有本地闹钟提醒，绝不提前催促。\n"
-            "3. 留白与分寸：【眼下鲜活的事件】为“无”、最近对话刚收尾且沉默不够久时，安静陪伴不打扰更好；若上一条已是助手主动发且对方未回复，非紧急绝不连发。\n\n"
-            "严格只输出以下合法 JSON（先做核对与第一人称内心权衡，最后再决定 should_send）：\n"
+            "3. 留白与分寸：刚聊完沉默不够久、对方正在休息/睡觉/忙碌，或上一条已是助手主动发且对方未回复时，应保持安静（选 dnd_just_chatted / dnd_resting / dnd_busy / dnd_no_topic）。\n\n"
+            "【意愿分 willingness 标尺（0.00 ~ 1.00）】\n"
+            "- 0.00 ~ 0.30：不宜打扰（刚聊完不久、对方可能正在休息/忙碌、上次主动消息未获回复、强行尬聊）\n"
+            "- 0.35 ~ 0.55：略早或由头稍弱，倾向再等一会儿\n"
+            "- 0.60 ~ 0.78：时机自然（沉默已够久，结合近期聊天生活线索或待办/备忘可自然接话或轻声关心）\n"
+            "- 0.80 ~ 1.00：极佳时机（【眼下鲜活的事件】刚结束未互动、或有明显情绪/未完约定尾巴）\n\n"
+            "【topic_category 严格只能从以下枚举中选一个】\n"
+            "放行类：just_finished / unfinished_thread / daily_task_nudge / memo_followup / upcoming_care / casual_checkin\n"
+            "勿扰类：dnd_resting / dnd_busy / dnd_just_chatted / dnd_no_topic\n\n"
+            "严格只输出单个合法 JSON 对象（不要输出多余解释或 markdown 以外废话，简明扼要）：\n"
             '{"fresh_event_check": "核对【眼下鲜活的事件】是否有可聊项，无则写无", '
             '"inner_thought": "第一人称大白话写 1~2 句此刻真实的权衡想法", '
-            '"should_send": true/false, '
-            '"topic_hint": "若 should_send 为 true 简述自然切入点；false 则留空字符串"}'
+            '"willingness": 0.68, '
+            '"topic_category": "unfinished_thread", '
+            '"should_send": true, '
+            '"topic_hint": "若倾向发送则简述自然切入点；勿扰则留空字符串"}'
         )
 
     async def _call_openai_judge(
@@ -2149,6 +2269,7 @@ class ProactiveEngine:
         api_key: str,
         model: str,
         status_card: str,
+        threshold: float = 0.65,
         timeout_sec: int = 25,
     ) -> Dict[str, Any]:
         eff_timeout = min(180, max(5, int(timeout_sec or 25)))
@@ -2161,7 +2282,7 @@ class ProactiveEngine:
         payload = {
             "model": model,
             "temperature": 0.2,
-            "max_tokens": 280,
+            "max_tokens": 2048,
             "messages": [
                 {"role": "system", "content": self._openai_judge_system_prompt()},
                 {"role": "user", "content": status_card},
@@ -2176,8 +2297,17 @@ class ProactiveEngine:
                     logger.warning(f"[astrbot_plugin_mindful_mate] 判断模型 Chat 接口返回 {resp.status}: {err_txt[:200]}")
                     return {"should_reach_out": False, "reason": f"http_{resp.status}", "protocol": "openai_chat"}
                 data = await resp.json()
-                content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-                parsed = _parse_jev_json(content)
+                choice0 = (data.get("choices") or [{}])[0]
+                if not isinstance(choice0, dict):
+                    choice0 = {}
+                finish_reason = str(choice0.get("finish_reason") or "")
+                msg = choice0.get("message") or {}
+                if not isinstance(msg, dict):
+                    msg = {}
+                content = str(msg.get("content") or "")
+                if not content.strip() and msg.get("reasoning_content"):
+                    finish_reason = finish_reason or "length"
+                parsed = _parse_jev_json(content, threshold=threshold, finish_reason=finish_reason)
                 parsed["protocol"] = "openai_chat"
                 return parsed
         except asyncio.TimeoutError:
@@ -2188,7 +2318,7 @@ class ProactiveEngine:
             logger.warning(f"[astrbot_plugin_mindful_mate] 调用判断模型失败: {e}")
             return {"should_reach_out": False, "reason": str(e), "protocol": "openai_chat"}
 
-    async def _call_jev_via_main_llm(self, umo: str, status_card: str) -> Dict[str, Any]:
+    async def _call_jev_via_main_llm(self, umo: str, status_card: str, threshold: float = 0.65) -> Dict[str, Any]:
         try:
             provider_id = None
             if hasattr(self.context, "get_current_chat_provider_id"):
@@ -2204,7 +2334,7 @@ class ProactiveEngine:
                 system_prompt=self._openai_judge_system_prompt(),
             )
             content = str(getattr(llm_resp, "completion_text", "") or "")
-            parsed = _parse_jev_json(content)
+            parsed = _parse_jev_json(content, threshold=threshold)
             parsed["protocol"] = "openai_chat"
             return parsed
         except Exception as e:

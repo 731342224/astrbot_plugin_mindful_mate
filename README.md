@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./logo.png" alt="心跳日程伴侣封面" width="220" />
   <h1>💓 心跳日程伴侣 (<code>astrbot_plugin_mindful_mate</code>)</h1>
-  <p><b>v2.11.0</b> · 适配 <code>AstrBot &gt;= 4.16</code></p>
+  <p><b>v2.11.1</b> · 适配 <code>AstrBot &gt;= 4.16</code></p>
   <p>集 <b>固定课表 · 单次日程 · 周期任务与详细要求 · 今日已完成清单 · 回收站 · 原生 Jev / Kev-4B 主动陪伴</b> 于一体的四模块全生命周期日程伴侣，采用极简四界面设计集成于 AstrBot 单侧边栏。</p>
 </div>
 
@@ -82,14 +82,14 @@
 ### 2. 支持的通信协议
 - **`auto`（推荐）**：当识别到 `system-one`、`typesafe`、`jev`、`kev` 时自动启用原生 **`/v1/systemone`** 概率决策协议（返回触发概率 `noul`、话题方向 `choice` 与时机打分 `score`）；其余模型自动走标准 **`openai_chat`** JSON 评估格式。
 - **`systemone` / `openai_chat`**：支持手动强制指定协议类型。
-- **`jev_threshold`（默认 `0.65`）**：System One 协议下决定 `should_reach_out` 的最小触发概率阈值（范围 `0.05 ~ 0.99`，越低越积极，越高越克制）。
+- **`jev_threshold`（默认 `0.65`）**：System One 协议下决定 `should_reach_out` 的最小触发概率阈值，以及通用语言模型（`openai_chat`）模式下意愿分 `willingness` 的放行阈值（范围 `0.05 ~ 0.99`，越低越积极，越高越克制）。
 
 ---
 
 ## 🚀 安装、无损迁移与首次使用建议
 
 ### 安装方式
-1. 在 AstrBot 管理后台「插件」页面上传发布压缩包 **`astrbot_plugin_mindful_mate_v2.11.0.zip`**（解压后顶层目录名为 `astrbot_plugin_mindful_mate`）。
+1. 在 AstrBot 管理后台「插件」页面上传发布压缩包 **`astrbot_plugin_mindful_mate_v2.11.1.zip`**（解压后顶层目录名为 `astrbot_plugin_mindful_mate`）。
 2. 如需导入导出 `.ics` 日历或使用原生网络依赖，请确保环境满足 `requirements.txt`：
    - `aiohttp>=3.9.0`
    - `icalendar>=5.0.0`
@@ -153,7 +153,7 @@
 | `enable_jev_sentinel` | 🧠 判断模型 | `true` | 启用潜意识判断模型哨兵 |
 | `jev_provider_id` | 🧠 判断模型 | `""` | 自动识别或手动指定判断模型/兼容大模型来源 |
 | `jev_protocol` | 🧠 判断模型 | `"auto"` | 可选 `auto` / `systemone` / `openai_chat` |
-| `jev_threshold` | 🧠 判断模型 | `0.65` | System One 协议触发主动发声的最小概率阈值（`0.05 ~ 0.99`） |
+| `jev_threshold` | 🧠 判断模型 | `0.65` | 触发主动发声的最小概率 / LLM 意愿分阈值（`0.05 ~ 0.99`） |
 | `jev_check_interval_min` | 🧠 判断模型 | `45` | 潜意识哨兵每次评估的最小间隔分钟数 |
 | `chat_cooldown_hours` | 🧠 判断模型 | `3.0` | 距上次互动或主动发声未满该小时数时拦截软性搭话 |
 | `trash_retention_days` | 📌 回收站 | `7` | 日程/周期任务/备忘移入回收站后自动彻底清除天数（支持 `3/7/14/30` 天） |
@@ -165,6 +165,9 @@
 ---
 
 ## 📑 更新日志
+
+### `v2.11.1` (2026-12-06)
+- **通用/推理语言模型结构化意愿打分与防截断升级**：`openai_chat` 决策通道输出上限从 `280` 提升至 `2048` 彻底避免推理模型截断，支持剥离 `<think>`、显式暴露截断异常，并升级为与 SystemOne 同构的 `willingness`（`0.00~1.00`）+ `topic_category` 打分裁决，使设置页「触发阈值」对普通语言模型与周末无日程场景同步热生效；侧边栏试测卡与评估日志按协议区分展示「意愿分 (LLM)」与「概率 (noul)」。
 
 ### `v2.11.0` (2026-12-05)
 - **三桶人话上下文 + 单一决策权 + 防连环轰炸重构**：修复自动完结日程丢失结束时间差的 Bug；决策状态卡重构为「此刻状态 / 眼下鲜活的事件 / 今天更早结束的事 / 今日后续安排」三桶快照，移除事后 `just_finished` 硬拦截把决策主权归还模型；新增单事件已关怀去重与未回复防连环轰炸冷却；SystemOne 新增 `unfinished_thread`，Chat 协议新增第一人称内心权衡 `inner_thought`。

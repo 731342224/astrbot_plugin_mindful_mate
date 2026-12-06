@@ -3936,6 +3936,9 @@ function renderJevLogs() {
     const isTest = isTestEntry(log);
     const proto = String(log.protocol || "");
     const isAlarm = proto.endsWith("_alarm");
+    const isLlmProto = proto === "openai_chat";
+    const probLabel = isLlmProto ? "意愿分" : "概率";
+    const isParseError = Boolean(log.parse_error || log.truncated);
     let probStr = "";
     let probMeterHtml = "";
     if (typeof log.probability === "number") {
@@ -3944,11 +3947,11 @@ function renderJevLogs() {
         pTwo === thresholdTwo && Math.abs(log.probability - thresholdNum) > 1e-9
           ? String(Number(log.probability.toFixed(4)))
           : pTwo;
-      probStr = ` · 概率 ${pFmt}`;
+      probStr = ` · ${probLabel} ${pFmt}`;
       const probPct = Math.max(0, Math.min(100, log.probability * 100));
       const threshPct = Math.max(0, Math.min(100, thresholdNum * 100));
       const isPass = log.probability >= thresholdNum;
-      probMeterHtml = `<span class="log-prob-meter" title="触发概率 ${pFmt} / 阈值 ${thresholdTwo}">
+      probMeterHtml = `<span class="log-prob-meter" title="${probLabel} ${pFmt} / 阈值 ${thresholdTwo}">
         <span class="log-prob-track">
           <span class="log-prob-fill ${isPass ? "is-pass" : "is-below"}" style="width: ${probPct.toFixed(1)}%;"></span>
           <span class="log-prob-threshold" style="left: ${threshPct.toFixed(1)}%;"></span>
@@ -3969,6 +3972,8 @@ function renderJevLogs() {
       ? "🧪 手动测试"
       : isAlarm
       ? "🔔 闹钟必达"
+      : isParseError
+      ? "⚠️ 解析异常"
       : log.should_reach_out
       ? "✅ 放行搭话"
       : "⏸️ 暂不打扰";
@@ -4345,12 +4350,23 @@ async function handleTestJudge() {
     const data = res?.data || res;
     if (box) {
       box.style.display = "block";
+      const isLlmProto = String(data.protocol || "") === "openai_chat";
       const probTxt = typeof data.probability === "number" ? `${(data.probability * 100).toFixed(1)}%` : "N/A";
-      const scoreTxt =
-        typeof data.score === "number" && Number.isFinite(data.score)
-          ? String(Number(data.score.toFixed(2)))
-          : escapeHtml(String(data.score ?? "-"));
-      const verdict = data.should_reach_out ? "✅ 达到阈值，建议主动搭话" : "⏸️ 未达阈值或暂不打扰";
+      const hasScore = typeof data.score === "number" && Number.isFinite(data.score);
+      const scoreTxt = hasScore ? String(Number(data.score.toFixed(2))) : escapeHtml(String(data.score ?? "-"));
+      const verdict =
+        data.parse_error || data.truncated
+          ? "⚠️ 模型输出截断或 JSON 解析失败"
+          : data.should_reach_out
+          ? "✅ 达到阈值，建议主动搭话"
+          : "⏸️ 未达阈值或暂不打扰";
+      const metricLine = isLlmProto
+        ? `意愿分 (LLM)：<b>${probTxt}</b>（阈值 ${data.threshold}）｜方向：<code>${escapeHtml(
+            data.topic_category || "-"
+          )}</code>${hasScore ? `｜时机分：${scoreTxt}` : ""}`
+        : `概率 (noul)：<b>${probTxt}</b>（阈值 ${data.threshold}）｜方向：<code>${escapeHtml(
+            data.topic_category || "-"
+          )}</code>｜时机分：${scoreTxt}`;
       const preflight = data.preflight || null;
       const preflightHtml = preflight
         ? preflight.would_block
@@ -4373,9 +4389,7 @@ async function handleTestJudge() {
         `${preflightHtml}` +
         `<strong>🧪 判别试测结果：${verdict}</strong>\n` +
         `来源：${escapeHtml(data.source_label || "")}｜耗时：${data.latency_ms ?? 0}ms\n` +
-        `概率 (noul)：<b>${probTxt}</b>（阈值 ${data.threshold}）｜方向：<code>${escapeHtml(
-          data.topic_category || "-"
-        )}</code>｜时机分：${scoreTxt}\n` +
+        `${metricLine}\n` +
         `说明：${escapeHtml(data.verdict_explain || data.reason || "")}${
           data.inner_thought ? "\n💭 内心权衡：" + escapeHtml(data.inner_thought) : ""
         }${
