@@ -4,6 +4,22 @@
 
 ---
 
+## [v2.13.0] - 2026-12-07
+### 🛡️ 安全性、可靠性、防话痨上限与全异步架构全面加固
+- **5 项关键可靠性与隐私修复**：
+  - **无感状态看板隐私隔离**（[main.py](main.py)）：`inject_context_banner()` 新增 `_is_banner_allowed_for_context()`，已锁定 `pinned_umo` 时仅向该会话注入看板，未锁定时仅向私聊注入，彻底杜绝群聊或他人私聊泄露个人课表与备忘；
+  - **跨零点闹钟 TTL 去重**（[storage.py](storage.py)、[proactive_engine.py](proactive_engine.py)）：新增 24 小时时间戳去重表 `triggered_key_ts`，解决 `23:57` 触发的跨零点闹钟在 `00:00` 后因日期翻篇被清空而重复响铃的问题；
+  - **试测 HTTP Session 清理**（[main.py](main.py)）：主动引擎未开启时执行判别试测或测试唤醒后，`finally` 自动调用 `await engine.stop()` 释放 `aiohttp.ClientSession`；
+  - **删课自动清理孤儿调课记录**（[storage.py](storage.py)、[main.py](main.py)、[app.js](views/schedule-manager/app.js)）：`delete_course()` / `delete_courses_by_ids()` / `clear_all_courses()` 自动清除关联的 `cancel_course` 与 `makeup_course` 并实时回传前端；
+  - **调入补课闹钟精准语义**：轨道 A 课程闹钟对 `is_rescheduled=True` 的补课自动改用「调课补课准点提醒」并携带原上课日期与调课备注。
+- **4 项高频体验升级**：
+  - **中文星期防“回到过去”**（[schedule_manager.py](schedule_manager.py)）：`resolve_date_str(..., prefer_future=True)` 在新增日程、改期与调课目标日下，当输入“周一”等无前缀星期且当天已过本周对应日期时自动顺延至下周（明确“本周 X / 下周 X”仍严格按对应周解析）；
+  - **非阻塞调课冲突预警**：`reschedule_course()`、`update_reschedule()`、`move_day_courses(dry_run=True)` 与侧边栏调课弹窗实时检测目标日期节次重叠并给出醒目提醒（仍允许保存）；
+  - **每日轨道 B 主动搭话上限 (`max_daily_proactive`)**：支持在「⚙️ 设置」或聊天工具中设置 `0~20` 次/天（`0` 为不限），仅限制主动闲聊，绝不影响轨道 A 硬闹钟；
+  - **全部 Web API 全面异步化**：将 `api_day_overview`、`api_day_mute`、`api_course_toggle`、`api_schedule_toggle`、`api_memos_manage`、`api_daily_tasks_manage`、`api_profiles_manage`、`api_config_save`、`api_course_save`、`api_course_delete`、`api_events_list`、`api_events_save`、`api_trash_manage` 全部磁盘 I/O 迁入 `asyncio.to_thread()`。
+
+---
+
 ## [v2.12.1] - 2026-12-07
 ### 🐛 修复调课弹窗隔离与 7 项全链路边界漏洞
 - **调入补课专属编辑弹窗（彻底隔离固定课表模板）**（[schedule_manager.py](schedule_manager.py)、[main.py](main.py)、[index.html](views/schedule-manager/index.html)、[app.js](views/schedule-manager/app.js)）：

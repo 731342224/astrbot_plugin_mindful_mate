@@ -1213,7 +1213,7 @@ class ProactiveEngine:
     def _run_maintenance_sync(self, cur_dt: datetime) -> None:
         today_str = cur_dt.strftime("%Y-%m-%d")
         now_ts = cur_dt.timestamp()
-        self.storage.cleanup_triggered_keys(today_str)
+        self.storage.cleanup_triggered_keys(today_str, now_ts=now_ts)
         self.manager.auto_complete_ended_schedules(now=cur_dt)
         self.storage.purge_expired_trash(now_ts=now_ts)
         self.storage.trim_jev_logs()
@@ -1322,8 +1322,9 @@ class ProactiveEngine:
                     continue
 
                 dedup_key = f"course:{course['id']}:{target_d_str}:{start_hhmm}"
+                now_ts = now.timestamp()
                 if dedup_key in self._inflight_keys or await asyncio.to_thread(
-                    self.storage.is_triggered, dedup_key, today_str
+                    self.storage.is_triggered, dedup_key, today_str, now_ts
                 ):
                     continue
 
@@ -1333,13 +1334,22 @@ class ProactiveEngine:
                     end_hhmm = str(course.get("end_time", "") or "").strip()
                     course_span = f"{start_hhmm}-{end_hhmm}" if end_hhmm else start_hhmm
                     time_hint = f"还有约 {advance_min} 分钟" if advance_min > 0 else "马上就要开始"
-                    reason = (
-                        f"课程准点提醒：用户在 {target_d_str} {course_span} 有一门固定课程《{course['title']}》{loc_str}，"
-                        f"现在距离上课{time_hint}，请用符合你当前人设的口吻自然地提醒对方准备上课。"
-                    )
+                    if course.get("is_rescheduled"):
+                        orig_d = str(course.get("origin_date") or "").strip()
+                        orig_hint = f"由 {orig_d} 临时调入的" if orig_d else "临时调入的"
+                        note_str = f"，调课备注：{course['note']}" if course.get("note") else ""
+                        reason = (
+                            f"调课补课准点提醒：用户在 {target_d_str} {course_span} 有一节{orig_hint}补课《{course['title']}》{loc_str}{note_str}，"
+                            f"现在距离上课{time_hint}，请用符合你当前人设的口吻自然地提醒对方准时上课（顺带留意调课教室变化）。"
+                        )
+                    else:
+                        reason = (
+                            f"课程准点提醒：用户在 {target_d_str} {course_span} 有一门固定课程《{course['title']}》{loc_str}，"
+                            f"现在距离上课{time_hint}，请用符合你当前人设的口吻自然地提醒对方准备上课。"
+                        )
                     res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="course_alarm")
                     if res.get("ok"):
-                        await asyncio.to_thread(self.storage.mark_triggered, dedup_key, today_str)
+                        await asyncio.to_thread(self.storage.mark_triggered, dedup_key, today_str, now_ts)
                         self._failed_alarm_logged.pop(dedup_key, None)
                         fired_keys.append(dedup_key)
                     else:
@@ -1369,8 +1379,9 @@ class ProactiveEngine:
                     continue
 
                 dedup_key = f"schedule:{sched['id']}:{target_d_str}:{start_hhmm}"
+                now_ts = now.timestamp()
                 if dedup_key in self._inflight_keys or await asyncio.to_thread(
-                    self.storage.is_triggered, dedup_key, today_str
+                    self.storage.is_triggered, dedup_key, today_str, now_ts
                 ):
                     continue
 
@@ -1387,7 +1398,7 @@ class ProactiveEngine:
                     )
                     res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="schedule_alarm")
                     if res.get("ok"):
-                        await asyncio.to_thread(self.storage.mark_triggered, dedup_key, today_str)
+                        await asyncio.to_thread(self.storage.mark_triggered, dedup_key, today_str, now_ts)
                         self._failed_alarm_logged.pop(dedup_key, None)
                         fired_keys.append(dedup_key)
                     else:
@@ -1417,8 +1428,9 @@ class ProactiveEngine:
                     continue
 
                 dedup_key = f"daily:{dt_task['id']}:{target_d_str}:{task_hhmm}"
+                now_ts = now.timestamp()
                 if dedup_key in self._inflight_keys or await asyncio.to_thread(
-                    self.storage.is_triggered, dedup_key, today_str
+                    self.storage.is_triggered, dedup_key, today_str, now_ts
                 ):
                     continue
 
@@ -1446,7 +1458,7 @@ class ProactiveEngine:
                     )
                     res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="daily_task_alarm")
                     if res.get("ok"):
-                        await asyncio.to_thread(self.storage.mark_triggered, dedup_key, today_str)
+                        await asyncio.to_thread(self.storage.mark_triggered, dedup_key, today_str, now_ts)
                         self._failed_alarm_logged.pop(dedup_key, None)
                         fired_keys.append(dedup_key)
                     else:
@@ -1626,8 +1638,12 @@ class ProactiveEngine:
             elif (now_ts - last_proactive_ts) < cooldown_sec:
                 return None
 
-        self.storage.mark_jev_checked(now_ts)
         today_str = now.strftime("%Y-%m-%d")
+        max_daily = min(20, max(0, int(settings.get("max_daily_proactive", 0) or 0)))
+        if max_daily > 0 and self.storage.get_daily_soft_proactive_count(today_str) >= max_daily:
+            return None
+
+        self.storage.mark_jev_checked(now_ts)
         overview = self.manager.get_today_overview(base_dt=now)
         cared_keys = self._load_today_cared_keys_sync(today_str)
         interval_min = max(1, int(settings.get("jev_check_interval_min", 45) or 45))
@@ -1731,6 +1747,8 @@ class ProactiveEngine:
         )
         res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="jev_proactive")
         if res.get("ok"):
+            today_str = now.strftime("%Y-%m-%d")
+            await asyncio.to_thread(self.storage.increment_daily_soft_proactive_count, today_str)
             full_txt = str(res.get("preview", ""))
             log_entry["sent_preview"] = full_txt[:160]
             log_entry["sent_full"] = full_txt
@@ -1738,10 +1756,9 @@ class ProactiveEngine:
                 log_entry["wakeup_engine"] = res["wakeup_engine"]
             topic_cat = str(decision.get("topic_category") or "").strip()
             if fresh_care_keys and topic_cat in ("just_finished", ""):
-                today_str = now.strftime("%Y-%m-%d")
                 def _mark_care_done():
                     for ck in fresh_care_keys:
-                        self.storage.mark_triggered(ck, today_str)
+                        self.storage.mark_triggered(ck, today_str, now.timestamp())
                 await asyncio.to_thread(_mark_care_done)
         await asyncio.to_thread(self.storage.append_jev_log, log_entry)
         return bool(res.get("ok"))
@@ -1802,6 +1819,13 @@ class ProactiveEngine:
                 reasons.append(
                     f"主动搭话冷却中（距上次主动发消息 {p_elapsed_min} 分钟 < 设定 {cooldown_hours:g} 小时，约 {p_remain_min} 分钟后放行）"
                 )
+
+        max_daily = min(20, max(0, int(settings.get("max_daily_proactive", 0) or 0)))
+        if max_daily > 0:
+            cur_today = cur_dt.strftime("%Y-%m-%d")
+            sent_cnt = self.storage.get_daily_soft_proactive_count(cur_today)
+            if sent_cnt >= max_daily:
+                reasons.append(f"已达今日主动搭话上限（今日已发 {sent_cnt}/{max_daily} 次，明日自动重置）")
 
         return {
             "would_block": bool(reasons),

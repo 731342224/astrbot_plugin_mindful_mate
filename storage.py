@@ -51,6 +51,7 @@ DEFAULT_RUNTIME_SETTINGS: Dict[str, Any] = {
     "jev_timeout_sec": 25,
     "jev_context_turns": 4,
     "chat_cooldown_hours": 3.0,
+    "max_daily_proactive": 0,
     "trash_retention_days": 7,
     "wakeup_mode": "auto",
 }
@@ -526,6 +527,9 @@ class ScheduleStorage:
             "jev_logs": [],
             "triggered_date": "",
             "triggered_keys": [],
+            "triggered_key_ts": {},
+            "daily_soft_proactive_date": "",
+            "daily_soft_proactive_count": 0,
             "daily_course_overrides": {},
             "muted_dates": [],
         }
@@ -926,6 +930,29 @@ class ScheduleStorage:
             self.save_courses(courses, profile_id=pid)
             return course
 
+    def delete_course_related_events(
+        self,
+        course_ids: Optional[List[str]] = None,
+        clear_all_course_events: bool = False,
+        profile_id: Optional[str] = None,
+    ) -> int:
+        """删除课程或清空课表时，自动清理关联的停课与调入补课记录，避免产生孤儿事件。"""
+        with self._lock:
+            pid = profile_id or self.get_active_profile_id()
+            events = self.load_events(profile_id=pid)
+            id_set = {str(cid).strip() for cid in (course_ids or []) if str(cid).strip()}
+            kept: List[ScheduleEvent] = []
+            removed = 0
+            for e in events:
+                if e.type in ("cancel_course", "makeup_course"):
+                    if clear_all_course_events or (e.target_course_id and e.target_course_id in id_set):
+                        removed += 1
+                        continue
+                kept.append(e)
+            if removed > 0:
+                self.save_events(kept, profile_id=pid)
+            return removed
+
     def delete_course(self, course_id: str, profile_id: Optional[str] = None) -> bool:
         with self._lock:
             pid = profile_id or self.get_active_profile_id()
@@ -934,6 +961,7 @@ class ScheduleStorage:
             if len(new_courses) == len(courses):
                 return False
             self.save_courses(new_courses, profile_id=pid)
+            self.delete_course_related_events(course_ids=[course_id], profile_id=pid)
             return True
 
     def delete_courses_by_ids(self, course_ids: List[str], profile_id: Optional[str] = None) -> int:
@@ -947,6 +975,7 @@ class ScheduleStorage:
             removed = len(courses) - len(new_courses)
             if removed > 0:
                 self.save_courses(new_courses, profile_id=pid)
+                self.delete_course_related_events(course_ids=list(id_set), profile_id=pid)
             return removed
 
     def clear_all_courses(self, profile_id: Optional[str] = None) -> int:
@@ -955,6 +984,7 @@ class ScheduleStorage:
             courses = self.load_courses(profile_id=pid)
             count = len(courses)
             self.save_courses([], profile_id=pid)
+            self.delete_course_related_events(clear_all_course_events=True, profile_id=pid)
             return count
 
     def import_courses(
@@ -1338,6 +1368,7 @@ class ScheduleStorage:
             "jev_timeout_sec": min(180, _coerce_int(_val("jev_timeout_sec"), 25, minimum=5)),
             "jev_context_turns": min(20, _coerce_int(_val("jev_context_turns"), 4, minimum=1)),
             "chat_cooldown_hours": cd_val,
+            "max_daily_proactive": min(20, _coerce_int(_val("max_daily_proactive"), 0, minimum=0)),
             "trash_retention_days": min(90, _coerce_int(_val("trash_retention_days"), 7, minimum=1)),
             "wakeup_mode": wm,
         }
@@ -1737,9 +1768,29 @@ class ScheduleStorage:
             "last_chat_ts": float(state.get("last_chat_ts", 0.0) or 0.0),
             "last_proactive_ts": float(state.get("last_proactive_ts", 0.0) or 0.0),
             "last_jev_check_ts": float(state.get("last_jev_check_ts", 0.0) or 0.0),
+            "daily_soft_proactive_date": str(state.get("daily_soft_proactive_date", "")).strip(),
+            "daily_soft_proactive_count": int(state.get("daily_soft_proactive_count", 0) or 0),
             "sessions": state.get("sessions", {}),
             "jev_logs": state.get("jev_logs", []),
         }
+
+    def get_daily_soft_proactive_count(self, today_str: str) -> int:
+        with self._lock:
+            state = self.load_state()
+            if str(state.get("daily_soft_proactive_date", "")).strip() != today_str:
+                return 0
+            return max(0, int(state.get("daily_soft_proactive_count", 0) or 0))
+
+    def increment_daily_soft_proactive_count(self, today_str: str) -> int:
+        with self._lock:
+            state = self.load_state()
+            if str(state.get("daily_soft_proactive_date", "")).strip() != today_str:
+                state["daily_soft_proactive_date"] = today_str
+                state["daily_soft_proactive_count"] = 1
+            else:
+                state["daily_soft_proactive_count"] = max(0, int(state.get("daily_soft_proactive_count", 0) or 0)) + 1
+            self.save_state(state)
+            return int(state["daily_soft_proactive_count"])
 
     def set_active_umo(self, umo: str) -> None:
         with self._lock:
@@ -1983,13 +2034,29 @@ class ScheduleStorage:
             self.save_state(state)
             return state["muted_dates"]
 
-    def cleanup_triggered_keys(self, today_str: str) -> None:
+    def cleanup_triggered_keys(
+        self, today_str: str, now_ts: Optional[float] = None, ttl_sec: float = 86400.0
+    ) -> None:
+        cur_ts = float(now_ts if now_ts is not None else time.time())
         with self._lock:
             state = self.load_state()
             changed = False
             if state.get("triggered_date") != today_str:
                 state["triggered_date"] = today_str
                 state["triggered_keys"] = []
+                changed = True
+            key_ts = state.get("triggered_key_ts", {})
+            if isinstance(key_ts, dict):
+                pruned_kts = {
+                    str(k): float(v)
+                    for k, v in key_ts.items()
+                    if isinstance(v, (int, float)) and (cur_ts - float(v)) <= max(ttl_sec, 3600.0)
+                }
+                if len(pruned_kts) != len(key_ts):
+                    state["triggered_key_ts"] = pruned_kts
+                    changed = True
+            elif key_ts is not None:
+                state["triggered_key_ts"] = {}
                 changed = True
             all_ov = state.get("daily_course_overrides", {})
             if isinstance(all_ov, dict):
@@ -2006,9 +2073,19 @@ class ScheduleStorage:
             if changed:
                 self.save_state(state)
 
-    def is_triggered(self, key: str, today_str: str) -> bool:
+    def is_triggered(
+        self, key: str, today_str: str, now_ts: Optional[float] = None, ttl_sec: float = 86400.0
+    ) -> bool:
+        cur_ts = float(now_ts if now_ts is not None else time.time())
         with self._lock:
             state = self.load_state()
+            key_ts = state.get("triggered_key_ts", {})
+            if isinstance(key_ts, dict) and key in key_ts:
+                try:
+                    if (cur_ts - float(key_ts[key])) < ttl_sec:
+                        return True
+                except (TypeError, ValueError):
+                    pass
             if state.get("triggered_date") != today_str:
                 state["triggered_date"] = today_str
                 state["triggered_keys"] = []
@@ -2016,7 +2093,8 @@ class ScheduleStorage:
                 return False
             return key in state.get("triggered_keys", [])
 
-    def mark_triggered(self, key: str, today_str: str) -> None:
+    def mark_triggered(self, key: str, today_str: str, now_ts: Optional[float] = None) -> None:
+        cur_ts = float(now_ts if now_ts is not None else time.time())
         with self._lock:
             state = self.load_state()
             if state.get("triggered_date") != today_str:
@@ -2026,6 +2104,15 @@ class ScheduleStorage:
             if key not in keys:
                 keys.append(key)
             state["triggered_keys"] = keys
+
+            raw_kts = state.get("triggered_key_ts", {})
+            key_ts = dict(raw_kts) if isinstance(raw_kts, dict) else {}
+            key_ts[key] = cur_ts
+            state["triggered_key_ts"] = {
+                str(k): float(v)
+                for k, v in key_ts.items()
+                if isinstance(v, (int, float)) and (cur_ts - float(v)) <= 129600.0
+            }
             self.save_state(state)
 
     # ------------------ 全量数据导出与导入恢复 ------------------

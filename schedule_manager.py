@@ -294,7 +294,11 @@ class ScheduleManager:
         raise ValueError(f"无法识别星期参数 '{val}'，请使用 1~7 或 周一~周日。")
 
     @staticmethod
-    def resolve_date_str(date_str: str, base_date: Optional[date] = None) -> date:
+    def resolve_date_str(
+        date_str: str,
+        base_date: Optional[date] = None,
+        prefer_future: bool = False,
+    ) -> date:
         today = base_date or date.today()
         raw = (date_str or "today").strip().lower()
 
@@ -307,13 +311,23 @@ class ScheduleManager:
         if raw in ("yesterday", "昨天", "昨日"):
             return today - timedelta(days=1)
 
-        for prefix, week_offset in (("下周", 7), ("下星期", 7), ("本周", 0), ("这周", 0), ("周", 0), ("星期", 0)):
+        for prefix, week_offset, strict_week in (
+            ("下周", 7, True),
+            ("下星期", 7, True),
+            ("本周", 0, True),
+            ("这周", 0, True),
+            ("周", 0, False),
+            ("星期", 0, False),
+        ):
             if raw.startswith(prefix) and len(raw) > len(prefix):
                 tail = raw[len(prefix):].strip()
                 if tail in CN_WEEKDAY_MAP:
                     target_wd = CN_WEEKDAY_MAP[tail]
                     current_monday = today - timedelta(days=today.weekday())
-                    return current_monday + timedelta(days=week_offset + (target_wd - 1))
+                    candidate = current_monday + timedelta(days=week_offset + (target_wd - 1))
+                    if prefer_future and not strict_week and candidate < today:
+                        candidate = candidate + timedelta(days=7)
+                    return candidate
 
         for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"):
             try:
@@ -1351,7 +1365,7 @@ class ScheduleManager:
         if not clean_title:
             raise ValueError("日程标题不能为空")
         pid = self.storage.resolve_profile_id(profile_id)
-        target_date = self.resolve_date_str(date_str)
+        target_date = self.resolve_date_str(date_str, prefer_future=True)
         def_adv = self.storage.get_runtime_settings().get("default_schedule_advance_min", 30)
         eff_adv = min(180, _coerce_int(advance_min, def_adv, minimum=0)) if advance_min is not None else def_adv
         evt = ScheduleEvent(
@@ -1413,7 +1427,7 @@ class ScheduleManager:
         rescheduled = bool(date_str) or (start_time is not None) or (end_time is not None)
         def_adv = self.storage.get_runtime_settings().get("default_schedule_advance_min", 30)
         if date_str:
-            matched.date = self.resolve_date_str(date_str).strftime("%Y-%m-%d")
+            matched.date = self.resolve_date_str(date_str, prefer_future=True).strftime("%Y-%m-%d")
         if title is not None and str(title).strip():
             matched.title = str(title).strip()
         if start_time is not None:
@@ -1620,7 +1634,7 @@ class ScheduleManager:
         if not clean_title:
             raise ValueError("请提供要标记停课的课程名称")
         pid = self.storage.resolve_profile_id(profile_id)
-        target_date = self.resolve_date_str(date_str)
+        target_date = self.resolve_date_str(date_str, prefer_future=True)
         target_date_str = target_date.strftime("%Y-%m-%d")
         config = self.storage.load_config(profile_id=pid)
         courses = self.storage.load_courses(profile_id=pid)
@@ -1798,6 +1812,40 @@ class ScheduleManager:
         )
         return cancel_evt, makeup_evt
 
+    def find_course_conflicts(
+        self,
+        target_date: date,
+        start_period: int,
+        end_period: int,
+        exclude_event_id: str = "",
+        profile_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """检测指定日期与节次区间是否存在其他有效课程重叠，用于非阻塞冲突预警。"""
+        pid = self.storage.resolve_profile_id(profile_id)
+        _, _, active_items, _ = self.get_day_schedule_items(target_date, profile_id=pid)
+        sp = max(1, int(start_period or 1))
+        ep = max(sp, int(end_period or sp))
+        conflicts: List[Dict[str, Any]] = []
+        for item in active_items:
+            if item.get("kind") != "course":
+                continue
+            if exclude_event_id and str(item.get("id", "")) == exclude_event_id:
+                continue
+            isp = max(1, int(item.get("start_period") or 1))
+            iep = max(isp, int(item.get("end_period") or isp))
+            if not (ep < isp or sp > iep):
+                conflicts.append(
+                    {
+                        "id": item.get("id", ""),
+                        "title": item.get("title", ""),
+                        "start_period": isp,
+                        "end_period": iep,
+                        "start_time": item.get("start_time", ""),
+                        "end_time": item.get("end_time", ""),
+                    }
+                )
+        return conflicts
+
     def reschedule_course(
         self,
         target: str,
@@ -1814,7 +1862,7 @@ class ScheduleManager:
         """单节临时调课：在不改动固定课表模板的前提下，联动生成原日期停课与目标日期补课记录。"""
         pid = self.storage.resolve_profile_id(profile_id)
         from_d = self.resolve_date_str(from_date)
-        to_d = self.resolve_date_str(to_date)
+        to_d = self.resolve_date_str(to_date, prefer_future=True)
         from_d_str = from_d.strftime("%Y-%m-%d")
         to_d_str = to_d.strftime("%Y-%m-%d")
         if from_d_str == to_d_str and start_period is None and not str(start_time or "").strip():
@@ -1866,6 +1914,12 @@ class ScheduleManager:
             and makeup_evt.start_time == cancel_evt.start_time
         ):
             raise ValueError("调课后的日期、节次与教室均未变化。")
+        conflicts = self.find_course_conflicts(
+            to_d,
+            makeup_evt.start_period,
+            makeup_evt.end_period,
+            profile_id=pid,
+        )
         events.extend([cancel_evt, makeup_evt])
         self.storage.save_events(events, profile_id=pid)
 
@@ -1875,9 +1929,14 @@ class ScheduleManager:
             else f"第{makeup_evt.start_period}-{makeup_evt.end_period}节"
         )
         loc_txt = f"｜地点：{makeup_evt.location}" if makeup_evt.location else ""
+        conflict_txt = (
+            f"（⚠️ 注意：与当天《{'、'.join(c['title'] for c in conflicts)}》时间重叠）"
+            if conflicts
+            else ""
+        )
         msg = (
             f"已将《{course.name}》从 {from_d_str} 临时调至 {to_d_str} "
-            f"{p_txt} ({makeup_evt.start_time}-{makeup_evt.end_time}){loc_txt}（原课表模板不变，支持一键撤销）。"
+            f"{p_txt} ({makeup_evt.start_time}-{makeup_evt.end_time}){loc_txt}（原课表模板不变，支持一键撤销）。{conflict_txt}"
         )
         return {
             "group_id": group_id,
@@ -1889,6 +1948,7 @@ class ScheduleManager:
             "start_time": makeup_evt.start_time,
             "end_time": makeup_evt.end_time,
             "location": makeup_evt.location,
+            "conflicts": conflicts,
             "cancel_event": cancel_evt.to_dict(),
             "makeup_event": makeup_evt.to_dict(),
             "message": msg,
@@ -1924,7 +1984,12 @@ class ScheduleManager:
         config = self.storage.load_config(profile_id=pid)
         p_times = config.period_times or {}
         old_date = makeup.date
-        new_date = self.resolve_date_str(to_date).strftime("%Y-%m-%d") if (to_date and str(to_date).strip()) else old_date
+        if to_date and str(to_date).strip():
+            new_date_obj = self.resolve_date_str(to_date, prefer_future=True)
+            new_date = new_date_obj.strftime("%Y-%m-%d")
+        else:
+            new_date = old_date
+            new_date_obj = self.resolve_date_str(old_date)
 
         orig_span = max(0, int(makeup.end_period or 0) - int(makeup.start_period or 0))
         norm_st = _normalize_hhmm(start_time) if str(start_time or "").strip() else ""
@@ -1983,6 +2048,13 @@ class ScheduleManager:
                 elif str(paired_cancel.note or "").startswith("已调至 ") or not paired_cancel.note:
                     paired_cancel.note = f"已调至 {new_date} {makeup.start_time}"
 
+        conflicts = self.find_course_conflicts(
+            new_date_obj,
+            makeup.start_period,
+            makeup.end_period,
+            exclude_event_id=makeup.id,
+            profile_id=pid,
+        )
         self.storage.save_events(events, profile_id=pid)
         if old_date and old_date != new_date:
             self.storage.clear_day_course_override(old_date, makeup.id)
@@ -1993,9 +2065,15 @@ class ScheduleManager:
             else f"第{makeup.start_period}-{makeup.end_period}节"
         )
         loc_txt = f"｜地点：{makeup.location}" if makeup.location else ""
-        msg = f"已更新调课安排：《{makeup.title}》{new_date} {p_txt} ({makeup.start_time}-{makeup.end_time}){loc_txt}。"
+        conflict_txt = (
+            f"（⚠️ 注意：与当天《{'、'.join(c['title'] for c in conflicts)}》时间重叠）"
+            if conflicts
+            else ""
+        )
+        msg = f"已更新调课安排：《{makeup.title}》{new_date} {p_txt} ({makeup.start_time}-{makeup.end_time}){loc_txt}。{conflict_txt}"
         return {
             "group_id": makeup.reschedule_group_id,
+            "conflicts": conflicts,
             "makeup_event": makeup.to_dict(),
             "cancel_event": paired_cancel.to_dict() if paired_cancel else None,
             "message": msg,
@@ -2016,7 +2094,7 @@ class ScheduleManager:
             raise ValueError(f"不支持的整天调课模式 '{mode}'，可选：move / replace / swap。")
         pid = self.storage.resolve_profile_id(profile_id)
         from_d = self.resolve_date_str(from_date)
-        to_d = self.resolve_date_str(to_date)
+        to_d = self.resolve_date_str(to_date, prefer_future=True)
         from_d_str = from_d.strftime("%Y-%m-%d")
         to_d_str = to_d.strftime("%Y-%m-%d")
         if from_d_str == to_d_str:
@@ -2053,6 +2131,19 @@ class ScheduleManager:
         to_briefs = [_brief(c) for c in to_courses]
         if dry_run:
             mode_cn = {"move": "仅搬运", "replace": "覆盖目标日原课", "swap": "两天课程互换"}[clean_mode]
+            day_conflicts: List[Dict[str, Any]] = []
+            if clean_mode == "move":
+                for fc in from_courses:
+                    for tc in to_courses:
+                        if not (fc.end_period < tc.start_period or fc.start_period > tc.end_period):
+                            day_conflicts.append(
+                                {
+                                    "from_name": fc.name,
+                                    "to_name": tc.name,
+                                    "from_period": f"第{fc.start_period}-{fc.end_period}节",
+                                    "to_period": f"第{tc.start_period}-{tc.end_period}节",
+                                }
+                            )
             return {
                 "dry_run": True,
                 "from_date": from_d_str,
@@ -2061,6 +2152,7 @@ class ScheduleManager:
                 "mode_label": mode_cn,
                 "from_courses": from_briefs,
                 "to_courses": to_briefs,
+                "conflicts": day_conflicts,
                 "summary": (
                     f"{from_d_str} 有 {len(from_courses)} 门可调固定课，"
                     f"{to_d_str} 有 {len(to_courses)} 门固定课（模式：{mode_cn}）。"
@@ -2913,6 +3005,7 @@ class ScheduleManager:
                 f"- 上课/日程期间暂停主动搭话 (pause_jev_during_busy): {cur.get('pause_jev_during_busy')}\n"
                 f"- 潜意识判断模型哨兵 (enable_jev_sentinel): {cur.get('enable_jev_sentinel')}\n"
                 f"- 主动关心冷却小时 (chat_cooldown_hours): {cur.get('chat_cooldown_hours')}\n"
+                f"- 每日主动搭话上限 (max_daily_proactive, 0=不限): {cur.get('max_daily_proactive', 0)}\n"
                 f"- 回收站自动清除天数 (trash_retention_days): {cur.get('trash_retention_days', 7)}\n"
                 f"- 主动唤醒执行引擎 (wakeup_mode: auto/agent_turn/legacy_llm): {cur.get('wakeup_mode', 'auto')}"
             )
@@ -2943,6 +3036,8 @@ class ScheduleManager:
                 clean_updates[k] = min(180, _coerce_int(raw_v, int(cur.get(k, 30)), minimum=0))
             elif k == "trash_retention_days":
                 clean_updates[k] = min(90, _coerce_int(raw_v, int(cur.get(k, 7)), minimum=1))
+            elif k == "max_daily_proactive":
+                clean_updates[k] = min(20, _coerce_int(raw_v, int(cur.get(k, 0)), minimum=0))
             elif k == "wakeup_mode":
                 wm_val = str(raw_v or "").strip().lower()
                 if wm_val not in ("auto", "agent_turn", "legacy_llm"):

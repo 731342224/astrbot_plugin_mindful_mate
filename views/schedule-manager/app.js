@@ -108,6 +108,7 @@ const state = {
     jev_timeout_sec: 25,
     jev_context_turns: 4,
     chat_cooldown_hours: 3.0,
+    max_daily_proactive: 0,
     trash_retention_days: 7,
     wakeup_mode: "auto",
   },
@@ -1106,6 +1107,64 @@ function populateReschedulePeriodSelects(startVal = 1, endVal = 2) {
   }
 }
 
+function refreshRescheduleConflictBanner() {
+  const banner = document.getElementById("rsConflictBanner");
+  if (!banner) return;
+  const toDateStr = document.getElementById("rsToDate")?.value || "";
+  const sp = parseInt(document.getElementById("rsStartPeriod")?.value, 10) || 1;
+  const ep = Math.max(sp, parseInt(document.getElementById("rsEndPeriod")?.value, 10) || sp);
+  const excludeEvtId = document.getElementById("rsEventId")?.value.trim() || "";
+  if (!toDateStr) {
+    banner.style.display = "none";
+    return;
+  }
+  const startMonday = parseDateYMD(state.config.start_date);
+  const targetD = parseDateYMD(toDateStr);
+  const diffDays = Math.round((targetD - startMonday) / 86400000);
+  const weekNum = Math.floor(diffDays / 7) + 1;
+  const jsDay = targetD.getDay();
+  const isoDay = jsDay === 0 ? 7 : jsDay;
+
+  const events = Array.isArray(state.events) ? state.events : [];
+  const dayCancels = events.filter((e) => e.type === "cancel_course" && e.date === toDateStr);
+  const conflicts = [];
+
+  if (weekNum >= 1 && weekNum <= (Number(state.config.total_weeks) || 20)) {
+    for (const c of state.courses || []) {
+      if (Number(c.day_of_week) !== isoDay) continue;
+      if (!Array.isArray(c.weeks) || !c.weeks.map(Number).includes(weekNum)) continue;
+      const isCancelled = dayCancels.some((ce) =>
+        ce.target_course_id
+          ? ce.target_course_id === c.id
+          : String(ce.title || "").trim().toLowerCase() === String(c.name || "").trim().toLowerCase()
+      );
+      if (isCancelled) continue;
+      const csp = Math.max(1, Number(c.start_period) || 1);
+      const cep = Math.max(csp, Number(c.end_period) || csp);
+      if (!(ep < csp || sp > cep)) {
+        conflicts.push(`《${c.name}》(第${csp}-${cep}节)`);
+      }
+    }
+  }
+
+  for (const ev of events) {
+    if (ev.type !== "makeup_course" || ev.date !== toDateStr) continue;
+    if (excludeEvtId && ev.id === excludeEvtId) continue;
+    const esp = Math.max(1, Number(ev.start_period) || 1);
+    const eep = Math.max(esp, Number(ev.end_period) || esp);
+    if (!(ep < esp || sp > eep)) {
+      conflicts.push(`《${ev.title}》(调入 第${esp}-${eep}节)`);
+    }
+  }
+
+  if (conflicts.length) {
+    banner.textContent = `⚠️ 节次冲突提示：${toDateStr} 第${sp}-${ep}节与 ${conflicts.join("、")} 时间重叠（仍可提交保存）。`;
+    banner.style.display = "block";
+  } else {
+    banner.style.display = "none";
+  }
+}
+
 function openRescheduleCourseModal(course) {
   if (!course) return;
   const modal = document.getElementById("rescheduleCourseModal");
@@ -1139,6 +1198,7 @@ function openRescheduleCourseModal(course) {
   document.getElementById("rsUndoBtn").onclick = null;
   document.getElementById("rsEditOriginCourseBtn").style.display = "none";
   document.getElementById("rsEditOriginCourseBtn").onclick = null;
+  refreshRescheduleConflictBanner();
   modal.style.display = "flex";
 }
 
@@ -1193,6 +1253,7 @@ function openEditRescheduleModal(makeupEvt) {
     editOrigBtn.style.display = "none";
     editOrigBtn.onclick = null;
   }
+  refreshRescheduleConflictBanner();
   modal.style.display = "flex";
 }
 
@@ -1316,8 +1377,15 @@ async function refreshMoveDayPreview() {
       arr && arr.length
         ? arr.map((c) => `• 第${c.start_period}-${c.end_period}节 ${c.name} (${c.start_time}-${c.end_time})`).join("<br/>")
         : "（当天无固定课程）";
+    const conflictsHtml =
+      Array.isArray(pv.conflicts) && pv.conflicts.length
+        ? `<div style="margin-top:6px; color:#b45309;">⚠️ <strong>时间重叠提示</strong>：${pv.conflicts
+            .map((cf) => `《${escapeHtml(cf.from_name)}》(${escapeHtml(cf.from_period)}) ↔ 《${escapeHtml(cf.to_name)}》(${escapeHtml(cf.to_period)})`)
+            .join("；")}</div>`
+        : "";
     box.innerHTML =
       `<div><strong>${escapeHtml(pv.summary || "")}</strong></div>` +
+      `${conflictsHtml}` +
       `<div style="margin-top:6px;">📤 <strong>${escapeHtml(pv.from_date)}</strong> 课程：<br/>${fmtList(pv.from_courses)}</div>` +
       `<div style="margin-top:6px;">📥 <strong>${escapeHtml(pv.to_date)}</strong> 原有课程：<br/>${fmtList(pv.to_courses)}</div>`;
   } catch (err) {
@@ -1443,10 +1511,13 @@ async function handleDeleteCourse() {
   if (!id) return;
 
   try {
-    await callBridgeApi("course/delete", "POST", { id });
+    const res = await callBridgeApi("course/delete", "POST", { id });
+    const data = res?.data || res;
+    if (Array.isArray(data?.events)) state.events = data.events;
     showToast(`已删除课程《${name}》`, "success");
     closeModal("courseModal");
     await loadOverview(true);
+    renderEventsList();
   } catch (err) {
     showToast(`删除课程失败: ${err.message || err}`, "error");
   }
@@ -1481,9 +1552,12 @@ async function handleClearAllCourses(triggerBtnId = "clearAllCoursesBtn") {
 
   try {
     const res = await callBridgeApi("course/delete", "POST", { clear_all: true });
+    const data = res?.data || res;
+    if (Array.isArray(data?.events)) state.events = data.events;
     const msg = res?.message || res?.data?.message || "已清空全部固定课程";
     showToast(msg, "success");
     await loadOverview(true);
+    renderEventsList();
   } catch (err) {
     showToast(`清空课表失败: ${err.message || err}`, "error");
   }
@@ -1651,9 +1725,12 @@ function renderAllCoursesList() {
       }
       try {
         const ids = slots.map((s) => s.id);
-        await callBridgeApi("course/delete", "POST", { ids });
+        const res = await callBridgeApi("course/delete", "POST", { ids });
+        const data = res?.data || res;
+        if (Array.isArray(data?.events)) state.events = data.events;
         showToast(`已删除《${courseName}》的全部 ${slots.length} 个时段`, "success");
         await loadOverview(true);
+        renderEventsList();
       } catch (err) {
         showToast(`删除失败: ${err.message || err}`, "error");
       }
@@ -1740,9 +1817,12 @@ function renderAllCoursesList() {
 
       slotItem.querySelector(".delete-slot-btn").addEventListener("click", async () => {
         try {
-          await callBridgeApi("course/delete", "POST", { id: c.id });
+          const res = await callBridgeApi("course/delete", "POST", { id: c.id });
+          const data = res?.data || res;
+          if (Array.isArray(data?.events)) state.events = data.events;
           showToast(`已移除《${courseName}》的 ${dayName}${pText} 时段`, "success");
           await loadOverview(true);
+          renderEventsList();
         } catch (err) {
           showToast(`删除失败: ${err.message || err}`, "error");
         }
@@ -2685,7 +2765,10 @@ function bindUIEvents() {
     const span = Math.max(0, Number(state.rsPeriodSpan ?? 1));
     const endSel = document.getElementById("rsEndPeriod");
     if (endSel) endSel.value = String(Math.min(maxP, newSp + span));
+    refreshRescheduleConflictBanner();
   });
+  document.getElementById("rsEndPeriod")?.addEventListener("change", refreshRescheduleConflictBanner);
+  document.getElementById("rsToDate")?.addEventListener("change", refreshRescheduleConflictBanner);
   document.getElementById("openMoveDayModalBtn")?.addEventListener("click", openMoveDayCoursesModal);
   document.getElementById("moveDayCoursesForm")?.addEventListener("submit", handleMoveDayCoursesSubmit);
   document.getElementById("mdFromDate")?.addEventListener("change", refreshMoveDayPreview);
@@ -4309,6 +4392,7 @@ function renderProactiveTab() {
   if (document.getElementById("psCooldownHours")) document.getElementById("psCooldownHours").value = String(st.chat_cooldown_hours ?? 3.0);
   if (document.getElementById("psJevTimeout")) document.getElementById("psJevTimeout").value = String(st.jev_timeout_sec ?? 25);
   if (document.getElementById("psJevContextTurns")) document.getElementById("psJevContextTurns").value = String(st.jev_context_turns ?? 4);
+  if (document.getElementById("psMaxDailyProactive")) document.getElementById("psMaxDailyProactive").value = String(st.max_daily_proactive ?? 0);
   if (document.getElementById("psEnableProactive")) document.getElementById("psEnableProactive").checked = Boolean(st.enable_proactive_reminder);
   if (document.getElementById("psEnableCourseRem")) document.getElementById("psEnableCourseRem").checked = st.enable_course_reminders !== false;
   if (document.getElementById("psEnableSchedRem")) document.getElementById("psEnableSchedRem").checked = st.enable_schedule_reminders !== false;
@@ -4712,6 +4796,7 @@ function readSettingsFormSnapshot() {
     chat_cooldown_hours: normFloat("psCooldownHours", 3.0, 2),
     jev_timeout_sec: normInt("psJevTimeout", 25),
     jev_context_turns: normInt("psJevContextTurns", 4),
+    max_daily_proactive: normInt("psMaxDailyProactive", 0),
     jev_fallback_to_main_llm: Boolean(document.getElementById("psJevFallback")?.checked),
     jev_api_base: document.getElementById("psJevApiBase")?.value.trim() || "",
     jev_model: document.getElementById("psJevModel")?.value.trim() || "",
@@ -4783,6 +4868,7 @@ async function handleSaveProactiveSettings(e) {
     chat_cooldown_hours: parseFloat(document.getElementById("psCooldownHours").value) || 3.0,
     jev_timeout_sec: parseInt(document.getElementById("psJevTimeout")?.value, 10) || 25,
     jev_context_turns: parseInt(document.getElementById("psJevContextTurns")?.value, 10) || 4,
+    max_daily_proactive: Math.min(20, Math.max(0, parseInt(document.getElementById("psMaxDailyProactive")?.value || "0", 10) || 0)),
   };
   if (state.clearJevKeyPending) {
     payload.clear_jev_api_key = true;

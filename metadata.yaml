@@ -1,7 +1,7 @@
 name: astrbot_plugin_mindful_mate
 display_name: 心跳日程伴侣
 desc: 四模块解耦架构的「心跳日程伴侣」—— 极简四界面设计（今日 / 日程 / 课表 / 设置），集成智能课表、单次日程、周期任务与详细要求、今日已完成清单、回收站与原生 Jev/Kev-4B 主动陪伴。
-version: 2.12.1
+version: 2.13.0
 author: 夜玄
 repo: https://github.com/731342224/astrbot_plugin_mindful_mate
 astrbot_version: ">=4.16,<5"

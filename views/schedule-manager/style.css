@@ -3364,3 +3364,19 @@ html[data-theme="dark"] .log-card-starred {
   color: #fbbf24;
   background: rgba(245, 158, 11, 0.14);
 }
+
+.course-conflict-banner {
+  margin-top: 6px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.12);
+  color: #b45309;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+[data-theme="dark"] .course-conflict-banner {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.16);
+}
