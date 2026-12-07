@@ -1021,6 +1021,7 @@
       </div>
       <form id="courseForm" class="modal-body">
         <input type="hidden" id="courseIdInput" />
+        <div class="course-reschedule-notice" id="courseRescheduleNotice" style="display: none;"></div>
         <div class="form-row-2">
           <div class="form-group">
             <label for="courseNameInput">课程名称 *</label>
@@ -1508,14 +1509,17 @@
     </div>
   </div>
 
-  <!-- 弹窗 9：单节临时调课 -->
+  <!-- 弹窗 9：单节临时调课（新增 / 编辑双模式） -->
   <div class="modal-backdrop" id="rescheduleCourseModal" style="display: none;">
     <div class="modal-dialog">
       <div class="modal-header">
-        <h3>🔄 临时调课（不改原课表模板）</h3>
+        <h3 id="rsModalTitle">🔄 临时调课（不改原课表模板）</h3>
         <button type="button" class="modal-close" data-close="rescheduleCourseModal">✕</button>
       </div>
       <form id="rescheduleCourseForm" class="modal-body">
+        <input type="hidden" id="rsMode" value="create" />
+        <input type="hidden" id="rsEventId" />
+        <input type="hidden" id="rsGroupId" />
         <input type="hidden" id="rsCourseId" />
         <div class="form-group">
           <label>课程信息</label>
@@ -1551,9 +1555,23 @@
             <input type="text" id="rsNote" class="form-input" placeholder="如：老师出差调课" />
           </div>
         </div>
+        <div class="form-row-2" id="rsRemindRow" style="display: none;">
+          <div class="form-group">
+            <label class="toggle-label" style="margin-top: 6px;">
+              <input type="checkbox" id="rsRemindInput" checked />
+              <span>开启本次调课闹钟</span>
+            </label>
+          </div>
+          <div class="form-group">
+            <label for="rsAdvanceInput">提前提醒分钟（0~180）</label>
+            <input type="number" id="rsAdvanceInput" class="form-input" min="0" max="180" value="30" list="advMinPresets" />
+          </div>
+        </div>
         <div class="modal-footer">
+          <button type="button" class="btn btn-danger" id="rsUndoBtn" style="display: none; margin-right: auto;">↩️ 撤销本次调课</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="rsEditOriginCourseBtn" style="display: none;">📝 编辑原课表</button>
           <button type="button" class="btn btn-ghost" data-close="rescheduleCourseModal">取消</button>
-          <button type="submit" class="btn btn-primary">🔄 确认临时调课</button>
+          <button type="submit" class="btn btn-primary" id="rsSubmitBtn">🔄 确认临时调课</button>
         </div>
       </form>
     </div>

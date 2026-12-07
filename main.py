@@ -32,7 +32,7 @@ BANNER_PREFIX = "[实时状态看板 |"
     PLUGIN_NAME,
     "夜玄",
     "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生决策模型主动陪伴管家",
-    "2.12.0",
+    "2.12.1",
     "https://github.com/731342224/astrbot_plugin_mindful_mate",
 )
 class SchedulePlugin(Star):
@@ -53,7 +53,7 @@ class SchedulePlugin(Star):
 
         self._register_web_apis()
         logger.info(
-            f"[{PLUGIN_NAME}] v2.12.0 已初始化 | 数据目录: {self.storage.data_dir} | "
+            f"[{PLUGIN_NAME}] v2.12.1 已初始化 | 数据目录: {self.storage.data_dir} | "
             f"主动引擎: {'启用' if self.proactive_engine else '关闭'}"
         )
 
@@ -1596,6 +1596,21 @@ class SchedulePlugin(Star):
                         end_time=str(body.get("end_time") or "").strip(),
                         location=str(body.get("location") or "").strip(),
                         note=str(body.get("note") or "").strip(),
+                    )
+                elif action == "update":
+                    sp = int(body["start_period"]) if body.get("start_period") not in (None, "", 0) else None
+                    ep = int(body["end_period"]) if body.get("end_period") not in (None, "", 0) else None
+                    res = self.manager.update_reschedule(
+                        event_id=str(body.get("event_id") or body.get("id") or body.get("group_id") or "").strip(),
+                        to_date=str(body.get("to_date") or "").strip() or None,
+                        start_period=sp,
+                        end_period=ep,
+                        start_time=str(body.get("start_time") or "").strip(),
+                        end_time=str(body.get("end_time") or "").strip(),
+                        location=body["location"] if "location" in body else None,
+                        note=body["note"] if "note" in body else None,
+                        remind=body["remind"] if "remind" in body else None,
+                        advance_min=body["advance_min"] if "advance_min" in body else None,
                     )
                 elif action == "day":
                     dry_run = bool(body.get("dry_run", False))

@@ -4,6 +4,21 @@
 
 ---
 
+## [v2.12.1] - 2026-12-07
+### 🐛 修复调课弹窗隔离与 7 项全链路边界漏洞
+- **调入补课专属编辑弹窗（彻底隔离固定课表模板）**（[schedule_manager.py](schedule_manager.py)、[main.py](main.py)、[index.html](views/schedule-manager/index.html)、[app.js](views/schedule-manager/app.js)）：
+  - 新增 `ScheduleManager.update_reschedule()` 与 `POST /course/reschedule` (`action="update"`)，支持就地二次修改已调入课程的日期、节次、教室、备注、闹钟开关及提前分钟数，并自动同步原日期停课去向与清理旧日期临时覆盖；
+  - 点击周课表「🔄 调入补课」卡片改为打开 **「🔄 编辑本次调课（仅影响本次）」** 模式，真实显示调入后的教室与节次并自带 **「↩️ 撤销本次调课」**，彻底避免误改整学期固定课表；
+  - 点击已调出原位置卡片时隐藏「🔄 临时调课」按钮，改为顶部提示 + **「🔄 修改本次调课」**。
+- **修复后端与导出 5 项边界漏洞**：
+  - **原日期排课校验**：`reschedule_course()` 严格校验原日期星期与教学周次确实存在该课，并拦截无实质变动的原位调课；
+  - **同日同名多时段精准匹配**：新增 `_cancel_matches_course()` 并同步修复前端网格与 `.ics` 导出，有 `target_course_id` 时严格按 ID 匹配，不再误停同一天另一节同名课；
+  - **`/课表 本周` / `下周` 叠加调课**：`format_week_schedule_summary()` 同步叠加当周停课/调出与 `[调课]` 补课条目；
+  - **`.ics` 导出补全调入补课**：`export_ics_content()` 同步导出 `makeup_course` 为 `[调课]` 日历事件；
+  - **交互与刷新细节**：切换起始节次自动按原课时跨度联动结束节次、默认目标日期顺延 +1 天、回收站恢复后同步刷新周课表网格 (`renderScheduleGrid()`)。
+
+---
+
 ## [v2.12.0] - 2026-12-07
 ### 🔄 智能调课系统：「一键调课 + 一句话调课」全链路落地
 - **原生联动调课模型 (`makeup_course` + `reschedule_group_id`)**（[storage.py](storage.py)、[schedule_manager.py](schedule_manager.py)）：
