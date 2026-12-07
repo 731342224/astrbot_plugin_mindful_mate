@@ -450,6 +450,7 @@
               课表工具 ▾
             </button>
             <div class="dropdown-menu" id="timetableToolsMenu" style="display: none;">
+              <button type="button" class="dropdown-item" id="openMoveDayModalBtn">📆 整天调课 / 节假日调休</button>
               <button type="button" class="dropdown-item" id="openBatchCourseRemindBtn">⏱️ 批量管理全部课程提醒</button>
               <button type="button" class="dropdown-item" id="openImportModalBtn">📥 导入课表 (.ics / .json)</button>
               <button type="button" class="dropdown-item" id="openExportModalBtn">📤 导出课表 (.ics / .json)</button>
@@ -1099,6 +1100,9 @@
           <button type="button" class="btn btn-danger" id="deleteCourseBtn" style="display: none; margin-right: auto;">
             🗑️ 删除课程
           </button>
+          <button type="button" class="btn btn-outline" id="openRescheduleFromCourseBtn" style="display: none;">
+            🔄 临时调课
+          </button>
           <button type="button" class="btn btn-ghost" data-close="courseModal">取消</button>
           <button type="submit" class="btn btn-primary">💾 保存课程</button>
         </div>
@@ -1499,6 +1503,98 @@
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close="editEventModal">取消</button>
           <button type="submit" class="btn btn-primary">💾 保存修改</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 弹窗 9：单节临时调课 -->
+  <div class="modal-backdrop" id="rescheduleCourseModal" style="display: none;">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3>🔄 临时调课（不改原课表模板）</h3>
+        <button type="button" class="modal-close" data-close="rescheduleCourseModal">✕</button>
+      </div>
+      <form id="rescheduleCourseForm" class="modal-body">
+        <input type="hidden" id="rsCourseId" />
+        <div class="form-group">
+          <label>课程信息</label>
+          <div class="setting-readonly-box" id="rsCourseTitleDisplay">-</div>
+        </div>
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="rsFromDate">原上课日期 *</label>
+            <input type="date" id="rsFromDate" class="form-input" required />
+          </div>
+          <div class="form-group">
+            <label for="rsToDate">调至新日期 *</label>
+            <input type="date" id="rsToDate" class="form-input" required />
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="rsStartPeriod">新起始节次</label>
+            <select id="rsStartPeriod" class="form-select"></select>
+          </div>
+          <div class="form-group">
+            <label for="rsEndPeriod">新结束节次</label>
+            <select id="rsEndPeriod" class="form-select"></select>
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="rsLocation">新教室（留空沿用原教室）</label>
+            <input type="text" id="rsLocation" class="form-input" placeholder="如：A302" />
+          </div>
+          <div class="form-group">
+            <label for="rsNote">调课备注</label>
+            <input type="text" id="rsNote" class="form-input" placeholder="如：老师出差调课" />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="rescheduleCourseModal">取消</button>
+          <button type="submit" class="btn btn-primary">🔄 确认临时调课</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 弹窗 10：整天调课 / 节假日调休 -->
+  <div class="modal-backdrop" id="moveDayCoursesModal" style="display: none;">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3>📆 整天调课 / 节假日调休</h3>
+        <button type="button" class="modal-close" data-close="moveDayCoursesModal">✕</button>
+      </div>
+      <form id="moveDayCoursesForm" class="modal-body">
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="mdFromDate">源日期（要调走的这天）*</label>
+            <input type="date" id="mdFromDate" class="form-input" required />
+          </div>
+          <div class="form-group">
+            <label for="mdToDate">目标日期（调到哪天去）*</label>
+            <input type="date" id="mdToDate" class="form-input" required />
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="mdMode">调课模式</label>
+            <select id="mdMode" class="form-select">
+              <option value="move">仅搬运（把源日期课调至目标日，保留目标日原课）</option>
+              <option value="replace">覆盖调休（把源日期课调至目标日，并停掉目标日原课）</option>
+              <option value="swap">两天课程互换（源日期与目标日期课程对调）</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="mdNote">备注</label>
+            <input type="text" id="mdNote" class="form-input" placeholder="如：国庆调休补周五课" />
+          </div>
+        </div>
+        <div class="move-day-preview-box" id="moveDayPreviewBox">请选择源日期和目标日期以预览受影响课程...</div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="moveDayCoursesModal">取消</button>
+          <button type="submit" class="btn btn-primary">📆 确认整天调课</button>
         </div>
       </form>
     </div>

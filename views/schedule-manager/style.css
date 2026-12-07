@@ -3283,3 +3283,68 @@ html[data-theme="dark"] .log-card-starred {
     max-width: 128px;
   }
 }
+
+/* ==================== 调课 / 停课状态联动样式 (v2.12.0) ==================== */
+.course-card.is-cancelled-slot {
+  opacity: 0.62;
+  border-style: dashed;
+  border-color: var(--text-muted, #94a3b8);
+  background: var(--bg-subtle, rgba(148, 163, 184, 0.08));
+}
+
+.course-card.is-cancelled-slot .course-card-title {
+  text-decoration: line-through;
+}
+
+.course-card.is-makeup-course {
+  border-style: dashed;
+  box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.32), var(--shadow-xs);
+}
+
+.course-undo-pill {
+  border: 1px solid var(--border-color, #cbd5e1);
+  background: var(--bg-card, #fff);
+  color: var(--text-secondary, #475569);
+  border-radius: 6px;
+  font-size: 10.5px;
+  line-height: 1.2;
+  padding: 2px 5px;
+  cursor: pointer;
+  margin-left: auto;
+  transition: all 0.15s ease;
+}
+
+.course-undo-pill:hover {
+  border-color: var(--danger, #ef4444);
+  color: var(--danger, #ef4444);
+}
+
+.course-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.event-type-tag.makeup {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+  border-color: rgba(16, 185, 129, 0.28);
+}
+
+[data-theme="dark"] .event-type-tag.makeup {
+  color: #34d399;
+}
+
+.move-day-preview-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-color, #e2e8f0);
+  background: var(--bg-subtle, #f8fafc);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-secondary, #475569);
+  max-height: 200px;
+  overflow-y: auto;
+}

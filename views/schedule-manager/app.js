@@ -395,6 +395,7 @@ async function loadEvents() {
     if (payload && payload.advance_sync) {
       state.advanceSync = payload.advance_sync;
     }
+    renderScheduleGrid();
     renderEventsList();
     renderAdvanceSyncStatus();
   } catch (err) {
@@ -551,6 +552,21 @@ function renderWeekDatesHeader() {
   return todayDayIndex;
 }
 
+function getWeekDateMap(weekNum = state.selectedWeek) {
+  const startMonday = parseDateYMD(state.config.start_date);
+  const weekOffsetDays = (weekNum - 1) * 7;
+  const map = {};
+  const reverse = {};
+  for (let day = 1; day <= 7; day++) {
+    const cellDate = new Date(startMonday);
+    cellDate.setDate(startMonday.getDate() + weekOffsetDays + (day - 1));
+    const ymd = formatDateYMD(cellDate);
+    map[day] = ymd;
+    reverse[ymd] = day;
+  }
+  return { byDay: map, byDate: reverse };
+}
+
 function renderScheduleGrid() {
   const todayDayIndex = renderWeekDatesHeader();
 
@@ -560,18 +576,61 @@ function renderScheduleGrid() {
   const periodNums = getSortedPeriodNumbers(state.config.period_times);
   const maxPeriod = periodNums[periodNums.length - 1] || 12;
   const selWeek = state.selectedWeek;
+  const { byDay: weekDateByDay, byDate: dayByWeekDate } = getWeekDateMap(selWeek);
+
+  const weekCancelEvents = (Array.isArray(state.events) ? state.events : []).filter(
+    (e) => e.type === "cancel_course" && dayByWeekDate[e.date]
+  );
+  const weekMakeupEvents = (Array.isArray(state.events) ? state.events : []).filter(
+    (e) => e.type === "makeup_course" && dayByWeekDate[e.date]
+  );
 
   // 构建 [day][period] 的课程映射与被跨行占用的标记
   const skipMap = {}; // key: `${day}-${period}` -> true
   const slotCoursesMap = {}; // key: `${day}-${period}` -> { span, courses: [] }
 
-  // 仅展示当前选中周生效的课程（非本周课程直接不显示）
-  const relevantCourses = state.courses.filter((c) => {
-    return Array.isArray(c.weeks) && c.weeks.map(Number).includes(selWeek);
+  // 仅展示当前选中周生效的固定课程，并叠加当周停课/调课状态
+  const fixedCourses = state.courses
+    .filter((c) => Array.isArray(c.weeks) && c.weeks.map(Number).includes(selWeek))
+    .map((c) => {
+      const dayDate = weekDateByDay[c.day_of_week] || "";
+      const cancelEvt = weekCancelEvents.find(
+        (ev) =>
+          ev.date === dayDate &&
+          ((ev.target_course_id && ev.target_course_id === c.id) ||
+            String(ev.title || "").trim().toLowerCase() === String(c.name || "").trim().toLowerCase())
+      );
+      return cancelEvt ? { ...c, _cancelEvt: cancelEvt } : c;
+    });
+
+  const makeupCourses = weekMakeupEvents.map((ev) => {
+    const day = dayByWeekDate[ev.date] || 1;
+    const sp = Math.max(1, Number(ev.start_period) || 1);
+    const ep = Math.min(maxPeriod, Math.max(sp, Number(ev.end_period) || sp));
+    return {
+      id: ev.id,
+      name: ev.title,
+      teacher: ev.teacher || "",
+      location: ev.location || "",
+      day_of_week: day,
+      start_period: sp,
+      end_period: ep,
+      weeks: [selWeek],
+      color: ev.color || "#10B981",
+      remind: ev.remind !== false,
+      advance_min: ev.advance_min !== undefined && ev.advance_min !== null ? Number(ev.advance_min) : 30,
+      _isMakeup: true,
+      _makeupEvt: ev,
+    };
   });
 
+  const relevantCourses = [...fixedCourses, ...makeupCourses];
+
   relevantCourses.sort((a, b) => {
-    return (a.start_period || 1) - (b.start_period || 1);
+    const pDiff = (a.start_period || 1) - (b.start_period || 1);
+    if (pDiff !== 0) return pDiff;
+    if (Boolean(a._isMakeup) !== Boolean(b._isMakeup)) return a._isMakeup ? -1 : 1;
+    return 0;
   });
 
   for (const course of relevantCourses) {
@@ -603,7 +662,7 @@ function renderScheduleGrid() {
         }
       }
     } else {
-      // 同一大节起始位置有多门课程（如单双周同位置不同课）
+      // 同一大节起始位置有多门课程（如单双周同位置不同课或调入补课与停课同槽位）
       slotCoursesMap[slotKey].courses.push(course);
     }
   }
@@ -646,12 +705,15 @@ function renderScheduleGrid() {
         stack.className =
           totalInSlot > 1 ? "slot-cards-stack multi-course-drawer" : "slot-cards-stack";
 
-        // 确定哪一门课作为主卡展开（优先用户手动切换选中的课，否则默认第 1 门即本周生效课）
+        // 确定哪一门课作为主卡展开（优先用户手动切换选中的课，否则优先正常课/调入课）
         const savedFocusId = state.slotFocusedCourseId[key];
         let focusedIdx = 0;
         if (savedFocusId) {
           const foundIdx = slotData.courses.findIndex((c) => c.id === savedFocusId);
           if (foundIdx !== -1) focusedIdx = foundIdx;
+        } else {
+          const nonCancelledIdx = slotData.courses.findIndex((c) => !c._cancelEvt);
+          if (nonCancelledIdx !== -1) focusedIdx = nonCancelledIdx;
         }
 
         slotData.courses.forEach((course, idx) => {
@@ -659,6 +721,10 @@ function renderScheduleGrid() {
             Array.isArray(course.weeks) && course.weeks.map(Number).includes(selWeek);
           const isPrimary = totalInSlot === 1 || idx === focusedIdx;
           const weeksText = formatWeeksSummary(course.weeks);
+          const cancelEvt = course._cancelEvt || null;
+          const makeupEvt = course._makeupEvt || null;
+          const isCancelledSlot = Boolean(cancelEvt);
+          const isMakeupSlot = Boolean(course._isMakeup && makeupEvt);
 
           // 规避旧数据中 teacher 与 location 错位或重复显示的问题
           const { cleanLoc, cleanTeacher } = normalizeLocationAndTeacher(
@@ -674,10 +740,17 @@ function renderScheduleGrid() {
           if (isPrimary) {
             card.className = `course-card primary-card ${
               isActive ? "active-week" : "inactive-week"
-            }`;
+            }${isCancelledSlot ? " is-cancelled-slot" : ""}${isMakeupSlot ? " is-makeup-course" : ""}`;
             const teacherHtml = cleanTeacher ? `<span>👤 ${escapeHtml(cleanTeacher)}</span>` : "";
             const locHtml = cleanLoc ? `<span>📍 ${escapeHtml(cleanLoc)}</span>` : "";
-            const badgeLabel = isActive ? weeksText : `[非本周] ${weeksText}`;
+            let badgeLabel = isActive ? weeksText : `[非本周] ${weeksText}`;
+            if (isCancelledSlot) {
+              const tdStr = String(cancelEvt.target_date || "").trim();
+              badgeLabel = tdStr ? `↪️ 已调至 ${tdStr.slice(5)}` : "🚫 已停课";
+            } else if (isMakeupSlot) {
+              const odStr = String(makeupEvt.origin_date || "").trim();
+              badgeLabel = odStr ? `🔄 由 ${odStr.slice(5)} 调入` : "🔄 调课";
+            }
             const switchPillHtml =
               totalInSlot > 1
                 ? `<span class="drawer-switch-hint" title="点击切换到同一时间段的另一门课">⇄ ${
@@ -687,10 +760,16 @@ function renderScheduleGrid() {
 
             const advMin = course.advance_min !== undefined && course.advance_min !== null ? Number(course.advance_min) : 30;
             const advLabel = advMin === 0 ? "准点 (0分钟)" : `提前 ${advMin} 分钟`;
-            const remindCornerHtml =
-              course.remind === false
-                ? `<span class="course-remind-corner" title="此课程闹钟已关闭（AI 仍知晓）">🔕</span>`
-                : `<span class="course-remind-corner" title="${advLabel}提醒">🔔</span>`;
+            const remindCornerHtml = isCancelledSlot
+              ? `<span class="course-remind-corner" title="该节次已停课/调走">🚫</span>`
+              : course.remind === false
+              ? `<span class="course-remind-corner" title="此课程闹钟已关闭（AI 仍知晓）">🔕</span>`
+              : `<span class="course-remind-corner" title="${advLabel}提醒">🔔</span>`;
+
+            const undoGroupId = (isMakeupSlot && makeupEvt.reschedule_group_id) || (isCancelledSlot && cancelEvt.reschedule_group_id) || "";
+            const undoBtnHtml = undoGroupId
+              ? `<button type="button" class="course-undo-pill" title="一键撤销本次调课并恢复原课表">↩️ 撤销</button>`
+              : "";
 
             card.innerHTML = `
               <div>
@@ -706,7 +785,10 @@ function renderScheduleGrid() {
                   ${teacherHtml}
                 </div>
               </div>
-              <span class="course-card-badge">${escapeHtml(badgeLabel)}</span>
+              <div class="course-card-foot">
+                <span class="course-card-badge">${escapeHtml(badgeLabel)}</span>
+                ${undoBtnHtml}
+              </div>
             `;
 
             if (totalInSlot > 1) {
@@ -721,8 +803,25 @@ function renderScheduleGrid() {
               }
             }
 
+            const undoBtn = card.querySelector(".course-undo-pill");
+            if (undoBtn && undoGroupId) {
+              undoBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                handleUndoReschedule(undoGroupId, course.name);
+              });
+            }
+
             card.addEventListener("click", (e) => {
               e.stopPropagation();
+              if (isMakeupSlot) {
+                const origCourse = state.courses.find((c) => c.id === makeupEvt.target_course_id);
+                if (origCourse) {
+                  openCourseModal(origCourse);
+                } else {
+                  showToast(`调入补课《${course.name}》（${makeupEvt.note || "临时调课"}）`, "info");
+                }
+                return;
+              }
               openCourseModal(course);
             });
           } else {
@@ -890,6 +989,7 @@ function openCourseModal(course = null, prefill = {}) {
   const modal = document.getElementById("courseModal");
   const titleEl = document.getElementById("courseModalTitle");
   const deleteBtn = document.getElementById("deleteCourseBtn");
+  const rescheduleBtn = document.getElementById("openRescheduleFromCourseBtn");
 
   const totalW = Math.max(1, Number(state.config.total_weeks) || 20);
   const allWeeks = Array.from({ length: totalW }, (_, i) => i + 1);
@@ -915,6 +1015,13 @@ function openCourseModal(course = null, prefill = {}) {
     );
     renderWeekPills(Array.isArray(course.weeks) ? course.weeks : allWeeks);
     deleteBtn.style.display = "inline-flex";
+    if (rescheduleBtn) {
+      rescheduleBtn.style.display = "inline-flex";
+      rescheduleBtn.onclick = () => {
+        closeModal("courseModal");
+        openRescheduleCourseModal(course);
+      };
+    }
   } else {
     titleEl.textContent = prefill.name ? `为《${prefill.name}》增加上课时段` : "添加固定课程";
     document.getElementById("courseIdInput").value = "";
@@ -930,9 +1037,213 @@ function openCourseModal(course = null, prefill = {}) {
     document.getElementById("courseAdvanceSelect").value = String(state.settings?.default_course_advance_min ?? 30);
     renderWeekPills(allWeeks);
     deleteBtn.style.display = "none";
+    if (rescheduleBtn) {
+      rescheduleBtn.style.display = "none";
+      rescheduleBtn.onclick = null;
+    }
   }
 
   modal.style.display = "flex";
+}
+
+function populateReschedulePeriodSelects(startVal = 1, endVal = 2) {
+  const startSel = document.getElementById("rsStartPeriod");
+  const endSel = document.getElementById("rsEndPeriod");
+  if (!startSel || !endSel) return;
+  const periodNums = getSortedPeriodNumbers(state.config.period_times);
+  startSel.innerHTML = "";
+  endSel.innerHTML = "";
+  for (const p of periodNums) {
+    const pInfo = (state.config.period_times && state.config.period_times[String(p)]) || {};
+    const label = pInfo.start ? `第 ${p} 节 (${pInfo.start})` : `第 ${p} 节`;
+    const opt1 = document.createElement("option");
+    opt1.value = String(p);
+    opt1.textContent = label;
+    if (p === Number(startVal)) opt1.selected = true;
+    startSel.appendChild(opt1);
+
+    const opt2 = document.createElement("option");
+    opt2.value = String(p);
+    opt2.textContent = label;
+    if (p === Number(endVal)) opt2.selected = true;
+    endSel.appendChild(opt2);
+  }
+}
+
+function openRescheduleCourseModal(course) {
+  if (!course) return;
+  const modal = document.getElementById("rescheduleCourseModal");
+  if (!modal) return;
+  const { byDay } = getWeekDateMap(state.selectedWeek);
+  const fromDate = byDay[course.day_of_week] || formatDateYMD(new Date());
+  const sp = Math.max(1, Number(course.start_period) || 1);
+  const ep = Math.max(sp, Number(course.end_period) || sp);
+  const wdName = WEEKDAY_NAMES[course.day_of_week] || "";
+
+  document.getElementById("rsCourseId").value = course.id || "";
+  document.getElementById("rsCourseTitleDisplay").textContent = `${course.name}（第${state.selectedWeek}周 ${wdName} 第${sp}-${ep}节）`;
+  document.getElementById("rsFromDate").value = fromDate;
+  document.getElementById("rsToDate").value = fromDate;
+  populateReschedulePeriodSelects(sp, ep);
+  document.getElementById("rsLocation").value = course.location || "";
+  document.getElementById("rsNote").value = "";
+  modal.style.display = "flex";
+}
+
+async function handleRescheduleCourseSubmit(e) {
+  e.preventDefault();
+  const course_id = document.getElementById("rsCourseId").value.trim();
+  const from_date = document.getElementById("rsFromDate").value;
+  const to_date = document.getElementById("rsToDate").value;
+  const start_period = parseInt(document.getElementById("rsStartPeriod").value, 10) || 1;
+  const end_period = parseInt(document.getElementById("rsEndPeriod").value, 10) || start_period;
+  const location = document.getElementById("rsLocation").value.trim();
+  const note = document.getElementById("rsNote").value.trim();
+
+  if (!course_id || !from_date || !to_date) {
+    showToast("请填写完整的原日期与调课目标日期", "error");
+    return;
+  }
+  if (end_period < start_period) {
+    showToast("结束节次不能小于起始节次", "error");
+    return;
+  }
+
+  try {
+    const res = await callBridgeApi("course/reschedule", "POST", {
+      action: "single",
+      course_id,
+      from_date,
+      to_date,
+      start_period,
+      end_period,
+      location,
+      note,
+      view_date: state.todayDate,
+    });
+    const data = res?.data || res;
+    if (Array.isArray(data?.events)) state.events = data.events;
+    if (data?.today_overview && state.todayDate === formatDateYMD(new Date())) state.dayOverview = data.today_overview;
+    if (data?.day_overview) state.dayOverview = data.day_overview;
+    closeModal("rescheduleCourseModal");
+    renderScheduleGrid();
+    renderEventsList();
+    renderTodayView();
+    showToast(data?.message || "已完成临时调课", "success");
+  } catch (err) {
+    showToast(`调课失败: ${err.message || err}`, "error");
+  }
+}
+
+function openMoveDayCoursesModal() {
+  const modal = document.getElementById("moveDayCoursesModal");
+  if (!modal) return;
+  const todayStr = formatDateYMD(new Date());
+  const fromInp = document.getElementById("mdFromDate");
+  const toInp = document.getElementById("mdToDate");
+  if (fromInp && !fromInp.value) fromInp.value = todayStr;
+  if (toInp && !toInp.value) {
+    const nextD = new Date();
+    nextD.setDate(nextD.getDate() + 1);
+    toInp.value = formatDateYMD(nextD);
+  }
+  document.getElementById("mdNote").value = "";
+  modal.style.display = "flex";
+  refreshMoveDayPreview();
+}
+
+async function refreshMoveDayPreview() {
+  const box = document.getElementById("moveDayPreviewBox");
+  const from_date = document.getElementById("mdFromDate")?.value;
+  const to_date = document.getElementById("mdToDate")?.value;
+  const mode = document.getElementById("mdMode")?.value || "move";
+  if (!box) return;
+  if (!from_date || !to_date) {
+    box.textContent = "请选择源日期和目标日期以预览受影响课程...";
+    return;
+  }
+  if (from_date === to_date) {
+    box.textContent = "⚠️ 源日期与目标日期不能相同";
+    return;
+  }
+  box.textContent = "正在预览受影响课程...";
+  try {
+    const res = await callBridgeApi("course/reschedule", "POST", {
+      action: "day",
+      from_date,
+      to_date,
+      mode,
+      dry_run: true,
+    });
+    const pv = res?.data?.preview || res?.preview;
+    if (!pv) return;
+    const fmtList = (arr) =>
+      arr && arr.length
+        ? arr.map((c) => `• 第${c.start_period}-${c.end_period}节 ${c.name} (${c.start_time}-${c.end_time})`).join("<br/>")
+        : "（当天无固定课程）";
+    box.innerHTML =
+      `<div><strong>${escapeHtml(pv.summary || "")}</strong></div>` +
+      `<div style="margin-top:6px;">📤 <strong>${escapeHtml(pv.from_date)}</strong> 课程：<br/>${fmtList(pv.from_courses)}</div>` +
+      `<div style="margin-top:6px;">📥 <strong>${escapeHtml(pv.to_date)}</strong> 原有课程：<br/>${fmtList(pv.to_courses)}</div>`;
+  } catch (err) {
+    box.textContent = `预览失败: ${err.message || err}`;
+  }
+}
+
+async function handleMoveDayCoursesSubmit(e) {
+  e.preventDefault();
+  const from_date = document.getElementById("mdFromDate").value;
+  const to_date = document.getElementById("mdToDate").value;
+  const mode = document.getElementById("mdMode").value || "move";
+  const note = document.getElementById("mdNote").value.trim();
+  if (!from_date || !to_date) {
+    showToast("请填写源日期与目标日期", "error");
+    return;
+  }
+  try {
+    const res = await callBridgeApi("course/reschedule", "POST", {
+      action: "day",
+      from_date,
+      to_date,
+      mode,
+      note,
+      dry_run: false,
+      view_date: state.todayDate,
+    });
+    const data = res?.data || res;
+    if (Array.isArray(data?.events)) state.events = data.events;
+    if (data?.today_overview && state.todayDate === formatDateYMD(new Date())) state.dayOverview = data.today_overview;
+    if (data?.day_overview) state.dayOverview = data.day_overview;
+    closeModal("moveDayCoursesModal");
+    renderScheduleGrid();
+    renderEventsList();
+    renderTodayView();
+    showToast(data?.message || "整天调课完成", "success");
+  } catch (err) {
+    showToast(`整天调课失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleUndoReschedule(groupIdOrEventId, label = "") {
+  try {
+    const res = await callBridgeApi("course/reschedule", "POST", {
+      action: "undo",
+      group_id: groupIdOrEventId,
+      view_date: state.todayDate,
+    });
+    const data = res?.data || res;
+    if (Array.isArray(data?.events)) state.events = data.events;
+    if (Array.isArray(data?.trash)) state.trash = data.trash;
+    if (data?.today_overview && state.todayDate === formatDateYMD(new Date())) state.dayOverview = data.today_overview;
+    if (data?.day_overview) state.dayOverview = data.day_overview;
+    renderScheduleGrid();
+    renderEventsList();
+    renderTodayView();
+    renderTrashList();
+    showToast(data?.message || `已撤销《${label}》调课`, "success");
+  } catch (err) {
+    showToast(`撤销调课失败: ${err.message || err}`, "error");
+  }
 }
 
 async function handleSaveCourse(e) {
@@ -1484,15 +1795,15 @@ function calculateWeekFromDateStr(ymdStr) {
 function renderEventsList() {
   const container = document.getElementById("eventsListContainer");
   const counterEl = document.getElementById("eventsCounter");
-  const pendingCount = state.events.filter((e) => e.type !== "cancel_course" && !e.done).length;
+  const pendingCount = state.events.filter((e) => e.type === "custom_event" && !e.done).length;
   counterEl.textContent = String(pendingCount);
 
   const todayStr = formatDateYMD(new Date());
   const filtered = state.events.filter((e) => {
     if (state.eventFilter === "today") return e.date === todayStr;
-    if (state.eventFilter === "pending") return e.type !== "cancel_course" && !e.done && e.date >= todayStr;
-    if (state.eventFilter === "done") return e.type !== "cancel_course" && Boolean(e.done);
-    if (state.eventFilter === "cancel") return e.type === "cancel_course";
+    if (state.eventFilter === "pending") return e.type === "custom_event" && !e.done && e.date >= todayStr;
+    if (state.eventFilter === "done") return e.type === "custom_event" && Boolean(e.done);
+    if (state.eventFilter === "cancel") return e.type === "cancel_course" || e.type === "makeup_course";
     return true;
   });
 
@@ -1511,8 +1822,19 @@ function renderEventsList() {
   for (const evt of sorted) {
     const { weekNum, weekdayName } = calculateWeekFromDateStr(evt.date);
     const isCancel = evt.type === "cancel_course";
-    const tagClass = isCancel ? "cancel" : "custom";
-    const tagLabel = isCancel ? "🚫 停课标记" : evt.done ? "✅ 已完成" : "📌 单次日程";
+    const isMakeup = evt.type === "makeup_course";
+    const isCourseAdjust = isCancel || isMakeup;
+    const hasRescheduleGroup = Boolean(evt.reschedule_group_id);
+    const tagClass = isCancel ? "cancel" : isMakeup ? "makeup" : "custom";
+    const tagLabel = isCancel
+      ? hasRescheduleGroup
+        ? "↪️ 调课停课"
+        : "🚫 停课标记"
+      : isMakeup
+      ? "🔄 调入补课"
+      : evt.done
+      ? "✅ 已完成"
+      : "📌 单次日程";
 
     const timePart =
       evt.start_time && evt.end_time
@@ -1545,7 +1867,7 @@ function renderEventsList() {
       </div>
       <div class="timeline-controls">
         ${
-          !isCancel
+          !isCourseAdjust
             ? `
           <div class="adv-custom-wrap" title="${evt.custom_advance ? "已单独定制提前分钟" : "跟随设置页全局默认提前分钟"}">
             <span>提前</span>
@@ -1573,13 +1895,13 @@ function renderEventsList() {
         `
             : ""
         }
-        <button type="button" class="btn btn-danger btn-sm delete-evt-btn" data-id="${escapeHtml(evt.id)}">
-          删除
+        <button type="button" class="btn ${hasRescheduleGroup ? "btn-outline" : "btn-danger"} btn-sm delete-evt-btn" data-id="${escapeHtml(evt.id)}">
+          ${hasRescheduleGroup ? "↩️ 撤销调课" : "删除"}
         </button>
       </div>
     `;
 
-    if (!isCancel) {
+    if (!isCourseAdjust) {
       row.querySelector(".evt-remind-switch").addEventListener("change", (ev) => {
         toggleScheduleItem(evt.id, { remind: ev.target.checked });
       });
@@ -1600,6 +1922,10 @@ function renderEventsList() {
     }
 
     row.querySelector(".delete-evt-btn").addEventListener("click", async () => {
+      if (hasRescheduleGroup) {
+        await handleUndoReschedule(evt.reschedule_group_id || evt.id, evt.title);
+        return;
+      }
       try {
         const res = await callBridgeApi("events/save", "POST", {
           action: "delete",
@@ -2213,9 +2539,15 @@ function bindUIEvents() {
       .forEach((el) => el.classList.remove("selected"));
   });
 
-  // 课程保存与删除
+  // 课程保存、删除与调课
   document.getElementById("courseForm").addEventListener("submit", handleSaveCourse);
   document.getElementById("deleteCourseBtn").addEventListener("click", handleDeleteCourse);
+  document.getElementById("rescheduleCourseForm")?.addEventListener("submit", handleRescheduleCourseSubmit);
+  document.getElementById("openMoveDayModalBtn")?.addEventListener("click", openMoveDayCoursesModal);
+  document.getElementById("moveDayCoursesForm")?.addEventListener("submit", handleMoveDayCoursesSubmit);
+  document.getElementById("mdFromDate")?.addEventListener("change", refreshMoveDayPreview);
+  document.getElementById("mdToDate")?.addEventListener("change", refreshMoveDayPreview);
+  document.getElementById("mdMode")?.addEventListener("change", refreshMoveDayPreview);
 
   // 本地文件导入 (.ics / .json)
   const fileInput = document.getElementById("hiddenFileInput");
@@ -3073,11 +3405,13 @@ function renderTodayView() {
           : item.start_time
         : "全天";
     const subClock = isCourse
-      ? `第${item.start_period}-${item.end_period}节`
+      ? item.start_period > 0
+        ? `第${item.start_period}-${item.end_period}节`
+        : "调入课程"
       : isDaily
       ? `${item.repeat_label || "每天"} · 🔥${item.streak || 0}`
       : "单次日程";
-    const typeTagHtml = isCourse ? "📚 课程" : isDaily ? "🔁 周期" : "📌 日程";
+    const typeTagHtml = isCourse ? (item.is_rescheduled ? "🔄 调课" : "📚 课程") : isDaily ? "🔁 周期" : "📌 日程";
     const locTxt = item.location ? `📍 ${escapeHtml(item.location)}` : "";
     const teacherTxt = item.teacher ? `👤 ${escapeHtml(item.teacher)}` : "";
     const noteTxt = item.note ? `💬 ${escapeHtml(item.note)}` : "";
@@ -3197,7 +3531,7 @@ function renderTodayView() {
               : ""
           }
         `
-            : `<span class="slot-meta-text">已停课</span>`
+            : `<span class="slot-meta-text">${escapeHtml(item.status_label || "已停课")}</span>`
         }
       </div>
     `;

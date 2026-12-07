@@ -242,11 +242,11 @@ class Course:
 
 @dataclass
 class ScheduleEvent:
-    """单次日程与调课模型 (events.json)"""
+    """单次日程、临时停课与调课补课模型 (events.json)"""
 
     id: str = ""
     date: str = ""
-    type: str = "custom_event"
+    type: str = "custom_event"  # "cancel_course" | "custom_event" | "makeup_course"
     target_course_id: Optional[str] = None
     title: str = ""
     start_time: str = ""
@@ -258,11 +258,18 @@ class ScheduleEvent:
     done: bool = False
     custom_advance: bool = False
     reopened: bool = False
+    reschedule_group_id: str = ""
+    origin_date: str = ""
+    target_date: str = ""
+    start_period: int = 0
+    end_period: int = 0
+    teacher: str = ""
+    color: str = ""
 
     def __post_init__(self):
         if not self.id:
             self.id = f"evt_{_short_uuid()}"
-        if self.type not in ("cancel_course", "custom_event"):
+        if self.type not in ("cancel_course", "custom_event", "makeup_course"):
             self.type = "custom_event"
         default_remind = False if self.type == "cancel_course" else True
         self.remind = _coerce_bool(self.remind, default_remind)
@@ -270,6 +277,13 @@ class ScheduleEvent:
         self.done = _coerce_bool(self.done, False)
         self.custom_advance = _coerce_bool(self.custom_advance, False)
         self.reopened = _coerce_bool(self.reopened, False)
+        self.reschedule_group_id = str(self.reschedule_group_id or "").strip()
+        self.origin_date = str(self.origin_date or "").strip()
+        self.target_date = str(self.target_date or "").strip()
+        self.start_period = _coerce_int(self.start_period, 0, minimum=0)
+        self.end_period = _coerce_int(self.end_period, 0, minimum=0)
+        self.teacher = str(self.teacher or "").strip()
+        self.color = str(self.color or "").strip()
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -280,7 +294,7 @@ class ScheduleEvent:
         if target_id is not None:
             target_id = str(target_id).strip() or None
         evt_type = str(data.get("type", "custom_event")).strip()
-        if evt_type not in ("cancel_course", "custom_event"):
+        if evt_type not in ("cancel_course", "custom_event", "makeup_course"):
             evt_type = "custom_event"
         default_remind = False if evt_type == "cancel_course" else True
         return cls(
@@ -298,6 +312,13 @@ class ScheduleEvent:
             done=_coerce_bool(data.get("done"), False),
             custom_advance=_coerce_bool(data.get("custom_advance"), False),
             reopened=_coerce_bool(data.get("reopened"), False),
+            reschedule_group_id=str(data.get("reschedule_group_id", "")).strip(),
+            origin_date=str(data.get("origin_date", "")).strip(),
+            target_date=str(data.get("target_date", "")).strip(),
+            start_period=_coerce_int(data.get("start_period", 0), 0, minimum=0),
+            end_period=_coerce_int(data.get("end_period", 0), 0, minimum=0),
+            teacher=str(data.get("teacher", "")).strip(),
+            color=str(data.get("color", "")).strip(),
         )
 
 

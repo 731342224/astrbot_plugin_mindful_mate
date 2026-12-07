@@ -402,6 +402,7 @@ class ScheduleManager:
 
         day_events = [e for e in events if e.date == target_date_str]
         cancel_events = [e for e in day_events if e.type == "cancel_course"]
+        makeup_events = [e for e in day_events if e.type == "makeup_course"]
         custom_events = [e for e in day_events if e.type == "custom_event"]
 
         cancelled_course_ids = {e.target_course_id for e in cancel_events if e.target_course_id}
@@ -419,7 +420,16 @@ class ScheduleManager:
                 if course.day_of_week != day_of_week or week_num not in course.weeks:
                     continue
                 start_time, end_time = self.get_course_time_range(course, config)
-                is_cancelled = (
+                matched_cancel = next(
+                    (
+                        ce
+                        for ce in cancel_events
+                        if (ce.target_course_id and ce.target_course_id == course.id)
+                        or ce.title.strip().lower() == course.name.strip().lower()
+                    ),
+                    None,
+                )
+                is_cancelled = matched_cancel is not None or (
                     course.id in cancelled_course_ids
                     or course.name.strip().lower() in cancelled_course_titles
                 )
@@ -429,6 +439,7 @@ class ScheduleManager:
                     "title": course.name,
                     "teacher": course.teacher,
                     "location": course.location,
+                    "color": course.color or "#5B5BD6",
                     "start_period": course.start_period,
                     "end_period": course.end_period,
                     "start_time": start_time,
@@ -438,9 +449,47 @@ class ScheduleManager:
                     "custom_advance": bool(course.custom_advance),
                 }
                 if is_cancelled:
+                    if matched_cancel is not None:
+                        item_dict["cancel_event_id"] = matched_cancel.id
+                        item_dict["reschedule_group_id"] = matched_cancel.reschedule_group_id
+                        item_dict["target_date"] = matched_cancel.target_date
+                        item_dict["note"] = matched_cancel.note
                     cancelled_items.append(item_dict)
                 else:
                     active_items.append(item_dict)
+
+        p_times = config.period_times or {}
+        for evt in makeup_events:
+            sp = int(evt.start_period or 0)
+            ep = int(evt.end_period or sp or 0)
+            st = str(evt.start_time or "").strip()
+            et = str(evt.end_time or "").strip()
+            if not st and sp > 0:
+                st = str((p_times.get(str(sp)) or {}).get("start") or "08:00")
+            if not et and ep > 0:
+                et = str((p_times.get(str(ep)) or {}).get("end") or "")
+            active_items.append(
+                {
+                    "kind": "course",
+                    "id": evt.id,
+                    "source_course_id": evt.target_course_id,
+                    "title": evt.title,
+                    "teacher": evt.teacher,
+                    "location": evt.location,
+                    "color": evt.color or "#5B5BD6",
+                    "start_period": sp,
+                    "end_period": ep,
+                    "start_time": st or "08:00",
+                    "end_time": et,
+                    "note": evt.note,
+                    "remind": evt.remind,
+                    "advance_min": self.storage.effective_event_advance(evt, def_course_adv),
+                    "custom_advance": bool(evt.custom_advance),
+                    "is_rescheduled": True,
+                    "origin_date": evt.origin_date,
+                    "reschedule_group_id": evt.reschedule_group_id,
+                }
+            )
 
         for evt in custom_events:
             active_items.append(
@@ -469,7 +518,8 @@ class ScheduleManager:
         enriched = dict(item)
         if is_cancelled:
             enriched["status"] = "cancelled"
-            enriched["status_label"] = "已停课"
+            t_date = str(enriched.get("target_date") or "").strip()
+            enriched["status_label"] = f"已调至 {t_date[5:]}" if len(t_date) >= 10 else (f"已调至 {t_date}" if t_date else "已停课")
             enriched["minutes_to_start"] = None
             enriched["minutes_since_end"] = None
             return enriched
@@ -810,10 +860,11 @@ class ScheduleManager:
         for c in ov["courses"][:4]:
             flag = "" if c.get("remind", True) else "(静)"
             phase = "(进行中)" if c.get("status") == "ongoing" else ""
+            rs_tag = "[调课]" if c.get("is_rescheduled") else ""
             c_start = str(c.get("start_time") or "").strip()
             c_end = str(c.get("end_time") or "").strip()
             c_time = f"{c_start}-{c_end}" if c_start and c_end else c_start
-            course_parts.append(f"{c_time} {c['title']}{phase}{flag}")
+            course_parts.append(f"{c_time} {rs_tag}{c['title']}{phase}{flag}")
         if len(ov["courses"]) > 4:
             course_parts.append(f"等{len(ov['courses'])}门")
         courses_str = "、".join(course_parts) if course_parts else "无课"
@@ -1107,7 +1158,13 @@ class ScheduleManager:
         target_d_str = target_d.strftime("%Y-%m-%d")
         pid = self.storage.resolve_profile_id(profile_id)
         courses = self.storage.load_courses(profile_id=pid)
-        matched = next((c for c in courses if c.id == str(course_id).strip()), None)
+        key_id = str(course_id).strip()
+        matched: Any = next((c for c in courses if c.id == key_id), None)
+        if matched is None:
+            matched = next(
+                (e for e in self.storage.load_events(profile_id=pid) if e.type == "makeup_course" and e.id == key_id),
+                None,
+            )
         if matched is None:
             raise ValueError(f"未找到课程 ID '{course_id}'")
 
@@ -1450,10 +1507,41 @@ class ScheduleManager:
                 remaining.append(e)
 
         if removed:
+            # 若删到调课组中的任意一端，自动连带清理同组全部停课/补课记录
+            group_ids = {e.reschedule_group_id for e in removed if getattr(e, "reschedule_group_id", "")}
+            if group_ids:
+                removed_ids = {e.id for e in removed}
+                extra_group_evts = [
+                    e for e in remaining if getattr(e, "reschedule_group_id", "") in group_ids and e.id not in removed_ids
+                ]
+                if extra_group_evts:
+                    removed.extend(extra_group_evts)
+                    extra_ids = {e.id for e in extra_group_evts}
+                    remaining = [e for e in remaining if e.id not in extra_ids]
+
             if move_to_trash:
+                grouped: Dict[str, List[ScheduleEvent]] = {}
+                singles: List[ScheduleEvent] = []
                 for e in removed:
+                    gid = getattr(e, "reschedule_group_id", "")
+                    if gid:
+                        grouped.setdefault(gid, []).append(e)
+                    else:
+                        singles.append(e)
+                for gid, grp_evts in grouped.items():
+                    titles = list(dict.fromkeys(ev.title for ev in grp_evts if ev.title))
+                    title_sum = "、".join(titles[:3]) + (f" 等{len(titles)}门" if len(titles) > 3 else "")
+                    dates = sorted({ev.date for ev in grp_evts if ev.date})
+                    self.storage.add_trash_item(
+                        kind="reschedule_group",
+                        title=f"调课记录：{title_sum or gid}",
+                        summary=" ↔ ".join(dates) if dates else gid,
+                        payload={"group_id": gid, "events": [ev.to_dict() for ev in grp_evts]},
+                        profile_id=pid,
+                    )
+                for e in singles:
                     t_str = f" {e.start_time}" if e.start_time else ""
-                    kind = "cancel_course" if e.type == "cancel_course" else "schedule"
+                    kind = e.type if e.type in ("cancel_course", "makeup_course") else "schedule"
                     self.storage.add_trash_item(
                         kind=kind,
                         title=e.title,
@@ -1515,14 +1603,14 @@ class ScheduleManager:
         for e in events:
             if e.type == "custom_event" and e.done:
                 archived.append(e)
-            elif e.type == "cancel_course" and e.date and e.date < today_str:
+            elif e.type in ("cancel_course", "makeup_course") and e.date and e.date < today_str:
                 archived.append(e)
             else:
                 remaining.append(e)
         if archived:
             for e in archived:
                 t_str = f" {e.start_time}" if e.start_time else ""
-                kind = "cancel_course" if e.type == "cancel_course" else "schedule"
+                kind = e.type if e.type in ("cancel_course", "makeup_course") else "schedule"
                 self.storage.add_trash_item(
                     kind=kind,
                     title=e.title,
@@ -1590,6 +1678,559 @@ class ScheduleManager:
         )
         self.storage.upsert_event(evt.to_dict(), profile_id=pid)
         return True, f"已成功在 {target_date_str} 标记课程停课：《{course_display}》。"
+
+    # ------------------ 智能调课（单节临时调课 / 整天调休 / 永久改课 / 一键撤销） ------------------
+
+    def _resolve_course_for_reschedule(
+        self,
+        target: str,
+        from_date: date,
+        profile_id: str,
+    ) -> Course:
+        """按 ID、当日周次匹配、当日星期匹配与全局模糊匹配依次定位需要调课的课程。"""
+        clean_target = str(target or "").strip()
+        if not clean_target:
+            raise ValueError("请指定要调课的课程名称或 ID")
+        config = self.storage.load_config(profile_id=profile_id)
+        courses = self.storage.load_courses(profile_id=profile_id)
+        exact_id = next((c for c in courses if c.id == clean_target), None)
+        if exact_id is not None:
+            return exact_id
+
+        week_num = self.calculate_teaching_week(from_date, config)
+        wd = from_date.weekday() + 1
+        candidates = self._find_courses(clean_target, profile_id=profile_id)
+        if not candidates:
+            raise ValueError(f"未在课表中找到匹配 '{clean_target}' 的课程")
+
+        in_day_week = [c for c in candidates if c.day_of_week == wd and week_num in c.weeks]
+        if in_day_week:
+            return in_day_week[0]
+        in_day = [c for c in candidates if c.day_of_week == wd]
+        if in_day:
+            return in_day[0]
+        return candidates[0]
+
+    def _build_reschedule_pair(
+        self,
+        course: Course,
+        from_date_str: str,
+        to_date_str: str,
+        group_id: str,
+        config: SemesterConfig,
+        start_period: Optional[int] = None,
+        end_period: Optional[int] = None,
+        start_time: str = "",
+        end_time: str = "",
+        location: str = "",
+        note: str = "",
+    ) -> Tuple[ScheduleEvent, ScheduleEvent]:
+        """构造一对联动生效的停课标记 (cancel_course) 与调入补课 (makeup_course)。"""
+        p_times = config.period_times or {}
+        orig_sp = max(1, int(course.start_period or 1))
+        orig_ep = max(orig_sp, int(course.end_period or orig_sp))
+        orig_st, orig_et = self.get_course_time_range(course, config)
+
+        norm_st = _normalize_hhmm(start_time) if str(start_time or "").strip() else ""
+        norm_et = _normalize_hhmm(end_time) if str(end_time or "").strip() else ""
+
+        if start_period is not None and int(start_period) > 0:
+            new_sp = int(start_period)
+            if end_period is not None and int(end_period) >= new_sp:
+                new_ep = int(end_period)
+            else:
+                new_ep = new_sp + (orig_ep - orig_sp)
+            if not norm_st:
+                norm_st = str((p_times.get(str(new_sp)) or {}).get("start") or orig_st)
+            if not norm_et:
+                norm_et = str((p_times.get(str(new_ep)) or {}).get("end") or orig_et)
+        elif norm_st:
+            s_min = _time_to_minutes(norm_st) or 8 * 60
+            e_min = _time_to_minutes(norm_et) if norm_et else (s_min + 90)
+            new_sp, new_ep = _match_periods(s_min, e_min, p_times)
+            if not norm_et:
+                end_dt_min = (s_min + 90) % (24 * 60)
+                norm_et = f"{end_dt_min // 60:02d}:{end_dt_min % 60:02d}"
+        else:
+            new_sp, new_ep = orig_sp, orig_ep
+            norm_st, norm_et = orig_st, orig_et
+
+        eff_loc = str(location or "").strip() or course.location
+        reason_note = str(note or "").strip()
+        cancel_note = reason_note or f"已调至 {to_date_str} {norm_st}"
+        makeup_note = reason_note or f"由 {from_date_str} 调入"
+
+        def_course_adv = int(self.storage.get_runtime_settings().get("default_course_advance_min", 30))
+        eff_adv = self.storage.effective_course_advance(course, default_min=def_course_adv)
+
+        cancel_evt = ScheduleEvent(
+            date=from_date_str,
+            type="cancel_course",
+            target_course_id=course.id,
+            title=course.name,
+            start_time=orig_st,
+            end_time=orig_et,
+            location=course.location,
+            note=cancel_note,
+            remind=False,
+            reschedule_group_id=group_id,
+            origin_date=from_date_str,
+            target_date=to_date_str,
+            start_period=orig_sp,
+            end_period=orig_ep,
+            teacher=course.teacher,
+            color=course.color,
+        )
+        makeup_evt = ScheduleEvent(
+            date=to_date_str,
+            type="makeup_course",
+            target_course_id=course.id,
+            title=course.name,
+            start_time=norm_st,
+            end_time=norm_et,
+            location=eff_loc,
+            note=makeup_note,
+            remind=course.remind,
+            advance_min=eff_adv,
+            custom_advance=bool(course.custom_advance),
+            reschedule_group_id=group_id,
+            origin_date=from_date_str,
+            target_date=to_date_str,
+            start_period=new_sp,
+            end_period=new_ep,
+            teacher=course.teacher,
+            color=course.color,
+        )
+        return cancel_evt, makeup_evt
+
+    def reschedule_course(
+        self,
+        target: str,
+        from_date: str,
+        to_date: str,
+        start_period: Optional[int] = None,
+        end_period: Optional[int] = None,
+        start_time: str = "",
+        end_time: str = "",
+        location: str = "",
+        note: str = "",
+        profile_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """单节临时调课：在不改动固定课表模板的前提下，联动生成原日期停课与目标日期补课记录。"""
+        pid = self.storage.resolve_profile_id(profile_id)
+        from_d = self.resolve_date_str(from_date)
+        to_d = self.resolve_date_str(to_date)
+        from_d_str = from_d.strftime("%Y-%m-%d")
+        to_d_str = to_d.strftime("%Y-%m-%d")
+        if from_d_str == to_d_str and start_period is None and not str(start_time or "").strip():
+            raise ValueError("调课目标日期与原日期相同，且未指定新的节次或时间。")
+
+        course = self._resolve_course_for_reschedule(target, from_d, profile_id=pid)
+        events = self.storage.load_events(profile_id=pid)
+        dup_cancel = next(
+            (
+                e
+                for e in events
+                if e.date == from_d_str
+                and e.type == "cancel_course"
+                and (
+                    (e.target_course_id and e.target_course_id == course.id)
+                    or e.title.strip().lower() == course.name.strip().lower()
+                )
+            ),
+            None,
+        )
+        if dup_cancel is not None:
+            raise ValueError(f"{from_d_str} 的《{course.name}》已有停课或调课记录，请先撤销后再调整。")
+
+        config = self.storage.load_config(profile_id=pid)
+        group_id = f"rs_{uuid.uuid4().hex[:8]}"
+        cancel_evt, makeup_evt = self._build_reschedule_pair(
+            course=course,
+            from_date_str=from_d_str,
+            to_date_str=to_d_str,
+            group_id=group_id,
+            config=config,
+            start_period=start_period,
+            end_period=end_period,
+            start_time=start_time,
+            end_time=end_time,
+            location=location,
+            note=note,
+        )
+        events.extend([cancel_evt, makeup_evt])
+        self.storage.save_events(events, profile_id=pid)
+
+        p_txt = (
+            f"第{makeup_evt.start_period}节"
+            if makeup_evt.start_period == makeup_evt.end_period
+            else f"第{makeup_evt.start_period}-{makeup_evt.end_period}节"
+        )
+        loc_txt = f"｜地点：{makeup_evt.location}" if makeup_evt.location else ""
+        msg = (
+            f"已将《{course.name}》从 {from_d_str} 临时调至 {to_d_str} "
+            f"{p_txt} ({makeup_evt.start_time}-{makeup_evt.end_time}){loc_txt}（原课表模板不变，支持一键撤销）。"
+        )
+        return {
+            "group_id": group_id,
+            "course_name": course.name,
+            "from_date": from_d_str,
+            "to_date": to_d_str,
+            "start_period": makeup_evt.start_period,
+            "end_period": makeup_evt.end_period,
+            "start_time": makeup_evt.start_time,
+            "end_time": makeup_evt.end_time,
+            "location": makeup_evt.location,
+            "cancel_event": cancel_evt.to_dict(),
+            "makeup_event": makeup_evt.to_dict(),
+            "message": msg,
+        }
+
+    def move_day_courses(
+        self,
+        from_date: str,
+        to_date: str,
+        mode: str = "move",
+        note: str = "",
+        dry_run: bool = False,
+        profile_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """整天调课 / 节假日调休：支持 move(仅搬运)、replace(搬运并停掉目标日原课)、swap(两天课程互换)。"""
+        clean_mode = str(mode or "move").strip().lower()
+        if clean_mode not in ("move", "replace", "swap"):
+            raise ValueError(f"不支持的整天调课模式 '{mode}'，可选：move / replace / swap。")
+        pid = self.storage.resolve_profile_id(profile_id)
+        from_d = self.resolve_date_str(from_date)
+        to_d = self.resolve_date_str(to_date)
+        from_d_str = from_d.strftime("%Y-%m-%d")
+        to_d_str = to_d.strftime("%Y-%m-%d")
+        if from_d_str == to_d_str:
+            raise ValueError("源日期与目标日期不能相同。")
+
+        config = self.storage.load_config(profile_id=pid)
+        courses = self.storage.load_courses(profile_id=pid)
+        _, _, from_active, _ = self.get_day_schedule_items(from_d, profile_id=pid)
+        _, _, to_active, _ = self.get_day_schedule_items(to_d, profile_id=pid)
+
+        from_fixed_ids = [
+            str(it.get("id")) for it in from_active if it.get("kind") == "course" and not it.get("is_rescheduled")
+        ]
+        to_fixed_ids = [
+            str(it.get("id")) for it in to_active if it.get("kind") == "course" and not it.get("is_rescheduled")
+        ]
+        course_map = {c.id: c for c in courses}
+        from_courses = [course_map[cid] for cid in from_fixed_ids if cid in course_map]
+        to_courses = [course_map[cid] for cid in to_fixed_ids if cid in course_map]
+
+        def _brief(c: Course) -> Dict[str, Any]:
+            st, et = self.get_course_time_range(c, config)
+            return {
+                "id": c.id,
+                "name": c.name,
+                "start_period": c.start_period,
+                "end_period": c.end_period,
+                "start_time": st,
+                "end_time": et,
+                "location": c.location,
+            }
+
+        from_briefs = [_brief(c) for c in from_courses]
+        to_briefs = [_brief(c) for c in to_courses]
+        if dry_run:
+            mode_cn = {"move": "仅搬运", "replace": "覆盖目标日原课", "swap": "两天课程互换"}[clean_mode]
+            return {
+                "dry_run": True,
+                "from_date": from_d_str,
+                "to_date": to_d_str,
+                "mode": clean_mode,
+                "mode_label": mode_cn,
+                "from_courses": from_briefs,
+                "to_courses": to_briefs,
+                "summary": (
+                    f"{from_d_str} 有 {len(from_courses)} 门可调固定课，"
+                    f"{to_d_str} 有 {len(to_courses)} 门固定课（模式：{mode_cn}）。"
+                ),
+            }
+
+        if clean_mode == "swap":
+            if not from_courses and not to_courses:
+                raise ValueError(f"{from_d_str} 与 {to_d_str} 均无可互换的有效固定课程。")
+        elif not from_courses:
+            raise ValueError(f"{from_d_str} 当天没有可调出的有效固定课程（可能本身无课或已停课）。")
+
+        group_id = f"rsday_{uuid.uuid4().hex[:8]}"
+        new_events: List[ScheduleEvent] = []
+        custom_note = str(note or "").strip()
+
+        for c in from_courses:
+            ce, me = self._build_reschedule_pair(
+                course=c,
+                from_date_str=from_d_str,
+                to_date_str=to_d_str,
+                group_id=group_id,
+                config=config,
+                note=custom_note,
+            )
+            new_events.extend([ce, me])
+
+        if clean_mode == "replace":
+            for c in to_courses:
+                st, et = self.get_course_time_range(c, config)
+                new_events.append(
+                    ScheduleEvent(
+                        date=to_d_str,
+                        type="cancel_course",
+                        target_course_id=c.id,
+                        title=c.name,
+                        start_time=st,
+                        end_time=et,
+                        location=c.location,
+                        note=custom_note or f"因 {from_d_str} 整天调课停课",
+                        remind=False,
+                        reschedule_group_id=group_id,
+                        origin_date=to_d_str,
+                        start_period=c.start_period,
+                        end_period=c.end_period,
+                        teacher=c.teacher,
+                        color=c.color,
+                    )
+                )
+        elif clean_mode == "swap":
+            for c in to_courses:
+                ce, me = self._build_reschedule_pair(
+                    course=c,
+                    from_date_str=to_d_str,
+                    to_date_str=from_d_str,
+                    group_id=group_id,
+                    config=config,
+                    note=custom_note,
+                )
+                new_events.extend([ce, me])
+
+        events = self.storage.load_events(profile_id=pid)
+        events.extend(new_events)
+        self.storage.save_events(events, profile_id=pid)
+
+        if clean_mode == "swap":
+            msg = f"已完成 {from_d_str}（{len(from_courses)} 门）与 {to_d_str}（{len(to_courses)} 门）整天课程互换。"
+        elif clean_mode == "replace":
+            msg = (
+                f"已将 {from_d_str} 的 {len(from_courses)} 门课程调至 {to_d_str}，"
+                f"并同步停掉 {to_d_str} 原有的 {len(to_courses)} 门课程。"
+            )
+        else:
+            msg = f"已将 {from_d_str} 的 {len(from_courses)} 门课程整天调至 {to_d_str}。"
+
+        return {
+            "group_id": group_id,
+            "from_date": from_d_str,
+            "to_date": to_d_str,
+            "mode": clean_mode,
+            "moved_count": len(from_courses) + (len(to_courses) if clean_mode == "swap" else 0),
+            "affected_events_count": len(new_events),
+            "message": msg,
+        }
+
+    def undo_reschedule(
+        self,
+        target_id: str,
+        move_to_trash: bool = True,
+        date_str: str = "",
+        profile_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """一键撤销整组调课（支持传入 reschedule_group_id、任一端 event_id 或课程名称）。"""
+        key = str(target_id or "").strip()
+        if not key:
+            raise ValueError("请指定要撤销的调课组 ID、事件 ID 或课程名称")
+        pid = self.storage.resolve_profile_id(profile_id)
+        events = self.storage.load_events(profile_id=pid)
+
+        group_id = ""
+        if any(e.reschedule_group_id == key for e in events):
+            group_id = key
+        else:
+            ev_by_id = next((e for e in events if e.id == key), None)
+            if ev_by_id is not None and ev_by_id.reschedule_group_id:
+                group_id = ev_by_id.reschedule_group_id
+            elif ev_by_id is not None:
+                removed = self.delete_schedule(target=ev_by_id.id, profile_id=pid, move_to_trash=move_to_trash)
+                return {
+                    "group_id": "",
+                    "removed_count": len(removed),
+                    "removed_events": [r.to_dict() for r in removed],
+                    "message": f"已撤销记录《{ev_by_id.title}》。",
+                }
+            else:
+                eff_date = self.resolve_date_str(date_str).strftime("%Y-%m-%d") if str(date_str or "").strip() else ""
+                lowered = key.lower()
+                matched_ev = next(
+                    (
+                        e
+                        for e in reversed(events)
+                        if e.reschedule_group_id
+                        and (not eff_date or e.date == eff_date or e.origin_date == eff_date or e.target_date == eff_date)
+                        and (lowered in e.title.lower() or e.title.lower() in lowered)
+                    ),
+                    None,
+                )
+                if matched_ev is not None:
+                    group_id = matched_ev.reschedule_group_id
+
+        if not group_id:
+            raise ValueError(f"未找到与 '{key}' 关联的调课记录")
+
+        removed = [e for e in events if e.reschedule_group_id == group_id]
+        remaining = [e for e in events if e.reschedule_group_id != group_id]
+        if move_to_trash and removed:
+            titles = list(dict.fromkeys(e.title for e in removed if e.title))
+            title_sum = "、".join(titles[:3]) + (f" 等{len(titles)}门" if len(titles) > 3 else "")
+            dates = sorted({e.date for e in removed if e.date})
+            self.storage.add_trash_item(
+                kind="reschedule_group",
+                title=f"调课记录：{title_sum or group_id}",
+                summary=" ↔ ".join(dates) if dates else group_id,
+                payload={"group_id": group_id, "events": [e.to_dict() for e in removed]},
+                profile_id=pid,
+            )
+        self.storage.save_events(remaining, profile_id=pid)
+        titles_txt = "、".join(list(dict.fromkeys(e.title for e in removed if e.title))[:4]) or "相关课程"
+        return {
+            "group_id": group_id,
+            "removed_count": len(removed),
+            "removed_events": [e.to_dict() for e in removed],
+            "message": f"已一键撤销调课（{titles_txt}，共清理 {len(removed)} 条联动记录）。",
+        }
+
+    def update_course(
+        self,
+        target: str,
+        day_of_week: Optional[Any] = None,
+        start_period: Optional[int] = None,
+        end_period: Optional[int] = None,
+        start_time: str = "",
+        end_time: str = "",
+        location: Optional[str] = None,
+        teacher: Optional[str] = None,
+        weeks: Any = None,
+        from_week: Optional[int] = None,
+        enable_remind: Optional[bool] = None,
+        advance_min: Optional[int] = None,
+        from_day_of_week: Optional[Any] = None,
+        profile_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """永久修改固定课程时间/地点/老师/周次；支持传 from_week 从指定教学周起拆分生效，保留前期历史周次。"""
+        pid = self.storage.resolve_profile_id(profile_id)
+        config = self.storage.load_config(profile_id=pid)
+        candidates = self._find_courses(target, profile_id=pid)
+        if not candidates:
+            raise ValueError(f"未在课表中找到匹配 '{target}' 的课程")
+
+        if len(candidates) > 1 and from_day_of_week not in (None, "", 0):
+            from_wd = self.parse_weekday(from_day_of_week)
+            filtered = [c for c in candidates if c.day_of_week == from_wd]
+            if filtered:
+                candidates = filtered
+
+        course = candidates[0]
+        new_wd = self.parse_weekday(day_of_week) if day_of_week not in (None, "", 0) else course.day_of_week
+
+        norm_st = _normalize_hhmm(start_time) if str(start_time or "").strip() else ""
+        norm_et = _normalize_hhmm(end_time) if str(end_time or "").strip() else ""
+        has_period_arg = start_period is not None and int(start_period) > 0
+        if has_period_arg:
+            new_sp = int(start_period)
+            if end_period is not None and int(end_period) >= new_sp:
+                new_ep = int(end_period)
+            else:
+                new_ep = new_sp + max(0, course.end_period - course.start_period)
+            # 若只改了节次而未指定具体钟点，清空写死时间以便跟随作息表
+            out_st = norm_st
+            out_et = norm_et
+        elif norm_st:
+            s_min = _time_to_minutes(norm_st) or 8 * 60
+            e_min = _time_to_minutes(norm_et) if norm_et else (s_min + 90)
+            new_sp, new_ep = _match_periods(s_min, e_min, config.period_times)
+            out_st = norm_st
+            out_et = norm_et
+        else:
+            new_sp, new_ep = course.start_period, course.end_period
+            out_st = course.start_time
+            out_et = course.end_time
+
+        new_loc = str(location).strip() if (location is not None and str(location).strip() != "") else course.location
+        new_teacher = str(teacher).strip() if (teacher is not None and str(teacher).strip() != "") else course.teacher
+        new_remind = _coerce_bool(enable_remind, course.remind) if enable_remind is not None else course.remind
+        def_adv = int(self.storage.get_runtime_settings().get("default_course_advance_min", 30))
+        if advance_min is not None:
+            new_adv = min(180, _coerce_int(advance_min, def_adv, minimum=0))
+            new_custom_adv = new_adv != def_adv
+        else:
+            new_adv = course.advance_min
+            new_custom_adv = course.custom_advance
+
+        explicit_weeks = _parse_weeks_expr(weeks, total_weeks=config.total_weeks) if weeks not in (None, "", []) else None
+        fw = int(from_week) if (from_week is not None and int(from_week) >= 1) else None
+        split_created: Optional[Course] = None
+
+        if fw is not None and explicit_weeks is None:
+            before_weeks = [w for w in course.weeks if w < fw]
+            after_weeks = [w for w in course.weeks if w >= fw]
+            if before_weeks and after_weeks:
+                old_payload = course.to_dict()
+                old_payload["weeks"] = before_weeks
+                self.storage.upsert_course(old_payload, profile_id=pid)
+
+                new_payload = {
+                    "id": f"course_{uuid.uuid4().hex[:8]}",
+                    "name": course.name,
+                    "teacher": new_teacher,
+                    "location": new_loc,
+                    "day_of_week": new_wd,
+                    "start_period": new_sp,
+                    "end_period": new_ep,
+                    "start_time": out_st,
+                    "end_time": out_et,
+                    "weeks": after_weeks,
+                    "color": course.color,
+                    "remind": new_remind,
+                    "advance_min": new_adv,
+                    "custom_advance": new_custom_adv,
+                }
+                split_created = self.storage.upsert_course(new_payload, profile_id=pid)
+                st, et = self.get_course_time_range(split_created, config)
+                msg = (
+                    f"已将《{course.name}》从第 {fw} 周起改至 {WEEKDAY_CN.get(new_wd, '')} "
+                    f"第{new_sp}-{new_ep}节 ({st}-{et})，第 {self.describe_weeks_list(before_weeks)} 保持原安排不变。"
+                )
+                return {"course": split_created.to_dict(), "split_created_course": split_created.to_dict(), "message": msg}
+
+        target_weeks = explicit_weeks if explicit_weeks is not None else (
+            [w for w in course.weeks if w >= fw] or course.weeks if fw is not None else course.weeks
+        )
+        upd_payload = course.to_dict()
+        upd_payload.update(
+            {
+                "day_of_week": new_wd,
+                "start_period": new_sp,
+                "end_period": new_ep,
+                "start_time": out_st,
+                "end_time": out_et,
+                "location": new_loc,
+                "teacher": new_teacher,
+                "weeks": target_weeks,
+                "remind": new_remind,
+                "advance_min": new_adv,
+                "custom_advance": new_custom_adv,
+            }
+        )
+        saved = self.storage.upsert_course(upd_payload, profile_id=pid)
+        st, et = self.get_course_time_range(saved, config)
+        loc_txt = f"｜地点：{saved.location}" if saved.location else ""
+        msg = (
+            f"已永久更新固定课程《{saved.name}》：{WEEKDAY_CN.get(saved.day_of_week, '')} "
+            f"第{saved.start_period}-{saved.end_period}节 ({st}-{et})｜周次 {self.describe_weeks_list(saved.weeks)}{loc_txt}。"
+        )
+        return {"course": saved.to_dict(), "split_created_course": None, "message": msg}
 
     # ------------------ 周期任务 / 习惯打卡管理 ------------------
 
@@ -2043,6 +2684,8 @@ class ScheduleManager:
         kind_labels = {
             "schedule": "📌 单次日程",
             "cancel_course": "🚫 停课标记",
+            "makeup_course": "🔄 调入补课",
+            "reschedule_group": "🔄 调课记录",
             "daily_task": "🔁 周期任务",
             "memo": "📝 备忘录",
         }
@@ -2066,10 +2709,16 @@ class ScheduleManager:
         kind = str(entry.get("kind", "")).strip()
         payload = dict(entry.get("payload") or {})
         raw_pid = str(entry.get("profile_id") or "").strip()
-        if kind in ("schedule", "cancel_course"):
+        if kind in ("schedule", "cancel_course", "makeup_course"):
             existing_pids = {p["id"] for p in self.storage.list_profiles()}
             target_pid = raw_pid if raw_pid in existing_pids else self.storage.get_active_profile_id()
             self.storage.upsert_event(payload, profile_id=target_pid)
+        elif kind == "reschedule_group":
+            existing_pids = {p["id"] for p in self.storage.list_profiles()}
+            target_pid = raw_pid if raw_pid in existing_pids else self.storage.get_active_profile_id()
+            for ev_data in payload.get("events", []):
+                if isinstance(ev_data, dict):
+                    self.storage.upsert_event(ev_data, profile_id=target_pid)
         elif kind == "daily_task":
             self.storage.upsert_daily_task(payload)
         elif kind == "memo":
@@ -2304,8 +2953,9 @@ class ScheduleManager:
                 rem = "🔔" if item.get("remind", True) else "🔕"
                 if item["kind"] == "course":
                     p_s, p_e = item["start_period"], item["end_period"]
-                    p_text = f"第{p_s}节" if p_s == p_e else f"第{p_s}-{p_e}节"
-                    line = f"{idx}. {item['start_time']}-{item['end_time']}（{p_text}）{item['title']} {rem}"
+                    p_text = f"第{p_s}节" if p_s == p_e else (f"第{p_s}-{p_e}节" if p_s > 0 else "调课")
+                    rs_prefix = f"[调课·原{item['origin_date'][5:]}] " if item.get("is_rescheduled") and item.get("origin_date") else ("[调课] " if item.get("is_rescheduled") else "")
+                    line = f"{idx}. {rs_prefix}{item['start_time']}-{item['end_time']}（{p_text}）{item['title']} {rem}"
                     if item.get("location"):
                         line += f"｜地点：{item['location']}"
                     if item.get("teacher"):
@@ -2391,6 +3041,9 @@ class ScheduleManager:
         repeat_type: str = "",
         interval_days: Optional[int] = None,
         repeat_weekdays: Any = None,
+        to_date: str = "",
+        reschedule_mode: str = "move",
+        from_week: Optional[int] = None,
     ) -> str:
         """领域工具统一动作分发器（支持常见动词别名与周期自动推导）。"""
         raw_act = str(action or "list_all").strip().lower()
@@ -2403,6 +3056,15 @@ class ScheduleManager:
             "toggle": "toggle_course_remind",
             "toggle_remind": "toggle_course_remind",
             "cancel": "cancel_course",
+            "reschedule": "reschedule_course",
+            "move_course": "reschedule_course",
+            "move_day": "move_day_courses",
+            "reschedule_day": "move_day_courses",
+            "swap_day_courses": "move_day_courses",
+            "cancel_reschedule": "undo_reschedule",
+            "revert_reschedule": "undo_reschedule",
+            "edit_course": "update_course",
+            "modify_course": "update_course",
             "remove_course": "delete_course",
             "switch": "switch_profile",
             "new_profile": "create_profile",
@@ -2555,6 +3217,66 @@ class ScheduleManager:
         if act == "cancel_course":
             _, msg = self.cancel_course(title=target, date_str=date_str or "today", note=note or "临时停课")
             return msg
+
+        if act == "reschedule_course":
+            if not str(to_date or "").strip():
+                raise ValueError("临时调课需要提供目标日期 to_date（如 '下周一' 或 'YYYY-MM-DD'）。")
+            sp = int(start_period) if start_period and int(start_period) > 0 else None
+            ep = int(end_period) if end_period and int(end_period) > 0 else None
+            res = self.reschedule_course(
+                target=target,
+                from_date=date_str or "today",
+                to_date=to_date,
+                start_period=sp,
+                end_period=ep,
+                start_time=start_time,
+                end_time=end_time,
+                location=location,
+                note=note,
+                profile_id=self.storage.resolve_profile_id(profile_name) if profile_name else None,
+            )
+            return res["message"]
+
+        if act == "move_day_courses":
+            if not str(to_date or "").strip():
+                raise ValueError("整天调课需要提供目标日期 to_date（如 '下周一' 或 'YYYY-MM-DD'）。")
+            res = self.move_day_courses(
+                from_date=date_str or "today",
+                to_date=to_date,
+                mode=reschedule_mode or "move",
+                note=note,
+                profile_id=self.storage.resolve_profile_id(profile_name) if profile_name else None,
+            )
+            return res["message"]
+
+        if act == "undo_reschedule":
+            res = self.undo_reschedule(
+                target_id=target,
+                date_str=date_str if (date_str and date_str != "today") else "",
+                profile_id=self.storage.resolve_profile_id(profile_name) if profile_name else None,
+            )
+            return res["message"]
+
+        if act == "update_course":
+            sp = int(start_period) if start_period and int(start_period) > 0 else None
+            ep = int(end_period) if end_period and int(end_period) > 0 else None
+            fw = int(from_week) if (from_week is not None and int(from_week) >= 1) else None
+            res = self.update_course(
+                target=target,
+                day_of_week=day_of_week or None,
+                start_period=sp,
+                end_period=ep,
+                start_time=start_time,
+                end_time=end_time,
+                location=location if str(location or "").strip() else None,
+                teacher=teacher if str(teacher or "").strip() else None,
+                weeks=weeks or None,
+                from_week=fw,
+                enable_remind=enable_remind,
+                advance_min=advance_min,
+                profile_id=self.storage.resolve_profile_id(profile_name) if profile_name else None,
+            )
+            return res["message"]
 
         if act == "add_memo":
             memo = self.add_memo(content=target or note)
@@ -2725,7 +3447,8 @@ class ScheduleManager:
 
         raise ValueError(
             f"不支持的操作 action='{action}'。可用值：list_all, query_day, toggle_course_remind, "
-            "add_course, delete_course, add_schedule, update_schedule, complete_schedule, delete_schedule, cancel_course, "
+            "add_course, update_course, delete_course, reschedule_course, move_day_courses, undo_reschedule, "
+            "add_schedule, update_schedule, complete_schedule, delete_schedule, cancel_course, "
             "add_memo, complete_memo, delete_memo, add_daily_task, complete_daily_task, update_daily_task, "
             "delete_daily_task, update_quiet_hours, update_settings, switch_profile, create_profile。"
         )

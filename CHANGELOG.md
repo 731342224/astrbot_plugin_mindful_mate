@@ -4,6 +4,23 @@
 
 ---
 
+## [v2.12.0] - 2026-12-07
+### 🔄 智能调课系统：「一键调课 + 一句话调课」全链路落地
+- **原生联动调课模型 (`makeup_course` + `reschedule_group_id`)**（[storage.py](storage.py)、[schedule_manager.py](schedule_manager.py)）：
+  - `ScheduleEvent` 新增 `reschedule_group_id` / `origin_date` / `target_date` / `start_period` / `end_period` / `teacher` / `color` 字段，完全向后兼容旧数据；
+  - 调入课程在「☀️ 今日」、轨道 A 30 秒闹钟、上课忙碌暂停及课后鲜活事件中均按正式课程处理，并支持「仅今日」开关与提前分钟覆盖；
+  - 删除或撤销联动组中的任意一端时自动连带清理整组记录并聚合暂存回收站（`kind="reschedule_group"`），支持在回收站整组一键恢复。
+- **三大调课能力 + 对话工具直接触发**（[schedule_manager.py](schedule_manager.py)、[main.py](main.py)）：
+  - `reschedule_course`（单节临时调课）：如 *“把这周五的高数临时调到下周一第 1-2 节”*；
+  - `move_day_courses`（整天调课 / 调休）：支持 `move`（仅搬运）、`replace`（覆盖目标日原课）、`swap`（两天互换）与 `dry_run` 预览；
+  - `update_course`（永久改课）：支持对话直接修改上课星期/节次/教室/周次，传入 `from_week` 时自动拆分周次保留前半学期历史记录；
+  - `undo_reschedule`（一键撤销）：支持按组 ID、任意一端事件 ID 或课程名称撤回。
+- **侧边栏「📅 课表」可视化调课与周网格联动**（[index.html](views/schedule-manager/index.html)、[app.js](views/schedule-manager/app.js)、[style.css](views/schedule-manager/style.css)）：
+  - 点击周课表任意课程卡弹窗即可点 **「🔄 临时调课」**（自动预填该周实际日期与原节次）；「⋯ 课表工具 ▾」新增 **「📆 整天调课 / 节假日调休」**（支持受影响课程实时预览）；
+  - 周课表网格直接叠加显示 `↪️ 已调至 MM/DD` 虚线卡与 `🔄 由 MM/DD 调入` 补课卡，卡片右下角自带 **「↩️ 撤销」** 按钮；日程列表筛选「停课 / 调课」同步归类展示。
+
+---
+
 ## [v2.11.1] - 2026-12-06
 ### 🧠 通用/推理语言模型结构化意愿分与防截断升级
 - **解决推理模型输出截断导致必判暂不打扰的问题**（[proactive_engine.py](proactive_engine.py)）：

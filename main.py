@@ -32,7 +32,7 @@ BANNER_PREFIX = "[实时状态看板 |"
     PLUGIN_NAME,
     "夜玄",
     "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生决策模型主动陪伴管家",
-    "2.11.1",
+    "2.12.0",
     "https://github.com/731342224/astrbot_plugin_mindful_mate",
 )
 class SchedulePlugin(Star):
@@ -53,7 +53,7 @@ class SchedulePlugin(Star):
 
         self._register_web_apis()
         logger.info(
-            f"[{PLUGIN_NAME}] v2.11.1 已初始化 | 数据目录: {self.storage.data_dir} | "
+            f"[{PLUGIN_NAME}] v2.12.0 已初始化 | 数据目录: {self.storage.data_dir} | "
             f"主动引擎: {'启用' if self.proactive_engine else '关闭'}"
         )
 
@@ -387,12 +387,15 @@ class SchedulePlugin(Star):
         action: str = "toggle_remind",
         course_name: str = "",
         date_str: str = "today",
+        to_date: str = "",
+        reschedule_mode: str = "move",
         day_of_week: str = "",
         start_time: str = "",
         end_time: str = "",
         start_period: int = 0,
         end_period: int = 0,
         weeks: str = "",
+        from_week: Optional[int] = None,
         location: str = "",
         teacher: str = "",
         enable_remind: Optional[bool] = None,
@@ -400,24 +403,27 @@ class SchedulePlugin(Star):
         today_only: bool = False,
         note: str = "",
     ) -> str:
-        """管理固定课表：开关某节课闹钟、临时停课、增删固定课程或切换课表档案（如“今天高数先别提醒”、“下周二英语停课”、“周五第3-4节加一门物理”）。
+        """管理固定课表与调课：临时调课、整天调休、永久改课、开关闹钟、临时停课、增删固定课程或切换课表档案。
 
         Args:
-            action(string): 操作："toggle_remind"（开关某门课提醒/改提前分钟）、"cancel_course"（标记某天停课）、"add_course"（新增固定课）、"delete_course"（删固定课）、"switch_profile"（切换课表）、"create_profile"（新建课表）。
-            course_name(string): 课程名称、简称或课表档案名。
-            date_str(string): 日期（仅停课或 today_only=true 临时调整当天时使用，如 "today"、"tomorrow"、"YYYY-MM-DD"）。
-            day_of_week(string): 星期几（如 "1"~"7" 或 "周一"~"周日"，仅 add_course 必填）。
+            action(string): 操作："reschedule_course"（单节临时调课，把 date_str 的课调到 to_date）、"move_day_courses"（整天调课/调休，把 date_str 全天课程搬到 to_date）、"undo_reschedule"（撤销调课）、"update_course"（永久改课，可配 from_week 从第几周起生效）、"toggle_remind"（开关某门课提醒/改提前分钟）、"cancel_course"（标记某天停课）、"add_course"（新增固定课）、"delete_course"（删固定课）、"switch_profile"（切换课表）、"create_profile"（新建课表）。
+            course_name(string): 课程名称、简称、课表档案名或调课组 ID（move_day_courses 时可留空）。
+            date_str(string): 日期；在 reschedule_course / move_day_courses 中表示原日期（如 "周五"、"本周五"、"today"、"YYYY-MM-DD"）。
+            to_date(string): 调课目标日期（仅 reschedule_course / move_day_courses 必填，如 "下周一"、"YYYY-MM-DD"）。
+            reschedule_mode(string): 整天调课模式（仅 move_day_courses 可选）："move"（仅搬运，默认）、"replace"（搬运并停掉目标日原课）、"swap"（两天课程互换）。
+            day_of_week(string): 星期几（如 "1"~"7" 或 "周一"~"周日"，add_course 必填，update_course 可选）。
             start_time(string): 上课时间 "HH:MM"（可选，若提供 start_period 可不填）。
             end_time(string): 下课时间 "HH:MM"（可选）。
-            start_period(number): 起始节次，如 1（add_course 可选）。
-            end_period(number): 结束节次，如 2（add_course 可选）。
-            weeks(string): 上课周次，如 "1-16"、"1-15单"（add_course 可选）。
+            start_period(number): 起始节次，如 1（可选；reschedule_course 若与原节次不同则传入）。
+            end_period(number): 结束节次，如 2（可选）。
+            weeks(string): 上课周次，如 "1-16"、"1-15单"（add_course / update_course 可选）。
+            from_week(number): 从第几教学周起永久改课生效（仅 update_course 可选，如 10 表示第 10 周起改时间，前面周次保留不变）。
             location(string): 上课教室（可选）。
             teacher(string): 任课教师（可选）。
             enable_remind(boolean): 是否开启课前闹钟（true/false）。
             advance_min(number): 课前提前提醒分钟数，如 15、30。
             today_only(boolean): 说“今天这节课先别提醒，下周照常”时传 true；永久关闭传 false。
-            note(string): 停课原因等备注（可选）。
+            note(string): 停课或调课原因等备注（可选）。
         """
         raw = str(action or "toggle_remind").strip().lower()
         act_map = {
@@ -426,6 +432,20 @@ class SchedulePlugin(Star):
             "toggle_course_remind": "toggle_course_remind",
             "cancel": "cancel_course",
             "cancel_course": "cancel_course",
+            "reschedule": "reschedule_course",
+            "reschedule_course": "reschedule_course",
+            "move_course": "reschedule_course",
+            "move_day": "move_day_courses",
+            "move_day_courses": "move_day_courses",
+            "reschedule_day": "move_day_courses",
+            "swap_day_courses": "move_day_courses",
+            "undo_reschedule": "undo_reschedule",
+            "cancel_reschedule": "undo_reschedule",
+            "revert_reschedule": "undo_reschedule",
+            "update": "update_course",
+            "edit": "update_course",
+            "update_course": "update_course",
+            "edit_course": "update_course",
             "add": "add_course",
             "add_course": "add_course",
             "delete": "delete_course",
@@ -442,12 +462,15 @@ class SchedulePlugin(Star):
             action=mapped,
             target=course_name,
             date_str=date_str,
+            to_date=to_date,
+            reschedule_mode=reschedule_mode,
             day_of_week=day_of_week,
             start_time=start_time,
             end_time=end_time,
             start_period=start_period,
             end_period=end_period,
             weeks=weeks,
+            from_week=from_week,
             location=location,
             teacher=teacher,
             note=note,
@@ -624,6 +647,7 @@ class SchedulePlugin(Star):
             (f"/{PLUGIN_NAME}/course/save", self.api_course_save, ["POST"], "新增或编辑固定课程"),
             (f"/{PLUGIN_NAME}/course/toggle", self.api_course_toggle, ["POST"], "切换单门课程提醒开关与提前分钟数"),
             (f"/{PLUGIN_NAME}/course/delete", self.api_course_delete, ["POST"], "删除固定课程"),
+            (f"/{PLUGIN_NAME}/course/reschedule", self.api_course_reschedule, ["POST"], "单节临时调课、整天调休与一键撤销"),
             (f"/{PLUGIN_NAME}/events", self.api_events_list, ["GET"], "获取所有单次日程与停课记录"),
             (f"/{PLUGIN_NAME}/events/save", self.api_events_save, ["POST"], "新增、编辑或删除单次日程与停课"),
             (f"/{PLUGIN_NAME}/schedule/toggle", self.api_schedule_toggle, ["POST"], "切换单次日程提醒开关、提前分钟数或完成状态"),
@@ -1549,6 +1573,65 @@ class SchedulePlugin(Star):
                     "advance_sync": self._build_advance_sync_stats(),
                 }
             )
+        except Exception as e:
+            return error_response(str(e), status=400)
+
+    async def api_course_reschedule(self):
+        try:
+            body = await self._parse_request_json()
+            action = str(body.get("action") or "single").strip().lower()
+            view_date = str(body.get("view_date") or "").strip()
+
+            def _run_sync():
+                if action == "single":
+                    sp = int(body["start_period"]) if body.get("start_period") not in (None, "", 0) else None
+                    ep = int(body["end_period"]) if body.get("end_period") not in (None, "", 0) else None
+                    res = self.manager.reschedule_course(
+                        target=str(body.get("course_id") or body.get("target") or body.get("course_name") or "").strip(),
+                        from_date=str(body.get("from_date") or "today").strip(),
+                        to_date=str(body.get("to_date") or "").strip(),
+                        start_period=sp,
+                        end_period=ep,
+                        start_time=str(body.get("start_time") or "").strip(),
+                        end_time=str(body.get("end_time") or "").strip(),
+                        location=str(body.get("location") or "").strip(),
+                        note=str(body.get("note") or "").strip(),
+                    )
+                elif action == "day":
+                    dry_run = bool(body.get("dry_run", False))
+                    res = self.manager.move_day_courses(
+                        from_date=str(body.get("from_date") or "").strip(),
+                        to_date=str(body.get("to_date") or "").strip(),
+                        mode=str(body.get("mode") or "move").strip(),
+                        note=str(body.get("note") or "").strip(),
+                        dry_run=dry_run,
+                    )
+                    if dry_run:
+                        return {"status": "ok", "dry_run": True, "preview": res, "message": res.get("summary", "")}
+                elif action == "undo":
+                    res = self.manager.undo_reschedule(
+                        target_id=str(body.get("group_id") or body.get("id") or body.get("target") or "").strip(),
+                        move_to_trash=bool(body.get("move_to_trash", True)),
+                    )
+                else:
+                    raise ValueError(f"不支持的调课操作 action='{action}'（可选：single / day / undo）")
+
+                payload: Dict[str, Any] = {
+                    "status": "ok",
+                    "message": res.get("message", "操作成功"),
+                    "result": res,
+                    "events": self._serialize_events(),
+                    "courses": self._serialize_courses(),
+                    "trash": self.manager.list_trash(),
+                    "today_overview": self.manager.get_today_overview(),
+                    "advance_sync": self._build_advance_sync_stats(),
+                }
+                if view_date and view_date != "today":
+                    payload["day_overview"] = self.manager.get_day_overview(date_str=view_date)
+                return payload
+
+            resp_data = await asyncio.to_thread(_run_sync)
+            return json_response(resp_data)
         except Exception as e:
             return error_response(str(e), status=400)
 
