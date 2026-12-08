@@ -4,6 +4,17 @@
 
 ---
 
+## [v2.13.2] - 2026-12-08
+### 🔧 修复提供商扫描误入非对话源及核心 `was not found` 警告
+- **过滤非对话/非决策模型提供商**（[proactive_engine.py](proactive_engine.py)）：
+  - 不再调用 `get_all_embedding_providers()`，并在运行时扫描与 `cmd_config.json` 扫描中统一过滤 `embedding`、`speech_to_text`、`text_to_speech`、`stt`、`tts` 等非对话源，避免 `openai_embedding`、`mimo_stt`、`fishaudio_tts` 混入设置页「模型来源」下拉框；
+- **消除 `get_provider_by_id()` 冗余回退与冷启动抢跑警告**（[proactive_engine.py](proactive_engine.py)）：
+  - `_collect_runtime_providers()` 支持自动从 `cmd_config` / `provider_sources` 补齐运行时提供商缺失的 `api_base`/`api_key`/`model`（适配 AstrBot v4.30+ 基于 `provider_sources` 的模型配置）；
+  - 移除 `resolve_jev_endpoint()` 中容易触发 AstrBot 核心 `Provider ... was not found` 警告的 `context.get_provider_by_id()` 兜底调用，改为直接从 `cmd_config` 配置源精准匹配；
+  - 主动提醒巡检循环 `_loop()` 新增 `STARTUP_DELAY_SECONDS = 8` 冷启动缓冲，等待核心 Provider 初始化就绪后再开始首次巡检。
+
+---
+
 ## [v2.13.1] - 2026-12-08
 ### 🛡️ 修复官方 Agent 工作流主动唤醒重复发送两次消息的问题
 - **双保险防重发机制**（[proactive_engine.py](proactive_engine.py)、[main.py](main.py)）：

@@ -347,6 +347,25 @@ def _looks_like_decision_model(*parts: str) -> bool:
     return any(kw in joined for kw in DECISION_MODEL_KEYWORDS)
 
 
+_NON_CHAT_PROVIDER_TYPE_TOKENS = (
+    "embedding",
+    "speech_to_text",
+    "text_to_speech",
+    "stt",
+    "tts",
+    "asr",
+    "whisper",
+    "image_generation",
+)
+
+
+def _is_non_chat_provider_type(ptype: str) -> bool:
+    low = str(ptype or "").strip().lower()
+    if not low:
+        return False
+    return any(tok in low for tok in _NON_CHAT_PROVIDER_TYPE_TOKENS)
+
+
 def _extract_provider_details(provider: Any) -> Dict[str, str]:
     if provider is None:
         return {}
@@ -670,10 +689,12 @@ def _scan_astrbot_cmd_config_providers(data_dir: Path, context: Any = None) -> L
             model_cfg = prov.get("model_config") if isinstance(prov.get("model_config"), dict) else {}
             model = str(prov.get("model") or model_cfg.get("model") or "").strip()
             ptype = str(prov.get("provider_type") or prov.get("type") or src_info.get("type") or "").strip().lower()
+            is_dm = ptype in ("rerank", "judge", "decision") or _looks_like_decision_model(pid, model, api_base, ptype)
+            if _is_non_chat_provider_type(ptype) and not is_dm:
+                continue
             if not (api_base and api_key):
                 continue
             seen_pids.add(pid)
-            is_dm = ptype in ("rerank", "judge", "decision") or _looks_like_decision_model(pid, model, api_base, ptype)
             results.append(
                 {
                     "provider_id": pid,
@@ -693,6 +714,7 @@ def _scan_astrbot_cmd_config_providers(data_dir: Path, context: Any = None) -> L
 class ProactiveEngine:
     """主动提醒与原生决策模型引擎。"""
 
+    STARTUP_DELAY_SECONDS = 8
     CHECK_INTERVAL_SECONDS = 30
     HARD_ALARM_WINDOW_SECONDS = 300
     _active_agent_turn_umos: Dict[str, int] = {}
@@ -786,13 +808,23 @@ class ProactiveEngine:
         return "openai_chat"
 
     def _collect_runtime_providers(self) -> List[Dict[str, Any]]:
-        """收集 AstrBot 运行时暴露的全部提供商（包含 chat / rerank / embedding）。"""
+        """收集 AstrBot 运行时暴露的可用提供商（包含 chat / rerank，自动过滤 embedding/STT/TTS 并从 cmd_config 补齐凭证）。"""
         collected: List[Dict[str, Any]] = []
         seen_ids: Set[str] = set()
+        cmd_by_pid: Optional[Dict[str, Dict[str, Any]]] = None
+
+        def _get_cmd_map() -> Dict[str, Dict[str, Any]]:
+            nonlocal cmd_by_pid
+            if cmd_by_pid is None:
+                cmd_by_pid = {
+                    item["provider_id"]: item
+                    for item in _scan_astrbot_cmd_config_providers(self.storage.data_dir, self.context)
+                }
+            return cmd_by_pid
+
         method_hints = (
             ("get_all_providers", "chat_completion"),
             ("get_all_rerank_providers", "rerank"),
-            ("get_all_embedding_providers", "embedding"),
         )
         for method_name, default_ptype in method_hints:
             fn = getattr(self.context, method_name, None)
@@ -809,16 +841,29 @@ class ProactiveEngine:
                     continue
                 seen_ids.add(pid)
                 ptype = info.get("provider_type") or default_ptype
+                api_base = info.get("api_base", "")
+                api_key = info.get("api_key", "")
+                model = info.get("model", "")
+                if not (api_base and api_key and model):
+                    cmd_entry = _get_cmd_map().get(pid)
+                    if cmd_entry:
+                        api_base = api_base or cmd_entry.get("api_base", "")
+                        api_key = api_key or cmd_entry.get("api_key", "")
+                        model = model or cmd_entry.get("model", "")
+                        if ptype in ("", default_ptype) and cmd_entry.get("provider_type"):
+                            ptype = cmd_entry["provider_type"]
                 is_dm = ptype in ("rerank", "judge", "decision") or _looks_like_decision_model(
-                    pid, info.get("model", ""), info.get("api_base", ""), ptype
+                    pid, model, api_base, ptype
                 )
+                if _is_non_chat_provider_type(ptype) and not is_dm:
+                    continue
                 collected.append(
                     {
                         "id": pid,
                         "provider_id": pid,
-                        "api_base": info.get("api_base", ""),
-                        "api_key": info.get("api_key", ""),
-                        "model": info.get("model", ""),
+                        "api_base": api_base,
+                        "api_key": api_key,
+                        "model": model,
                         "provider_type": ptype,
                         "is_decision_model": is_dm,
                         "provider_obj": p,
@@ -1030,29 +1075,25 @@ class ProactiveEngine:
                             "model": m,
                             "provider_obj": item.get("provider_obj"),
                         }
-                if hasattr(self.context, "get_provider_by_id"):
-                    try:
-                        prov = self.context.get_provider_by_id(selected_pid)
-                        info = _extract_provider_details(prov)
-                        if info.get("api_base") and info.get("api_key"):
-                            m = manual_model or info.get("model") or selected_pid
-                            is_dm = info.get("provider_type") in ("rerank", "judge", "decision") or _looks_like_decision_model(
-                                selected_pid, m, info.get("api_base", ""), info.get("provider_type", "")
-                            )
-                            proto = self._decide_protocol(info["api_base"], m, cfg_proto, is_decision_model=is_dm)
-                            return {
-                                "configured": True,
-                                "mode": "http",
-                                "source": f"provider:{selected_pid}",
-                                "source_label": f"已选提供商 {selected_pid} ({m} · {proto})",
-                                "protocol": proto,
-                                "api_base": info["api_base"],
-                                "api_key": info["api_key"],
-                                "model": m,
-                                "provider_obj": prov,
-                            }
-                    except Exception:
-                        pass
+                for cmd_item in _scan_astrbot_cmd_config_providers(self.storage.data_dir, self.context):
+                    if cmd_item["provider_id"] == selected_pid and cmd_item.get("api_base") and cmd_item.get("api_key"):
+                        m = manual_model or cmd_item.get("model") or selected_pid
+                        proto = self._decide_protocol(
+                            cmd_item["api_base"],
+                            m,
+                            cfg_proto,
+                            is_decision_model=bool(cmd_item.get("is_decision_model")),
+                        )
+                        return {
+                            "configured": True,
+                            "mode": "http",
+                            "source": f"provider:{selected_pid}",
+                            "source_label": f"已选提供商 {selected_pid} ({m} · {proto})",
+                            "protocol": proto,
+                            "api_base": cmd_item["api_base"],
+                            "api_key": cmd_item["api_key"],
+                            "model": m,
+                        }
 
         # 2. 自动模式：优先本插件已填写完整的独立直配接口
         manual_res = _make_manual_result()
@@ -1207,6 +1248,11 @@ class ProactiveEngine:
         return self._http_session
 
     async def _loop(self) -> None:
+        if self.STARTUP_DELAY_SECONDS > 0:
+            try:
+                await asyncio.sleep(self.STARTUP_DELAY_SECONDS)
+            except asyncio.CancelledError:
+                return
         while self._running:
             try:
                 await self.run_once()
