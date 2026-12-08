@@ -1,4 +1,4 @@
-"""AstrBot 薄胶水入口：负责生命周期调度、私聊追踪锁定、5 领域精简 @llm_tool、全模型安全的无感看板与统一侧边栏 API。"""
+"""AstrBot 薄胶水入口：负责生命周期调度、私聊追踪锁定、4 领域全扁平 @llm_tool、全模型安全的无感看板与统一侧边栏 API。"""
 
 import asyncio
 import copy
@@ -38,7 +38,7 @@ BANNER_PREFIX = "[实时状态看板 |"
     PLUGIN_NAME,
     "夜玄",
     "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生决策模型主动陪伴管家",
-    "2.13.2",
+    "2.14.1",
     "https://github.com/731342224/astrbot_plugin_mindful_mate",
 )
 class SchedulePlugin(Star):
@@ -59,7 +59,7 @@ class SchedulePlugin(Star):
 
         self._register_web_apis()
         logger.info(
-            f"[{PLUGIN_NAME}] v2.13.2 已初始化 | 数据目录: {self.storage.data_dir} | "
+            f"[{PLUGIN_NAME}] v2.14.1 已初始化 | 数据目录: {self.storage.data_dir} | "
             f"主动引擎: {'启用' if self.proactive_engine else '关闭'}"
         )
 
@@ -230,7 +230,7 @@ class SchedulePlugin(Star):
             yield event.plain_result(f"记录备忘失败：{e}")
 
     # =========================================================================
-    # 3. 单一聚合 @llm_tool（支持主动顺手记录课程、日程与备忘）
+    # 3. 4 领域全扁平精简 @llm_tool（零 JSON 手拼，低 Token 占用）
     # =========================================================================
 
     async def _run_llm_action(self, tool_label: str, **kwargs: Any) -> str:
@@ -246,13 +246,11 @@ class SchedulePlugin(Star):
         self,
         event: AstrMessageEvent,
         date_str: str = "today",
-        profile_name: str = "",
     ) -> str:
-        """只读查询课表、单次日程、周期任务或备忘（如“我明天有什么课”、“查看本周安排”、“有哪些备忘”）。
+        """查询课表/日程/周期/备忘。
 
         Args:
-            date_str(string): 查询范围："today"、"tomorrow"、"day_after_tomorrow"、"this_week"、"next_week"、"daily"（周期任务）、"memos"（备忘）、"all"（完整总表）或 "YYYY-MM-DD"。
-            profile_name(string): 可选指定课表档案名，留空查当前课表。
+            date_str(string): today|tomorrow|day_after_tomorrow|this_week|next_week|daily|memos|all|YYYY-MM-DD。
         """
         clean_date = str(date_str or "today").strip()
         action = "list_all" if clean_date.lower() in ("all", "list_all") else "query_day"
@@ -260,7 +258,7 @@ class SchedulePlugin(Star):
             "query_schedule",
             action=action,
             date_str=clean_date or "today",
-            profile_name=profile_name,
+            profile_name="",
         )
 
     @llm_tool(name="manage_event_or_memo")
@@ -276,21 +274,19 @@ class SchedulePlugin(Star):
         note: str = "",
         enable_remind: Optional[bool] = None,
         advance_min: Optional[int] = None,
-        today_only: bool = False,
     ) -> str:
-        """管理单次定时日程（如“明天两点开会”、“周五去拔牙”）与无钟点随手备忘（如“记得买牛奶”）。用户隐含提及行程时应主动调用。
+        """管理单次日程与无钟点备忘。
 
         Args:
-            action(string): 操作："add_schedule"（记单次日程）、"update_schedule"（修改日程/时间/开关提醒）、"complete_schedule"（标记日程已完成）、"delete_schedule"（删日程）、"add_memo"（记无钟点备忘）、"complete_memo"（完成备忘）、"delete_memo"（删备忘）。
-            title(string): 日程标题或备忘内容（删除/修改/完成时填关键词即可）。
-            date_str(string): 日期，如 "today"、"tomorrow"、"day_after_tomorrow"、"YYYY-MM-DD"。
-            start_time(string): 开始时间 "HH:MM"，如 "14:30"（全天事件可留空）。
-            end_time(string): 结束时间 "HH:MM"（可选）。
-            location(string): 地点（可选）。
-            note(string): 备注、感受或细节，如 "带身份证"、"有点紧张"（可选）。
-            enable_remind(boolean): 是否响闹钟（默认 true；仅需知晓而不响铃时传 false）。
-            advance_min(number): 提前提醒分钟数，如 15、30、60（可选）。
-            today_only(boolean): 仅临时调整今天的某条日程提醒时传 true，否则 false。
+            action(string): add_schedule|update_schedule|complete_schedule|delete_schedule|add_memo|complete_memo|delete_memo
+            title(string): 标题/关键词
+            date_str(string): today|tomorrow|YYYY-MM-DD|星期
+            start_time(string): 开始HH:MM(全天留空)
+            end_time(string): 结束HH:MM
+            location(string): 地点
+            note(string): 备注
+            enable_remind(boolean): 闹钟开关,默认true
+            advance_min(number): 提前分钟
         """
         raw = str(action or "add_schedule").strip().lower()
         act_map = {
@@ -317,7 +313,7 @@ class SchedulePlugin(Star):
             note=note,
             enable_remind=enable_remind,
             advance_min=advance_min,
-            today_only=today_only,
+            today_only=False,
         )
 
     @llm_tool(name="manage_daily_task")
@@ -333,23 +329,21 @@ class SchedulePlugin(Star):
         interval_days: Optional[int] = None,
         repeat_weekdays: str = "",
         description: str = "",
-        checklist: str = "",
         today_only: bool = False,
     ) -> str:
-        """管理重复周期任务与每日习惯打卡（如“每天21点吃维生素”、“每周一三五健身”、“隔天敷面膜”、“我今天背完单词了”）。
+        """管理周期任务与每日打卡。
 
         Args:
-            action(string): 操作："add"（新建周期任务）、"complete"（今日打卡/完成任务）、"update"（修改时间/周期/要求/开关）、"delete"（删除周期任务）。
-            title(string): 任务名称或关键词（如 "吃维生素"、"背单词"）。
-            time_str(string): 固定时间 "HH:MM"，如 "21:00"（不填则为全天弹性任务）。
-            enable_remind(boolean): 是否准点必达提醒（true=到点必提醒；false=弹性关心）。
-            advance_min(number): 提前提醒分钟数（默认 15，可选）。
-            repeat_type(string): 周期模式："daily"（每天）、"interval"（隔N天）、"weekdays"（指定星期）。
-            interval_days(number): 隔几天一次（如 2 表示每 2 天一次）。
-            repeat_weekdays(string): 指定星期执行（如 "1,3,5" 或 "周一,周三,周五"）。
-            description(string): 详细要求或验收标准（可选）。
-            checklist(string): 子步骤清单，分号或换行分隔（如 "热身10分钟; 拉伸"）。
-            today_only(boolean): 仅今天临时取消或修改某任务提醒而不改长期模板时传 true。
+            action(string): add|complete|update|delete
+            title(string): 任务名
+            time_str(string): HH:MM(空为弹性)
+            enable_remind(boolean): true准点/false弹性
+            advance_min(number): 提前分钟,默认15
+            repeat_type(string): daily|interval|weekdays
+            interval_days(number): 隔N天
+            repeat_weekdays(string): 如1,3,5
+            description(string): 要求
+            today_only(boolean): 仅今日
         """
         raw = str(action or "add").strip().lower()
         act_map = {
@@ -382,7 +376,7 @@ class SchedulePlugin(Star):
             interval_days=interval_days,
             repeat_weekdays=repeat_weekdays,
             description=description,
-            checklist=checklist,
+            checklist="",
             today_only=today_only,
         )
 
@@ -400,36 +394,30 @@ class SchedulePlugin(Star):
         end_time: str = "",
         start_period: int = 0,
         end_period: int = 0,
-        weeks: str = "",
-        from_week: Optional[int] = None,
         location: str = "",
-        teacher: str = "",
         enable_remind: Optional[bool] = None,
         advance_min: Optional[int] = None,
         today_only: bool = False,
         note: str = "",
     ) -> str:
-        """管理固定课表与调课：临时调课、整天调休、永久改课、开关闹钟、临时停课、增删固定课程或切换课表档案。
+        """管理课表:调课/提前下课/停课/闹钟/改课。
 
         Args:
-            action(string): 操作："reschedule_course"（单节临时调课，把 date_str 的课调到 to_date）、"move_day_courses"（整天调课/调休，把 date_str 全天课程搬到 to_date）、"undo_reschedule"（撤销调课）、"update_course"（永久改课，可配 from_week 从第几周起生效）、"toggle_remind"（开关某门课提醒/改提前分钟）、"cancel_course"（标记某天停课）、"add_course"（新增固定课）、"delete_course"（删固定课）、"switch_profile"（切换课表）、"create_profile"（新建课表）。
-            course_name(string): 课程名称、简称、课表档案名或调课组 ID（move_day_courses 时可留空）。
-            date_str(string): 日期；在 reschedule_course / move_day_courses 中表示原日期（如 "周五"、"本周五"、"today"、"YYYY-MM-DD"）。
-            to_date(string): 调课目标日期（仅 reschedule_course / move_day_courses 必填，如 "下周一"、"YYYY-MM-DD"）。
-            reschedule_mode(string): 整天调课模式（仅 move_day_courses 可选）："move"（仅搬运，默认）、"replace"（搬运并停掉目标日原课）、"swap"（两天课程互换）。
-            day_of_week(string): 星期几（如 "1"~"7" 或 "周一"~"周日"，add_course 必填，update_course 可选）。
-            start_time(string): 上课时间 "HH:MM"（可选，若提供 start_period 可不填）。
-            end_time(string): 下课时间 "HH:MM"（可选）。
-            start_period(number): 起始节次，如 1（可选；reschedule_course 若与原节次不同则传入）。
-            end_period(number): 结束节次，如 2（可选）。
-            weeks(string): 上课周次，如 "1-16"、"1-15单"（add_course / update_course 可选）。
-            from_week(number): 从第几教学周起永久改课生效（仅 update_course 可选，如 10 表示第 10 周起改时间，前面周次保留不变）。
-            location(string): 上课教室（可选）。
-            teacher(string): 任课教师（可选）。
-            enable_remind(boolean): 是否开启课前闹钟（true/false）。
-            advance_min(number): 课前提前提醒分钟数，如 15、30。
-            today_only(boolean): 说“今天这节课先别提醒，下周照常”时传 true；永久关闭传 false。
-            note(string): 停课或调课原因等备注（可选）。
+            action(string): reschedule_course(单节)|move_day_courses(整天)|undo_reschedule|end_course_early(提前下课)|undo_end_course_early|cancel_course(停课)|toggle_remind|update_course|add_course|delete_course
+            course_name(string): 课名/调课组ID
+            date_str(string): 日期/原日期(today|周五|YYYY-MM-DD)
+            to_date(string): 目标日(下周一|YYYY-MM-DD)
+            reschedule_mode(string): move|replace|swap
+            day_of_week(string): 星期1~7
+            start_time(string): 上课HH:MM
+            end_time(string): 下课HH:MM
+            start_period(number): 起始节
+            end_period(number): 结束节
+            location(string): 教室
+            enable_remind(boolean): 闹钟
+            advance_min(number): 提前分
+            today_only(boolean): 仅今日
+            note(string): 备注
         """
         raw = str(action or "toggle_remind").strip().lower()
         act_map = {
@@ -438,6 +426,13 @@ class SchedulePlugin(Star):
             "toggle_course_remind": "toggle_course_remind",
             "cancel": "cancel_course",
             "cancel_course": "cancel_course",
+            "end_early": "end_course_early",
+            "early_end": "end_course_early",
+            "finish_early": "end_course_early",
+            "end_course_early": "end_course_early",
+            "undo_end_early": "undo_end_course_early",
+            "undo_early_end": "undo_end_course_early",
+            "undo_end_course_early": "undo_end_course_early",
             "reschedule": "reschedule_course",
             "reschedule_course": "reschedule_course",
             "move_course": "reschedule_course",
@@ -475,77 +470,15 @@ class SchedulePlugin(Star):
             end_time=end_time,
             start_period=start_period,
             end_period=end_period,
-            weeks=weeks,
-            from_week=from_week,
+            weeks="",
+            from_week=None,
             location=location,
-            teacher=teacher,
+            teacher="",
             note=note,
             enable_remind=enable_remind,
             advance_min=advance_min,
             today_only=today_only,
         )
-
-    @llm_tool(name="manage_reminder_settings")
-    async def manage_reminder_settings(
-        self,
-        event: AstrMessageEvent,
-        action: str = "get",
-        quiet_hours: Optional[str] = None,
-        pause_jev_during_busy: Optional[bool] = None,
-        mute_hard_reminders_in_quiet: Optional[bool] = None,
-        enable_proactive_reminder: Optional[bool] = None,
-        enable_jev_sentinel: Optional[bool] = None,
-        enable_course_reminders: Optional[bool] = None,
-        enable_schedule_reminders: Optional[bool] = None,
-        enable_daily_task_reminders: Optional[bool] = None,
-        default_course_advance_min: Optional[int] = None,
-        default_schedule_advance_min: Optional[int] = None,
-        chat_cooldown_hours: Optional[float] = None,
-        max_daily_proactive: Optional[int] = None,
-    ) -> str:
-        """查看或修改插件提醒与免打扰设置（如“设置凌晨到八点免打扰”、“上课期间别主动找我”、“关闭全部课程闹钟”、“课程默认提前20分钟提醒”）。无需手写 JSON。
-
-        Args:
-            action(string): "get"（查看当前全部设置）或 "update"（修改传入的设置项，传入任意参数时自动按更新处理）。
-            quiet_hours(string): 免打扰时间段，逗号分隔，如 "00:30-08:00, 12:30-14:00"；传空字符串 "" 清空。
-            pause_jev_during_busy(boolean): 上课或日程进行中是否暂停闲聊搭话（true/false）。
-            mute_hard_reminders_in_quiet(boolean): 免打扰期间是否连同准点硬闹钟一起静音（true/false）。
-            enable_proactive_reminder(boolean): 主动提醒与陪伴总开关（true/false）。
-            enable_jev_sentinel(boolean): 潜意识决策陪伴哨兵开关（true/false）。
-            enable_course_reminders(boolean): 固定课程准点闹钟总闸（true/false）。
-            enable_schedule_reminders(boolean): 单次日程准点闹钟总闸（true/false）。
-            enable_daily_task_reminders(boolean): 每日任务必达闹钟总闸（true/false）。
-            default_course_advance_min(number): 课程默认提前提醒分钟数（0~180）。
-            default_schedule_advance_min(number): 日程默认提前提醒分钟数（0~180）。
-            chat_cooldown_hours(number): 主动搭话沉默冷却小时数（0.1~72）。
-            max_daily_proactive(number): 每日轨道 B 主动搭话上限次数（0~20，0 代表不限制，不影响准点硬闹钟）。
-        """
-        raw_candidates: Dict[str, Any] = {
-            "quiet_hours": quiet_hours,
-            "pause_jev_during_busy": pause_jev_during_busy,
-            "mute_hard_reminders_in_quiet": mute_hard_reminders_in_quiet,
-            "enable_proactive_reminder": enable_proactive_reminder,
-            "enable_jev_sentinel": enable_jev_sentinel,
-            "enable_course_reminders": enable_course_reminders,
-            "enable_schedule_reminders": enable_schedule_reminders,
-            "enable_daily_task_reminders": enable_daily_task_reminders,
-            "default_course_advance_min": default_course_advance_min,
-            "default_schedule_advance_min": default_schedule_advance_min,
-            "chat_cooldown_hours": chat_cooldown_hours,
-            "max_daily_proactive": max_daily_proactive,
-        }
-        updates = {k: v for k, v in raw_candidates.items() if v is not None}
-        try:
-            if updates:
-                res = await asyncio.to_thread(self.manager.update_runtime_preferences, updates)
-                rt = await asyncio.to_thread(self.storage.get_runtime_settings, self.plugin_config)
-                await self._apply_runtime_settings(rt)
-                return res
-            _ = action
-            return await asyncio.to_thread(self.manager.update_runtime_preferences, None)
-        except Exception as e:
-            logger.error(f"[{PLUGIN_NAME}] manage_reminder_settings 执行异常: {e}")
-            return f"提醒设置更新失败：{e}"
 
     # =========================================================================
     # 4. 前缀缓存 & 全模型安全的无感状态看板 (on_llm_request)
@@ -976,9 +909,44 @@ class SchedulePlugin(Star):
             if scope == "day":
                 date_q = str(body.get("date") or "today").strip()
                 clear_ov = bool(body.get("clear_override", False))
+                early_end = bool(body.get("early_end", False))
+                clear_early_end = bool(body.get("clear_early_end", False))
+                ended_at = str(body.get("ended_at") or "").strip()
 
                 def _day_course_sync():
                     resolved_d = self.manager.resolve_date_str(date_q).strftime("%Y-%m-%d")
+                    if early_end:
+                        res = self.manager.end_course_early(
+                            course_id=target,
+                            date_str=resolved_d,
+                            ended_at=ended_at,
+                        )
+                        return {
+                            "status": "ok",
+                            "scope": "day",
+                            "date": resolved_d,
+                            "early_ended": True,
+                            "ended_at": res["ended_at"],
+                            "message": res["message"],
+                            "day_overview": self.manager.get_day_overview(date_str=resolved_d),
+                            "today_overview": self.manager.get_today_overview(),
+                            "advance_sync": self._build_advance_sync_stats(),
+                        }
+                    if clear_early_end:
+                        res = self.manager.undo_end_course_early(
+                            course_id=target,
+                            date_str=resolved_d,
+                        )
+                        return {
+                            "status": "ok",
+                            "scope": "day",
+                            "date": resolved_d,
+                            "early_ended": False,
+                            "message": res["message"],
+                            "day_overview": self.manager.get_day_overview(date_str=resolved_d),
+                            "today_overview": self.manager.get_today_overview(),
+                            "advance_sync": self._build_advance_sync_stats(),
+                        }
                     if clear_ov:
                         cleared = self.manager.clear_day_course_override(date_str=resolved_d, course_id=target)
                         return {

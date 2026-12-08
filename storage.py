@@ -1826,6 +1826,8 @@ class ScheduleStorage:
         clear_remind: bool = False,
         time_str: Optional[str] = None,
         clear_time: bool = False,
+        ended_at: Optional[str] = None,
+        clear_ended_at: bool = False,
     ) -> Dict[str, Any]:
         d_key = str(date_str or "").strip()
         c_key = str(course_id or "").strip()
@@ -1857,6 +1859,14 @@ class ScheduleStorage:
                     entry["time"] = clean_t
                 else:
                     entry.pop("time", None)
+            if clear_ended_at:
+                entry.pop("ended_at", None)
+            elif ended_at is not None:
+                clean_e = str(ended_at or "").strip()
+                if clean_e:
+                    entry["ended_at"] = clean_e
+                else:
+                    entry.pop("ended_at", None)
             if entry:
                 day_ov[c_key] = entry
                 all_ov[d_key] = day_ov

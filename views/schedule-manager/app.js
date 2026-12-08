@@ -3149,6 +3149,38 @@ async function clearDayCourseOverride(courseId) {
   }
 }
 
+async function toggleCourseEarlyEnd(courseId, earlyEnd) {
+  try {
+    const payload = {
+      id: courseId,
+      scope: "day",
+      date: state.todayDate,
+    };
+    if (earlyEnd) {
+      payload.early_end = true;
+    } else {
+      payload.clear_early_end = true;
+    }
+    const res = await callBridgeApi("course/toggle", "POST", payload);
+    const data = res?.data || res;
+    if (data.day_overview) {
+      state.dayOverview = data.day_overview;
+    } else if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    } else {
+      await loadDayOverview();
+    }
+    syncAdvanceStatsFromPayload(data);
+    renderTodayView();
+    showToast(
+      data.message || (earlyEnd ? "已标记提前下课" : "已撤销提前下课标记"),
+      "success"
+    );
+  } catch (err) {
+    showToast(`${earlyEnd ? "标记提前下课" : "撤销提前下课"}失败: ${err.message || err}`, "error");
+  }
+}
+
 async function clearDayScheduleOverride(eventId) {
   try {
     const res = await callBridgeApi("schedule/toggle", "POST", {
@@ -3469,13 +3501,22 @@ function renderTodayCompletedList(completedItems) {
     const kind = item.kind;
     const tagTxt =
       kind === "course"
-        ? "📚 固定课程"
+        ? item.is_rescheduled
+          ? "🔄 调入课程"
+          : "📚 固定课程"
         : kind === "daily_task"
         ? "🔁 周期任务"
         : kind === "memo"
         ? "📝 备忘"
         : "📌 单次日程";
-    const statusTxt = kind === "course" ? "已结束" : item.status_label || "已完成";
+    const statusTxt =
+      kind === "course"
+        ? item.early_ended
+          ? item.ended_at
+            ? `${item.ended_at} 提前下课`
+            : "已提前下课"
+          : "已结束"
+        : item.status_label || "已完成";
     const timePart =
       item.start_time && item.start_time !== "00:00"
         ? item.end_time
@@ -3505,7 +3546,9 @@ function renderTodayCompletedList(completedItems) {
       <div class="timeline-controls">
         ${
           kind === "course"
-            ? `<span class="slot-meta-text">已下课</span>`
+            ? item.early_ended
+              ? `<button type="button" class="btn btn-outline btn-xs completed-undo-btn" title="撤销提前下课标记，恢复按课表时间判定">↩️ 撤销</button>`
+              : `<span class="slot-meta-text">已下课</span>`
             : kind === "custom_event" && !item.done
             ? `<button type="button" class="btn btn-outline btn-xs completed-done-btn">✓ 确认完成</button>`
             : `<button type="button" class="btn btn-outline btn-xs completed-undo-btn">↩️ 撤销</button>`
@@ -3522,7 +3565,9 @@ function renderTodayCompletedList(completedItems) {
       toggleScheduleItem(item.id, { done: true });
     });
     row.querySelector(".completed-undo-btn")?.addEventListener("click", () => {
-      if (kind === "daily_task") {
+      if (kind === "course") {
+        toggleCourseEarlyEnd(item.id, false);
+      } else if (kind === "daily_task") {
         handleDailyTaskOp("toggle_done", item.id, { done: false, date: state.todayDate });
       } else if (kind === "memo") {
         handleMemoOp("toggle", item.id, false);
@@ -3754,6 +3799,10 @@ function renderTodayView() {
           ${
             !isCourse
               ? `<button type="button" class="btn btn-outline btn-xs tl-done-btn">${isDone ? "恢复" : isDaily ? "✓ 打卡" : "✓ 完成"}</button>`
+              : ov.is_today
+              ? `<button type="button" class="btn btn-outline btn-xs tl-early-end-btn" title="仅今日标记这节课提前结束（立刻归入已完成清单并同步给 AI，不影响固定课表）">${
+                  item.status === "ongoing" ? "✓ 提前下课" : "✓ 提前结束"
+                }</button>`
               : ""
           }
         `
@@ -3808,6 +3857,10 @@ function renderTodayView() {
           } else {
             toggleScheduleItem(item.id, { done: !isDone });
           }
+        });
+      } else {
+        row.querySelector(".tl-early-end-btn")?.addEventListener("click", () => {
+          toggleCourseEarlyEnd(item.id, true);
         });
       }
     }

@@ -1359,6 +1359,8 @@ class ProactiveEngine:
 
             # 1. 固定课程（按今日临时覆盖与课表总开关共同计算 effective_remind，支持仅今日单独穿透总开关）
             for course in overview.get("courses", []):
+                if course.get("early_ended") or course.get("status") == "ended":
+                    continue
                 if not course.get(
                     "effective_remind",
                     course.get("remind", True) and settings.get("enable_course_reminders", True),

@@ -550,6 +550,26 @@ class ScheduleManager:
                 enriched["minutes_since_end"] = None
             return enriched
 
+        if enriched.get("kind") == "course" and enriched.get("early_ended"):
+            ended_at_str = str(enriched.get("ended_at") or "").strip()
+            ended_min = _time_to_minutes(ended_at_str) if ended_at_str else None
+            enriched["status"] = "ended"
+            enriched["minutes_to_start"] = None
+            if target_date == today_d and ended_min is not None:
+                since_end = max(0, cur_min - ended_min)
+                enriched["minutes_since_end"] = since_end
+                enriched["effective_end_time"] = f"{(ended_min // 60) % 24:02d}:{ended_min % 60:02d}"
+                enriched["status_label"] = (
+                    f"提前下课（{ended_at_str}·刚结束{since_end}分）"
+                    if since_end <= 90
+                    else f"提前下课（{ended_at_str}）"
+                )
+            else:
+                enriched["minutes_since_end"] = None
+                enriched["effective_end_time"] = ended_at_str or end_str
+                enriched["status_label"] = f"提前下课（{ended_at_str}）" if ended_at_str else "已提前下课"
+            return enriched
+
         if enriched.get("kind") == "custom_event" and (not start_str or start_str == "00:00"):
             enriched["status"] = "all_day"
             enriched["status_label"] = "全天待办"
@@ -624,6 +644,12 @@ class ScheduleManager:
                 item["base_remind"] = bool(item.get("remind", True))
                 item["base_advance_min"] = int(item["advance_min"]) if item.get("advance_min") is not None else 30
                 ov = day_overrides.get(str(item.get("id", "")))
+                ended_at_val = str(ov.get("ended_at") or "").strip() if isinstance(ov, dict) else ""
+                if kind == "course":
+                    item["early_ended"] = bool(ended_at_val)
+                    item["ended_at"] = ended_at_val
+                    if ended_at_val:
+                        item["base_end_time"] = item.get("end_time", "")
                 if isinstance(ov, dict) and ov:
                     if "remind" in ov:
                         item["remind"] = bool(ov["remind"])
@@ -632,10 +658,13 @@ class ScheduleManager:
                     if kind == "custom_event" and ov.get("time"):
                         item["base_start_time"] = item.get("start_time", "")
                         item["start_time"] = str(ov["time"]).strip()
-                    item["is_day_override"] = True
-                    item["day_override_has_remind"] = "remind" in ov
-                    item["day_override_has_advance"] = ov.get("advance_min") is not None
-                    item["day_override_has_time"] = bool(kind == "custom_event" and ov.get("time"))
+                    has_rem_ov = "remind" in ov
+                    has_adv_ov = ov.get("advance_min") is not None
+                    has_time_ov = bool(kind == "custom_event" and ov.get("time"))
+                    item["day_override_has_remind"] = has_rem_ov
+                    item["day_override_has_advance"] = has_adv_ov
+                    item["day_override_has_time"] = has_time_ov
+                    item["is_day_override"] = bool(has_rem_ov or has_adv_ov or has_time_ov)
                     bypass = bool(ov.get("bypass_module")) and bool(ov.get("remind", False))
                 else:
                     item["is_day_override"] = False
@@ -763,7 +792,9 @@ class ScheduleManager:
             else sum(
                 1
                 for item in (annotated_active + timed_daily_items)
-                if item.get("effective_remind", item.get("remind", False)) and not item.get("done")
+                if item.get("effective_remind", item.get("remind", False))
+                and not item.get("done")
+                and not item.get("early_ended")
             )
         )
         daily_done_count = sum(1 for t in daily_tasks if t.get("done_today"))
@@ -861,7 +892,13 @@ class ScheduleManager:
         course_parts = []
         for c in ov["courses"][:4]:
             flag = "" if c.get("remind", True) else "(静)"
-            phase = "(进行中)" if c.get("status") == "ongoing" else ""
+            if c.get("early_ended"):
+                e_at = str(c.get("ended_at") or "").strip()
+                phase = f"({e_at}提前下课)" if e_at else "(已提前下课)"
+            elif c.get("status") == "ongoing":
+                phase = "(进行中)"
+            else:
+                phase = ""
             rs_tag = "[调课]" if c.get("is_rescheduled") else ""
             c_start = str(c.get("start_time") or "").strip()
             c_end = str(c.get("end_time") or "").strip()
@@ -1207,6 +1244,137 @@ class ScheduleManager:
         target_d = self.resolve_date_str(date_str)
         target_d_str = target_d.strftime("%Y-%m-%d")
         return self.storage.clear_day_course_override(target_d_str, str(course_id or "").strip())
+
+    def _match_day_course_item(
+        self,
+        courses: List[Dict[str, Any]],
+        course_id: str = "",
+        title: str = "",
+        priority_status: str = "",
+        require_early_ended: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        cid = str(course_id or "").strip()
+        if cid:
+            return next((c for c in courses if str(c.get("id") or "") == cid), None)
+
+        pool = [c for c in courses if not require_early_ended or c.get("early_ended")]
+        if not pool:
+            return None
+
+        clean_title = str(title or "").strip().lower()
+        if not clean_title:
+            if require_early_ended:
+                return pool[-1]
+            if priority_status:
+                return next((c for c in pool if c.get("status") == priority_status), None)
+            return pool[0]
+
+        def _score_key(c: Dict[str, Any]) -> Tuple[int, str]:
+            in_prio = 0 if (priority_status and c.get("status") == priority_status) else 1
+            return (in_prio, str(c.get("start_time") or ""))
+
+        exact = [c for c in pool if str(c.get("title") or "").strip().lower() == clean_title]
+        if exact:
+            return sorted(exact, key=_score_key)[0]
+        substr = [
+            c
+            for c in pool
+            if clean_title in str(c.get("title") or "").strip().lower()
+            or str(c.get("title") or "").strip().lower() in clean_title
+        ]
+        if substr:
+            return sorted(substr, key=_score_key)[0]
+        if len(clean_title) >= 2:
+            subseq = [c for c in pool if self._is_subsequence(clean_title, str(c.get("title") or "").strip().lower())]
+            if subseq:
+                return sorted(subseq, key=_score_key)[0]
+        return None
+
+    def end_course_early(
+        self,
+        course_id: str = "",
+        title: str = "",
+        date_str: str = "today",
+        ended_at: str = "",
+        now_dt: Optional[datetime] = None,
+        profile_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """仅针对指定日期标记某节课提前下课（支持固定课程与调入补课，不改动固定课表）。"""
+        cur_dt = now_dt or datetime.now()
+        target_d = self.resolve_date_str(date_str, base_date=cur_dt.date())
+        target_d_str = target_d.strftime("%Y-%m-%d")
+        ov = self.get_day_overview(date_str=target_d_str, base_dt=cur_dt, profile_id=profile_id)
+        courses = ov.get("courses", [])
+
+        has_identifier = bool(str(course_id or "").strip() or str(title or "").strip())
+        matched = self._match_day_course_item(
+            courses,
+            course_id=course_id,
+            title=title,
+            priority_status="ongoing",
+            require_early_ended=False,
+        )
+        if matched is None:
+            if not has_identifier:
+                raise ValueError("当前没有正在进行的课程，请指定要提前结束的课程名称")
+            raise ValueError(f"在 {target_d_str} 未找到课程 '{title or course_id}'")
+
+        raw_end = str(ended_at or "").strip()
+        if raw_end:
+            eff_end = _normalize_hhmm(raw_end)
+            if not eff_end:
+                raise ValueError(f"无效的结束时间 '{ended_at}'，请使用 HH:MM 格式")
+        else:
+            eff_end = cur_dt.strftime("%H:%M")
+
+        self.storage.set_day_course_override(
+            date_str=target_d_str,
+            course_id=matched["id"],
+            ended_at=eff_end,
+        )
+        return {
+            "course_id": matched["id"],
+            "title": matched["title"],
+            "date": target_d_str,
+            "ended_at": eff_end,
+            "message": f"已标记 {target_d_str}《{matched['title']}》于 {eff_end} 提前下课（仅今日生效，不影响课表）",
+        }
+
+    def undo_end_course_early(
+        self,
+        course_id: str = "",
+        title: str = "",
+        date_str: str = "today",
+        now_dt: Optional[datetime] = None,
+        profile_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """撤销指定日期某节课的提前下课标记，恢复按课表时间判定（保留同日其他提醒覆盖）。"""
+        cur_dt = now_dt or datetime.now()
+        target_d = self.resolve_date_str(date_str, base_date=cur_dt.date())
+        target_d_str = target_d.strftime("%Y-%m-%d")
+        ov = self.get_day_overview(date_str=target_d_str, base_dt=cur_dt, profile_id=profile_id)
+        courses = ov.get("courses", [])
+
+        matched = self._match_day_course_item(
+            courses,
+            course_id=course_id,
+            title=title,
+            require_early_ended=not bool(str(course_id or "").strip()),
+        )
+        if matched is None:
+            raise ValueError(f"在 {target_d_str} 未找到已提前下课的课程 '{title or course_id}'")
+
+        self.storage.set_day_course_override(
+            date_str=target_d_str,
+            course_id=matched["id"],
+            clear_ended_at=True,
+        )
+        return {
+            "course_id": matched["id"],
+            "title": matched["title"],
+            "date": target_d_str,
+            "message": f"已撤销 {target_d_str}《{matched['title']}》的提前下课标记",
+        }
 
     def toggle_day_schedule_remind(
         self,
@@ -3317,6 +3485,13 @@ class ScheduleManager:
             "toggle": "toggle_course_remind",
             "toggle_remind": "toggle_course_remind",
             "cancel": "cancel_course",
+            "end_early": "end_course_early",
+            "early_end": "end_course_early",
+            "finish_early": "end_course_early",
+            "end_course_early": "end_course_early",
+            "undo_end_early": "undo_end_course_early",
+            "undo_early_end": "undo_end_course_early",
+            "undo_end_course_early": "undo_end_course_early",
             "reschedule": "reschedule_course",
             "move_course": "reschedule_course",
             "move_day": "move_day_courses",
@@ -3478,6 +3653,21 @@ class ScheduleManager:
         if act == "cancel_course":
             _, msg = self.cancel_course(title=target, date_str=date_str or "today", note=note or "临时停课")
             return msg
+
+        if act == "end_course_early":
+            res = self.end_course_early(
+                title=target,
+                date_str=date_str or "today",
+                ended_at=end_time or "",
+            )
+            return res["message"]
+
+        if act == "undo_end_course_early":
+            res = self.undo_end_course_early(
+                title=target,
+                date_str=date_str or "today",
+            )
+            return res["message"]
 
         if act == "reschedule_course":
             if not str(to_date or "").strip():
@@ -3709,6 +3899,7 @@ class ScheduleManager:
         raise ValueError(
             f"不支持的操作 action='{action}'。可用值：list_all, query_day, toggle_course_remind, "
             "add_course, update_course, delete_course, reschedule_course, move_day_courses, undo_reschedule, "
+            "end_course_early, undo_end_course_early, "
             "add_schedule, update_schedule, complete_schedule, delete_schedule, cancel_course, "
             "add_memo, complete_memo, delete_memo, add_daily_task, complete_daily_task, update_daily_task, "
             "delete_daily_task, update_quiet_hours, update_settings, switch_profile, create_profile。"

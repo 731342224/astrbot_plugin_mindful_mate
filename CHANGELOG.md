@@ -4,6 +4,27 @@
 
 ---
 
+## [v2.14.1] - 2026-12-08
+### ✂️ 对话工具 Schema 瘦身（4 领域全扁平参数，省约 55%+ Token 且兼顾 Flash 模型准确率）
+- **移除低频 `manage_reminder_settings` 工具**（[main.py](main.py)）：
+  - 13 个提醒与免打扰偏好统一保留在侧边栏「⚙️ 设置」可视化修改（支持热生效），不再每轮聊天向大模型注入配置工具 Schema；
+- **4 个核心 `@llm_tool` 精简文档与低频参数（零 JSON 手拼）**（[main.py](main.py)）：
+  - 保留 `query_schedule`、`manage_event_or_memo`、`manage_daily_task`、`manage_course` 四个互斥全扁平强类型工具，移除 `profile_name`、`checklist`、`weeks`、`from_week`、`teacher` 等聊天极少传参字段，并将所有参数说明压缩为「语义 + 枚举/格式」短句；
+  - 后端完整保留所有动词别名兼容、提前下课、调课与斜杠指令能力。
+
+---
+
+## [v2.14.0] - 2026-12-08
+### ✅ 新增「今日提前下课 / 提前结束课程」全链路支持
+- **侧边栏一键提前下课 + 防误点撤销**（[views/schedule-manager/app.js](views/schedule-manager/app.js)）：
+  - 在「☀️ 今日」时间轴中，为当天的固定课程与调入补课增加 **「✓ 提前下课 / ✓ 提前结束」** 按钮；
+  - 点击后仅针对当天写入 `ended_at` 覆盖，立即归入底部 **「✅ 今日已完成清单」** 并显示如 `15:05 提前下课`，绝不改动整学期固定课表；误点时可在已完成清单内点击 **「↩️ 撤销」** 恢复；
+- **全链路状态实时同步**（[storage.py](storage.py)、[schedule_manager.py](schedule_manager.py)、[proactive_engine.py](proactive_engine.py)、[main.py](main.py)）：
+  - 标为提前下课后，立刻解除 `get_ongoing_busy_item()` 上课忙碌暂停保护、跳过该节剩余硬闹钟、刷新 `[实时状态看板]` 为 `HH:MM提前下课`，并按实际下课时间计算 `minutes_since_end` 供轨道 B 判别鲜活课后关心；
+  - `manage_course` 对话工具同步支持 `end_course_early` 与 `undo_end_course_early`（若仅有一节正在进行中的课，甚至可省略课程名自动命中）。
+
+---
+
 ## [v2.13.2] - 2026-12-08
 ### 🔧 修复提供商扫描误入非对话源及核心 `was not found` 警告
 - **过滤非对话/非决策模型提供商**（[proactive_engine.py](proactive_engine.py)）：
