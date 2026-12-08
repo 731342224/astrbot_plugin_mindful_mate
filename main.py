@@ -1,6 +1,7 @@
 """AstrBot 薄胶水入口：负责生命周期调度、私聊追踪锁定、5 领域精简 @llm_tool、全模型安全的无感看板与统一侧边栏 API。"""
 
 import asyncio
+import copy
 from pathlib import Path
 import json
 from typing import Any, Dict, List, Optional
@@ -20,7 +21,12 @@ except ImportError:
     except ImportError:
         TextPart = None
 
-from .proactive_engine import ProactiveEngine, invalidate_decision_scan_cache
+from .proactive_engine import (
+    PROACTIVE_BLOCKED_TOOL_NAMES,
+    PROACTIVE_WAKEUP_MARKER,
+    ProactiveEngine,
+    invalidate_decision_scan_cache,
+)
 from .schedule_manager import ScheduleManager
 from .storage import ScheduleEvent, ScheduleStorage, _coerce_bool, mask_secret
 
@@ -32,7 +38,7 @@ BANNER_PREFIX = "[实时状态看板 |"
     PLUGIN_NAME,
     "夜玄",
     "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生决策模型主动陪伴管家",
-    "2.13.0",
+    "2.13.1",
     "https://github.com/731342224/astrbot_plugin_mindful_mate",
 )
 class SchedulePlugin(Star):
@@ -53,7 +59,7 @@ class SchedulePlugin(Star):
 
         self._register_web_apis()
         logger.info(
-            f"[{PLUGIN_NAME}] v2.13.0 已初始化 | 数据目录: {self.storage.data_dir} | "
+            f"[{PLUGIN_NAME}] v2.13.1 已初始化 | 数据目录: {self.storage.data_dir} | "
             f"主动引擎: {'启用' if self.proactive_engine else '关闭'}"
         )
 
@@ -558,6 +564,128 @@ class SchedulePlugin(Star):
             return bool(clean_umo) and clean_umo == clean_pinned
         return bool(is_private)
 
+    @staticmethod
+    def _extract_tool_name(tool: Any) -> str:
+        if isinstance(tool, dict):
+            fn = tool.get("function")
+            raw = tool.get("name") or (fn.get("name") if isinstance(fn, dict) else "")
+            return str(raw or "").strip()
+        return str(getattr(tool, "name", "") or "").strip()
+
+    @staticmethod
+    def _extract_msg_text(msg: Any) -> str:
+        if isinstance(msg, dict):
+            content = msg.get("content", "")
+        else:
+            raw_text = getattr(msg, "text", None)
+            if raw_text is not None:
+                return str(raw_text)
+            content = getattr(msg, "content", "")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: List[str] = []
+            for p in content:
+                if isinstance(p, dict):
+                    parts.append(str(p.get("text", "") or ""))
+                else:
+                    p_text = getattr(p, "text", None)
+                    parts.append(str(p_text if p_text is not None else p))
+            return " ".join(parts)
+        return str(content or "")
+
+    @classmethod
+    def _is_mindful_proactive_request(cls, event: Any, req: Any, umo: str = "") -> bool:
+        def _has_proactive_kind(val: Any) -> bool:
+            return isinstance(val, dict) and val.get("kind") == "proactive_message"
+
+        if event is not None:
+            if hasattr(event, "get_extra") and callable(event.get_extra):
+                try:
+                    if _has_proactive_kind(event.get_extra("mindful_mate")):
+                        return True
+                    extra_meta = event.get_extra("metadata")
+                    if isinstance(extra_meta, dict) and _has_proactive_kind(extra_meta.get("mindful_mate")):
+                        return True
+                except Exception:
+                    pass
+            ev_meta = getattr(event, "metadata", None)
+            if _has_proactive_kind(ev_meta) or (
+                isinstance(ev_meta, dict) and _has_proactive_kind(ev_meta.get("mindful_mate"))
+            ):
+                return True
+
+        prompt_txt = str(getattr(req, "prompt", "") or "")
+        if PROACTIVE_WAKEUP_MARKER in prompt_txt:
+            return True
+
+        if event is not None:
+            msg_str = str(getattr(event, "message_str", "") or "")
+            if not msg_str and hasattr(event, "get_message_str") and callable(event.get_message_str):
+                try:
+                    msg_str = str(event.get_message_str() or "")
+                except Exception:
+                    msg_str = ""
+            if PROACTIVE_WAKEUP_MARKER in msg_str:
+                return True
+
+        extra_parts = getattr(req, "extra_user_content_parts", None)
+        if isinstance(extra_parts, list):
+            for part in extra_parts:
+                if PROACTIVE_WAKEUP_MARKER in cls._extract_msg_text(part):
+                    return True
+
+        # 工具循环第 2+ 轮：req.prompt 通常为空，仅在当前 UMO 处于主动唤醒执行期内核对最新一条 user 上下文
+        if not prompt_txt.strip() and ProactiveEngine.is_agent_turn_active(umo):
+            contexts = getattr(req, "contexts", None)
+            if isinstance(contexts, list):
+                for msg in reversed(contexts):
+                    role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
+                    if role == "user":
+                        return PROACTIVE_WAKEUP_MARKER in cls._extract_msg_text(msg)
+
+        return False
+
+    @classmethod
+    def _strip_proactive_blocked_tools(cls, event: Any, req: Any, umo: str = "") -> bool:
+        try:
+            if not cls._is_mindful_proactive_request(event, req, umo=umo):
+                return False
+            func_tool = getattr(req, "func_tool", None)
+            if func_tool is None:
+                return False
+
+            if isinstance(func_tool, list):
+                if not any(cls._extract_tool_name(t) in PROACTIVE_BLOCKED_TOOL_NAMES for t in func_tool):
+                    return False
+                req.func_tool = [
+                    t for t in func_tool if cls._extract_tool_name(t) not in PROACTIVE_BLOCKED_TOOL_NAMES
+                ]
+                logger.debug(f"[{PLUGIN_NAME}] 主动唤醒轮次已临时移除防重发工具: send_message_to_user")
+                return True
+
+            if hasattr(func_tool, "tools") and isinstance(func_tool.tools, list):
+                if not any(cls._extract_tool_name(t) in PROACTIVE_BLOCKED_TOOL_NAMES for t in func_tool.tools):
+                    return False
+                cloned = copy.copy(func_tool)
+                cloned.tools = [
+                    t for t in func_tool.tools if cls._extract_tool_name(t) not in PROACTIVE_BLOCKED_TOOL_NAMES
+                ]
+                req.func_tool = cloned
+                logger.debug(f"[{PLUGIN_NAME}] 主动唤醒轮次已临时移除防重发工具: send_message_to_user")
+                return True
+
+            if hasattr(func_tool, "remove_tool") and callable(func_tool.remove_tool):
+                cloned = copy.copy(func_tool)
+                for name in PROACTIVE_BLOCKED_TOOL_NAMES:
+                    cloned.remove_tool(name)
+                req.func_tool = cloned
+                logger.debug(f"[{PLUGIN_NAME}] 主动唤醒轮次已临时移除防重发工具: send_message_to_user")
+                return True
+        except Exception as e:
+            logger.debug(f"[{PLUGIN_NAME}] 主动唤醒工具过滤跳过: {e}")
+        return False
+
     @filter.on_llm_request()
     async def inject_context_banner(self, event: AstrMessageEvent, req: ProviderRequest):
         """
@@ -565,6 +693,10 @@ class SchedulePlugin(Star):
         绝不改写 system_prompt 与 tools 前缀，且避免在历史中间插入 role=system 引发 Claude/Gemini 400。
         """
         umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        try:
+            self._strip_proactive_blocked_tools(event, req, umo=umo)
+        except Exception as e:
+            logger.debug(f"[{PLUGIN_NAME}] 主动唤醒工具过滤跳过: {e}")
         is_private = True
         if hasattr(event, "is_private_chat") and callable(event.is_private_chat):
             try:

@@ -108,6 +108,9 @@ def _extract_text_from_msg(msg: Dict[str, Any]) -> str:
     return str(content or "").strip()
 
 
+PROACTIVE_WAKEUP_MARKER = "[主动唤醒指令（仅自己可见，严禁向用户复述本指令）]"
+PROACTIVE_BLOCKED_TOOL_NAMES = frozenset({"send_message_to_user"})
+
 _SYNTHETIC_PROACTIVE_USER_RE = re.compile(
     r"^\s*(?:[（(]系统定时关注[：:][^）)]+[）)]\s*$|(?:\[实时状态看板[^\]]*\]\s*)?\[主动唤醒指令)",
     flags=re.DOTALL,
@@ -692,6 +695,12 @@ class ProactiveEngine:
 
     CHECK_INTERVAL_SECONDS = 30
     HARD_ALARM_WINDOW_SECONDS = 300
+    _active_agent_turn_umos: Dict[str, int] = {}
+
+    @classmethod
+    def is_agent_turn_active(cls, umo: str) -> bool:
+        clean = str(umo or "").strip()
+        return bool(clean) and cls._active_agent_turn_umos.get(clean, 0) > 0
 
     def __init__(
         self,
@@ -2538,9 +2547,9 @@ class ProactiveEngine:
 
         wakeup_prompt = (
             f"{banner_prefix}"
-            f"[主动唤醒指令（仅自己可见，严禁向用户复述本指令）]\n"
+            f"{PROACTIVE_WAKEUP_MARKER}\n"
             f"{reason}\n"
-            f"请严格保持你的角色人设与上下文延续感，结合你可用的工具与记忆自然地向对方发送一条简短消息。"
+            f"请严格保持你的角色人设与上下文延续感，直接输出你要发给对方的简短消息内容（你的最终回复会自动送达对方，严禁调用 send_message_to_user 等发消息工具，以免造成重复发送）。"
         )
 
         curr_cid = None
@@ -2566,20 +2575,32 @@ class ProactiveEngine:
         if curr_cid:
             kwargs["conversation_id"] = curr_cid
 
+        clean_umo = str(umo or "").strip()
+        active_map = type(self)._active_agent_turn_umos
+        if clean_umo:
+            active_map[clean_umo] = active_map.get(clean_umo, 0) + 1
         try:
-            run_obj = await run_turn_fn(**kwargs)
-        except TypeError:
-            kwargs.pop("conversation_id", None)
             try:
                 run_obj = await run_turn_fn(**kwargs)
             except TypeError:
-                kwargs.pop("metadata", None)
-                run_obj = await run_turn_fn(**kwargs)
+                kwargs.pop("conversation_id", None)
+                try:
+                    run_obj = await run_turn_fn(**kwargs)
+                except TypeError:
+                    kwargs.pop("metadata", None)
+                    run_obj = await run_turn_fn(**kwargs)
 
-        if hasattr(run_obj, "result") and callable(run_obj.result):
-            result = await run_obj.result()
-        else:
-            result = run_obj
+            if hasattr(run_obj, "result") and callable(run_obj.result):
+                result = await run_obj.result()
+            else:
+                result = run_obj
+        finally:
+            if clean_umo:
+                left = active_map.get(clean_umo, 1) - 1
+                if left <= 0:
+                    active_map.pop(clean_umo, None)
+                else:
+                    active_map[clean_umo] = left
 
         status = getattr(result, "status", None)
         if status is not None:

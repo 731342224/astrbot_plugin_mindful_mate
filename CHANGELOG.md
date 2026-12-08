@@ -4,6 +4,14 @@
 
 ---
 
+## [v2.13.1] - 2026-12-08
+### 🛡️ 修复官方 Agent 工作流主动唤醒重复发送两次消息的问题
+- **双保险防重发机制**（[proactive_engine.py](proactive_engine.py)、[main.py](main.py)）：
+  - **唤醒指令约束**：在 `ProactiveEngine._wake_via_agent_turn()` 中明确告知模型最终回复会自动送达对方，严禁额外调用 `send_message_to_user` 等发消息工具，避免先调工具发送一遍、结束思考时又走分段管线再发一遍；
+  - **请求级临时工具剔除**：新增 `ProactiveEngine._active_agent_turn_umos` 活跃轮次追踪与 `SchedulePlugin._strip_proactive_blocked_tools()`，在 `@filter.on_llm_request()` 中识别当前属于本插件的主动唤醒轮次（含多轮工具循环第 2+ 轮）后，浅拷贝 `req.func_tool` 并仅在该次请求内临时移除 `send_message_to_user`（不污染全局共享工具集，也不误伤用户正常回复）。
+
+---
+
 ## [v2.13.0] - 2026-12-07
 ### 🛡️ 安全性、可靠性、防话痨上限与全异步架构全面加固
 - **5 项关键可靠性与隐私修复**：
