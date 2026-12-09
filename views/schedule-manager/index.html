@@ -109,10 +109,16 @@
                 </h2>
                 <span class="muted-subtip">在这里开关或调整课程、日程、任务均仅影响今天，不影响长期模板</span>
               </div>
-              <button type="button" class="btn btn-outline btn-xs" id="toggleMuteDayBtn" title="一键关闭或恢复今天的全部提醒闹钟，不影响明天和课表">
-                🔕 今日全部静音
-              </button>
+              <div class="today-header-actions">
+                <button type="button" class="btn btn-outline btn-xs" id="openTodayHolidayBtn" title="因放假或休假一键停掉今天或连续几天的全部课程（随时可恢复）">
+                  🏖️ 放假停课
+                </button>
+                <button type="button" class="btn btn-outline btn-xs" id="toggleMuteDayBtn" title="一键关闭或恢复今天的全部提醒闹钟，不影响明天和课表">
+                  🔕 今日全部静音
+                </button>
+              </div>
             </div>
+            <div id="todayCountdownStrip" class="today-countdown-strip" style="display: none;"></div>
             <div id="todayMutedNotice" class="muted-day-notice" style="display: none;">
               🔕 已一键静音当天的全部闹钟提醒（不影响明天与课表长期设置，点击右上角可随时恢复）。
             </div>
@@ -285,6 +291,14 @@
                     <span class="muted-subtip">分</span>
                   </div>
                 </div>
+                <div class="form-group" id="evtImportantRow">
+                  <label for="evtRemindDays">重要考试 / DDL 倒计时</label>
+                  <div class="inline-remind-inputs">
+                    <label class="toggle-label"><input type="checkbox" id="evtImportant" /> <span>⭐ 重要/DDL</span></label>
+                    <input type="number" id="evtRemindDays" class="form-input adv-min-input-md" min="0" max="30" value="0" title="提前几天早上 9 点后自动提醒，0=不按天提前" />
+                    <span class="muted-subtip">天前提醒</span>
+                  </div>
+                </div>
                 <div class="form-group form-actions-inline">
                   <button type="submit" class="btn btn-primary">保存记录</button>
                 </div>
@@ -451,6 +465,7 @@
             </button>
             <div class="dropdown-menu" id="timetableToolsMenu" style="display: none;">
               <button type="button" class="dropdown-item" id="openMoveDayModalBtn">📆 整天调课 / 节假日调休</button>
+              <button type="button" class="dropdown-item" id="openCancelDayModalBtn">🏖️ 放假 / 整天停课</button>
               <button type="button" class="dropdown-item" id="openBatchCourseRemindBtn">⏱️ 批量管理全部课程提醒</button>
               <button type="button" class="dropdown-item" id="openImportModalBtn">📥 导入课表 (.ics / .json)</button>
               <button type="button" class="dropdown-item" id="openExportModalBtn">📤 导出课表 (.ics / .json)</button>
@@ -1004,9 +1019,19 @@
             </div>
           </div>
         </div>
-        <div class="form-group">
-          <label for="tqsNote">情绪 / 备注（供 AI 主动关心参考）</label>
-          <input type="text" id="tqsNote" class="form-input" placeholder="如：有点紧张 / 记得带校园卡" />
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="tqsNote">情绪 / 备注（供 AI 主动关心参考）</label>
+            <input type="text" id="tqsNote" class="form-input" placeholder="如：有点紧张 / 记得带校园卡" />
+          </div>
+          <div class="form-group">
+            <label for="tqsRemindDays">重要考试 / DDL 倒计时</label>
+            <div class="inline-remind-inputs">
+              <label class="toggle-label"><input type="checkbox" id="tqsImportant" /> <span>⭐ 重要/DDL</span></label>
+              <input type="number" id="tqsRemindDays" class="form-input adv-min-input-md" min="0" max="30" value="0" title="提前几天自动提醒，0=不按天提前" />
+              <span class="muted-subtip">天前提醒</span>
+            </div>
+          </div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close="quickScheduleModal">取消</button>
@@ -1104,6 +1129,9 @@
         <div class="modal-footer">
           <button type="button" class="btn btn-danger" id="deleteCourseBtn" style="display: none; margin-right: auto;">
             🗑️ 删除课程
+          </button>
+          <button type="button" class="btn btn-outline" id="cancelSingleCourseBtn" style="display: none;" title="仅本周这一节请假或停课，不影响下周和整学期课表">
+            🚫 仅本日请假/停课
           </button>
           <button type="button" class="btn btn-outline" id="openRescheduleFromCourseBtn" style="display: none;">
             🔄 临时调课
@@ -1497,12 +1525,22 @@
             <input type="text" id="editEvtNote" class="form-input" placeholder="可选" />
           </div>
         </div>
-        <div class="form-group">
-          <label for="editEvtAdvance">闹钟提醒（提前分钟，0=准点）</label>
-          <div class="inline-remind-inputs">
-            <label class="toggle-label"><input type="checkbox" id="editEvtRemind" checked /> <span>启用提醒</span></label>
-            <input type="number" id="editEvtAdvance" class="form-input adv-min-input-md" min="0" max="180" value="30" list="advMinPresets" />
-            <span class="muted-subtip">分</span>
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="editEvtAdvance">闹钟提醒（提前分钟，0=准点）</label>
+            <div class="inline-remind-inputs">
+              <label class="toggle-label"><input type="checkbox" id="editEvtRemind" checked /> <span>启用提醒</span></label>
+              <input type="number" id="editEvtAdvance" class="form-input adv-min-input-md" min="0" max="180" value="30" list="advMinPresets" />
+              <span class="muted-subtip">分</span>
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="editEvtRemindDays">重要考试 / DDL 倒计时</label>
+            <div class="inline-remind-inputs">
+              <label class="toggle-label"><input type="checkbox" id="editEvtImportant" /> <span>⭐ 重要/DDL</span></label>
+              <input type="number" id="editEvtRemindDays" class="form-input adv-min-input-md" min="0" max="30" value="0" title="提前几天自动提醒，0=不按天提前" />
+              <span class="muted-subtip">天前提醒</span>
+            </div>
           </div>
         </div>
         <div class="modal-footer">
@@ -1618,6 +1656,66 @@
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close="moveDayCoursesModal">取消</button>
           <button type="submit" class="btn btn-primary">📆 确认整天调课</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 弹窗 11：放假 / 整天停课 -->
+  <div class="modal-backdrop" id="cancelDayCoursesModal" style="display: none;">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3>🏖️ 放假 / 整天停课（仅标记停课，不改课表）</h3>
+        <button type="button" class="modal-close" data-close="cancelDayCoursesModal">✕</button>
+      </div>
+      <form id="cancelDayCoursesForm" class="modal-body">
+        <div class="form-row-2">
+          <div class="form-group">
+            <label for="cdFromDate">开始日期 *</label>
+            <input type="date" id="cdFromDate" class="form-input" required />
+          </div>
+          <div class="form-group">
+            <label for="cdToDate">结束日期（仅停单日留空或填同一天）</label>
+            <input type="date" id="cdToDate" class="form-input" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="cdNote">停课 / 放假原因</label>
+          <input type="text" id="cdNote" class="form-input" value="放假停课" placeholder="如：元旦放假 / 运动会停课" />
+        </div>
+        <div class="move-day-preview-box" id="cancelDayPreviewBox">请选择日期以预览将停课的课程...</div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="cancelDayCoursesModal">取消</button>
+          <button type="submit" class="btn btn-primary">🏖️ 确认停课</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 弹窗 12：仅今日临时修改课程教室 / 备注 -->
+  <div class="modal-backdrop" id="dayCourseMetaModal" style="display: none;">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3>📍 仅今日修改教室 / 课程备注</h3>
+        <button type="button" class="modal-close" data-close="dayCourseMetaModal">✕</button>
+      </div>
+      <form id="dayCourseMetaForm" class="modal-body">
+        <input type="hidden" id="dcmCourseId" />
+        <div class="form-group">
+          <label>课程名称</label>
+          <div class="setting-readonly-box" id="dcmTitle">-</div>
+        </div>
+        <div class="form-group">
+          <label for="dcmLocation">今日临时教室（留空则清除临时教室覆盖）</label>
+          <input type="text" id="dcmLocation" class="form-input" placeholder="如：天工203（不影响下周课表）" />
+        </div>
+        <div class="form-group">
+          <label for="dcmNote">今日课程备注（随堂测验 / 需带材料等）</label>
+          <input type="text" id="dcmNote" class="form-input" placeholder="如：今天带实验报告 / 随堂小测" />
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close="dayCourseMetaModal">取消</button>
+          <button type="submit" class="btn btn-primary">💾 仅今日保存</button>
         </div>
       </form>
     </div>

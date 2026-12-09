@@ -4,6 +4,47 @@
 
 ---
 
+## [v2.15.2] - 2026-12-09
+### 🐛 修复对话中「请假 / 停课 / 恢复停课」名称匹配与状态回显问题
+- **消除全半角括号/空格导致的课程匹配失败**（[schedule_manager.py](schedule_manager.py)）：
+  - 新增统一 `_normalize_name_key()`，在 `_find_courses()`、`cancel_course()`、`_cancel_matches_course()` 与 `restore_cancelled_course_flexible()` 中统一全半角括号与空白（使 `大学英语(三)` 与 `大学英语（三）` 完全互通），彻底解决面板已显示已请假但聊天 `restore_cancel` 报未找到的问题；
+  - `restore_cancelled_course_flexible()` 未命中时会在提示里附带当天实际停课/请假记录方便定位。
+- **区分「已请假 / 放假 / 已停课」反馈文案与实时看板**（[schedule_manager.py](schedule_manager.py)、[main.py](main.py)）：
+  - 统一 `_classify_cancel_status()`，`cancel_course()`、`/课表` 与 `query_schedule` 返回结果、周课表摘要及 `[实时状态看板]` 均准确区分显示 `已请假`、`已停课` 与请假备注，不再误写死为「停课」导致 AI 误判请假未生效；
+  - 同一节课已标普通停课后，支持通过 `action="leave"` 或新备注（如 `请假`）就地更新为已请假；
+  - [app.js](views/schedule-manager/app.js) 优化停课行右侧文案展示，消除 `已请假 (请假 (测试) )` 的重复括号。
+
+---
+
+## [v2.15.1] - 2026-12-09
+### 💬 v2.15.0 全功能正式打通对话 AI 工具链（零 JSON 手拼、低 Token 增量）
+- **`manage_course` 补全日常高频课表对话动作（0 新增参数）**（[main.py](main.py)、[schedule_manager.py](schedule_manager.py)）：
+  - **仅今日改教室/备注防呆打通**：`update_course` 新增 `today_only=True` 分支（并兼容 `toggle_remind` 顺带传入的教室/备注），仅写入当日临时覆盖，彻底避免聊天说“今天高数换教室”误改固定课表；支持传 `清空/清除/恢复` 撤回当日覆盖；
+  - **整天/连续假期停课 & 一键恢复**：扩充 `cancel_course` 全天放假关键词并新增 `cancel_day_courses`、`restore_cancel`（支持按课名、假期组 ID、整天/日期区间恢复停课，且全天恢复会自动跳过带有配套补课的调课对，防止误拆调课）。
+- **`manage_event_or_memo` 打通重要 DDL 倒计时与备忘置顶（仅增 2 个扁平参数）**（[main.py](main.py)、[schedule_manager.py](schedule_manager.py)）：
+  - 新增扁平参数 `is_important` 与 `remind_days_before`（0~30 天），支持在聊天创建或修改日程时直接标记 `⭐ 重要 DDL` 与提前 N 天硬提醒（传入 `remind_days_before > 0` 时未显式指定 `is_important` 将自动设为重要）；
+  - 新增 `pin_memo` / `unpin_memo` / `toggle_pin_memo` 动作，`add_memo` 也支持通过 `is_important=True` 创建并直接置顶。
+
+---
+
+## [v2.15.0] - 2026-12-08
+### 🏖️ 放假整天停课、考试 DDL 倒计时、仅今日改教室/备注与备忘置顶等 5 项高频体验升级
+- **#1 放假整天/连续假期停课 + 单节快捷请假与一键恢复**（[schedule_manager.py](schedule_manager.py)、[main.py](main.py)、[index.html](views/schedule-manager/index.html)、[app.js](views/schedule-manager/app.js)）：
+  - 在「☀️ 今日」顶栏与「📅 课表 → 课表工具」新增 **「🏖️ 放假停课」**，支持单日或连续假期区间（最多 31 天）预览并一键批量停课，完全不改动固定课表；
+  - 在「☀️ 今日」课程卡片、周课表课程详情弹窗及网格停课卡片上新增 **「🚫 请假」** 与 **「↩️ 恢复」** 快捷按钮，支持对放假期间的某一节课单独恢复正常上课；
+  - 聊天中调用 `manage_course(action="cancel_course")` 时，不传课名或传“全天/放假”可自动对整天或 `date_str~to_date` 假期区间停课（零新增工具参数）。
+- **#2 重要考试 / DDL 倒计时与按天提前提醒**（[storage.py](storage.py)、[schedule_manager.py](schedule_manager.py)、[proactive_engine.py](proactive_engine.py)、[app.js](views/schedule-manager/app.js)）：
+  - 单次日程新增 `is_important`（⭐ 重要/DDL）与 `remind_days_before`（提前 0~30 天），「☀️ 今日」顶部自动展示紧迫倒计时条（`≤2 天`高亮），无感看板与决策卡同步携带最近 DDL 倒计时；
+  - 轨道 A 硬提醒每日 09:00 后（非免打扰/非静音日）自动在提前 N 天与提前 1 天各触发一次 DDL 提醒（24 小时去重不刷屏）。
+- **#3 仅今日临时修改课程教室与备注**（[storage.py](storage.py)、[schedule_manager.py](schedule_manager.py)、[proactive_engine.py](proactive_engine.py)、[app.js](views/schedule-manager/app.js)）：
+  - 「☀️ 今日」课程行新增 **「📍 改教室/备注」**，仅覆盖当天的上课地点与当日课程备注（如随堂小测/带实验报告），自动同步到课前闹钟文案与 AI 看板，不影响整学期模板。
+- **#6 单次日程提前完成记录实际完成时间**（[storage.py](storage.py)、[schedule_manager.py](schedule_manager.py)）：
+  - 标记单次日程完成时同步写入 `completed_at`，未到原定结束时间前提前点完成时，`minutes_since_end` 按实际完成时刻计算，轨道 B 即刻识别为「刚结束」鲜活事件。
+- **#7 备忘录置顶与 AI 优先级提升**（[storage.py](storage.py)、[schedule_manager.py](schedule_manager.py)、[main.py](main.py)、[app.js](views/schedule-manager/app.js)）：
+  - 新增 `MemoItem.pinned`，支持在「☀️ 今日」与「随手备忘录」一键置顶/取消置顶，置顶备忘始终排在最前并以 `📌` 标记优先注入 AI 状态看板与决策卡。
+
+---
+
 ## [v2.14.1] - 2026-12-08
 ### ✂️ 对话工具 Schema 瘦身（4 领域全扁平参数，省约 55%+ Token 且兼顾 Flash 模型准确率）
 - **移除低频 `manage_reminder_settings` 工具**（[main.py](main.py)）：

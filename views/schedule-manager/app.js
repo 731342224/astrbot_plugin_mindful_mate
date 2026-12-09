@@ -609,6 +609,7 @@ function renderScheduleGrid() {
     const day = dayByWeekDate[ev.date] || 1;
     const sp = Math.max(1, Number(ev.start_period) || 1);
     const ep = Math.min(maxPeriod, Math.max(sp, Number(ev.end_period) || sp));
+    const cancelEvt = weekCancelEvents.find((ce) => ce.date === ev.date && ce.target_course_id === ev.id) || null;
     return {
       id: ev.id,
       name: ev.title,
@@ -623,6 +624,7 @@ function renderScheduleGrid() {
       advance_min: ev.advance_min !== undefined && ev.advance_min !== null ? Number(ev.advance_min) : 30,
       _isMakeup: true,
       _makeupEvt: ev,
+      _cancelEvt: cancelEvt,
     };
   });
 
@@ -746,9 +748,25 @@ function renderScheduleGrid() {
             const teacherHtml = cleanTeacher ? `<span>👤 ${escapeHtml(cleanTeacher)}</span>` : "";
             const locHtml = cleanLoc ? `<span>📍 ${escapeHtml(cleanLoc)}</span>` : "";
             let badgeLabel = isActive ? weeksText : `[非本周] ${weeksText}`;
+            const cancelGroupId = (cancelEvt && cancelEvt.reschedule_group_id) || "";
+            const isRescheduledCancel = Boolean(
+              isCancelledSlot &&
+                cancelGroupId &&
+                (cancelEvt.target_date ||
+                  (state.events || []).some(
+                    (ev) => ev.type === "makeup_course" && ev.reschedule_group_id === cancelGroupId
+                  ))
+            );
             if (isCancelledSlot) {
               const tdStr = String(cancelEvt.target_date || "").trim();
-              badgeLabel = tdStr ? `↪️ 已调至 ${tdStr.slice(5)}` : "🚫 已停课";
+              const cNote = String(cancelEvt.note || "").trim();
+              badgeLabel = tdStr
+                ? `↪️ 已调至 ${tdStr.slice(5)}`
+                : cNote.includes("请假")
+                ? "🚫 已请假"
+                : cNote.includes("假")
+                ? `🏖️ ${cNote.slice(0, 8)}`
+                : "🚫 已停课";
             } else if (isMakeupSlot) {
               const odStr = String(makeupEvt.origin_date || "").trim();
               badgeLabel = odStr ? `🔄 由 ${odStr.slice(5)} 调入` : "🔄 调课";
@@ -763,14 +781,17 @@ function renderScheduleGrid() {
             const advMin = course.advance_min !== undefined && course.advance_min !== null ? Number(course.advance_min) : 30;
             const advLabel = advMin === 0 ? "准点 (0分钟)" : `提前 ${advMin} 分钟`;
             const remindCornerHtml = isCancelledSlot
-              ? `<span class="course-remind-corner" title="该节次已停课/调走">🚫</span>`
+              ? `<span class="course-remind-corner" title="该节次已停课/请假">🚫</span>`
               : course.remind === false
               ? `<span class="course-remind-corner" title="此课程闹钟已关闭（AI 仍知晓）">🔕</span>`
               : `<span class="course-remind-corner" title="${advLabel}提醒">🔔</span>`;
 
-            const undoGroupId = (isMakeupSlot && makeupEvt.reschedule_group_id) || (isCancelledSlot && cancelEvt.reschedule_group_id) || "";
+            const undoGroupId =
+              (isMakeupSlot && makeupEvt.reschedule_group_id) || (isRescheduledCancel ? cancelGroupId : "");
             const undoBtnHtml = undoGroupId
               ? `<button type="button" class="course-undo-pill" title="一键撤销本次调课并恢复原课表">↩️ 撤销</button>`
+              : isCancelledSlot && cancelEvt?.id
+              ? `<button type="button" class="course-undo-pill" title="恢复本周这节课正常上课">↩️ 恢复</button>`
               : "";
 
             card.innerHTML = `
@@ -810,6 +831,11 @@ function renderScheduleGrid() {
               undoBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
                 handleUndoReschedule(undoGroupId, course.name);
+              });
+            } else if (undoBtn && isCancelledSlot && cancelEvt?.id) {
+              undoBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                handleRestoreCancelledCourse(cancelEvt.id, course.name);
               });
             }
 
@@ -1016,20 +1042,49 @@ function openCourseModal(course = null, prefill = {}) {
 
     const cancelEvt = course._cancelEvt || null;
     const rsGroupId = cancelEvt?.reschedule_group_id || "";
+    const isRescheduledCancel = Boolean(
+      cancelEvt &&
+        rsGroupId &&
+        (cancelEvt.target_date ||
+          (state.events || []).some(
+            (ev) => ev.type === "makeup_course" && ev.reschedule_group_id === rsGroupId
+          ))
+    );
+    const cancelSingleBtn = document.getElementById("cancelSingleCourseBtn");
     if (noticeEl) {
-      if (cancelEvt && rsGroupId) {
+      if (isRescheduledCancel) {
         noticeEl.textContent = `ℹ️ 本周该节次已临时调至 ${cancelEvt.target_date || "其他日期"}，下方表单修改将影响整学期固定课表。`;
         noticeEl.style.display = "block";
       } else if (cancelEvt) {
-        noticeEl.textContent = `ℹ️ 本周该节次已标记停课，下方表单修改将影响整学期固定课表。`;
+        noticeEl.textContent = `ℹ️ 本周该节次已标记停课/请假（${cancelEvt.note || "停课"}），下方表单修改将影响整学期固定课表。`;
         noticeEl.style.display = "block";
       } else {
         noticeEl.style.display = "none";
       }
     }
 
+    if (cancelSingleBtn) {
+      if (cancelEvt) {
+        cancelSingleBtn.textContent = "↩️ 恢复本周上课";
+        cancelSingleBtn.style.display = "inline-flex";
+        cancelSingleBtn.onclick = async () => {
+          closeModal("courseModal");
+          await handleRestoreCancelledCourse(cancelEvt.id, course.name);
+        };
+      } else {
+        cancelSingleBtn.textContent = "🚫 仅本日请假/停课";
+        cancelSingleBtn.style.display = "inline-flex";
+        cancelSingleBtn.onclick = async () => {
+          const { byDay } = getWeekDateMap(state.selectedWeek);
+          const targetDate = byDay[course.day_of_week] || formatDateYMD(new Date());
+          closeModal("courseModal");
+          await handleCancelSingleCourse(course.id, course.name, targetDate, "请假");
+        };
+      }
+    }
+
     if (rescheduleBtn) {
-      if (cancelEvt && rsGroupId) {
+      if (isRescheduledCancel) {
         rescheduleBtn.textContent = "🔄 修改本次调课";
         rescheduleBtn.style.display = "inline-flex";
         rescheduleBtn.onclick = () => {
@@ -1059,6 +1114,11 @@ function openCourseModal(course = null, prefill = {}) {
       }
     }
   } else {
+    const cancelSingleBtn = document.getElementById("cancelSingleCourseBtn");
+    if (cancelSingleBtn) {
+      cancelSingleBtn.style.display = "none";
+      cancelSingleBtn.onclick = null;
+    }
     titleEl.textContent = prefill.name ? `为《${prefill.name}》增加上课时段` : "添加固定课程";
     if (noticeEl) noticeEl.style.display = "none";
     document.getElementById("courseIdInput").value = "";
@@ -1446,6 +1506,173 @@ async function handleUndoReschedule(groupIdOrEventId, label = "") {
     showToast(data?.message || `已撤销《${label}》调课`, "success");
   } catch (err) {
     showToast(`撤销调课失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleCancelSingleCourse(courseId, courseName, targetDate, note = "请假") {
+  try {
+    const res = await callBridgeApi("course/reschedule", "POST", {
+      action: "cancel_single",
+      course_id: courseId,
+      course_name: courseName,
+      date: targetDate || state.todayDate,
+      note: note || "请假",
+      view_date: state.todayDate,
+    });
+    const data = res?.data || res;
+    if (Array.isArray(data?.events)) state.events = data.events;
+    if (data?.today_overview && state.todayDate === formatDateYMD(new Date())) state.dayOverview = data.today_overview;
+    if (data?.day_overview) state.dayOverview = data.day_overview;
+    renderScheduleGrid();
+    renderEventsList();
+    renderTodayView();
+    showToast(data?.message || `已标记《${courseName}》请假停课`, "success");
+  } catch (err) {
+    showToast(`停课标记失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleRestoreCancelledCourse(eventId, label = "") {
+  try {
+    const res = await callBridgeApi("course/reschedule", "POST", {
+      action: "restore_cancel",
+      event_id: eventId,
+      view_date: state.todayDate,
+    });
+    const data = res?.data || res;
+    if (Array.isArray(data?.events)) state.events = data.events;
+    if (Array.isArray(data?.trash)) state.trash = data.trash;
+    if (data?.today_overview && state.todayDate === formatDateYMD(new Date())) state.dayOverview = data.today_overview;
+    if (data?.day_overview) state.dayOverview = data.day_overview;
+    renderScheduleGrid();
+    renderEventsList();
+    renderTodayView();
+    renderTrashList();
+    showToast(data?.message || `已恢复《${label}》上课`, "success");
+  } catch (err) {
+    showToast(`恢复上课失败: ${err.message || err}`, "error");
+  }
+}
+
+function openCancelDayCoursesModal(defaultFromDate = "") {
+  const modal = document.getElementById("cancelDayCoursesModal");
+  if (!modal) return;
+  const fromInp = document.getElementById("cdFromDate");
+  const toInp = document.getElementById("cdToDate");
+  const noteInp = document.getElementById("cdNote");
+  const effDate = defaultFromDate || state.todayDate || formatDateYMD(new Date());
+  if (fromInp) fromInp.value = effDate;
+  if (toInp) toInp.value = "";
+  if (noteInp && !noteInp.value.trim()) noteInp.value = "放假停课";
+  modal.style.display = "flex";
+  refreshCancelDayPreview();
+}
+
+async function refreshCancelDayPreview() {
+  const box = document.getElementById("cancelDayPreviewBox");
+  const from_date = document.getElementById("cdFromDate")?.value;
+  const to_date = document.getElementById("cdToDate")?.value;
+  const note = document.getElementById("cdNote")?.value.trim() || "放假停课";
+  if (!box) return;
+  if (!from_date) {
+    box.textContent = "请选择开始日期以预览受影响课程...";
+    return;
+  }
+  if (to_date && to_date < from_date) {
+    box.textContent = "⚠️ 结束日期不能早于开始日期";
+    return;
+  }
+  box.textContent = "正在统计当天/区间课程...";
+  try {
+    const res = await callBridgeApi("course/reschedule", "POST", {
+      action: "cancel_day",
+      from_date,
+      to_date,
+      note,
+      dry_run: true,
+    });
+    const pv = res?.data?.preview || res?.preview;
+    if (!pv) return;
+    const affected = Array.isArray(pv.affected) ? pv.affected : [];
+    const lines = affected.length
+      ? affected
+          .slice(0, 10)
+          .map((a) => `• ${escapeHtml(a.date)} ${escapeHtml(a.start_time || "")}《${escapeHtml(a.title)}》`)
+          .join("<br/>") + (affected.length > 10 ? `<br/>... 等共 ${affected.length} 节` : "")
+      : "（该日期范围内暂无可停课课程）";
+    box.innerHTML = `<div><strong>${escapeHtml(pv.summary || "")}</strong></div><div style="margin-top:6px;">${lines}</div>`;
+  } catch (err) {
+    box.textContent = `预览失败: ${err.message || err}`;
+  }
+}
+
+async function handleCancelDayCoursesSubmit(e) {
+  e.preventDefault();
+  const from_date = document.getElementById("cdFromDate")?.value;
+  const to_date = document.getElementById("cdToDate")?.value;
+  const note = document.getElementById("cdNote")?.value.trim() || "放假停课";
+  if (!from_date) return showToast("请选择开始日期", "error");
+  try {
+    const res = await callBridgeApi("course/reschedule", "POST", {
+      action: "cancel_day",
+      from_date,
+      to_date,
+      note,
+      dry_run: false,
+      view_date: state.todayDate,
+    });
+    const data = res?.data || res;
+    if (Array.isArray(data?.events)) state.events = data.events;
+    if (data?.today_overview && state.todayDate === formatDateYMD(new Date())) state.dayOverview = data.today_overview;
+    if (data?.day_overview) state.dayOverview = data.day_overview;
+    closeModal("cancelDayCoursesModal");
+    renderScheduleGrid();
+    renderEventsList();
+    renderTodayView();
+    showToast(data?.message || "已完成放假停课标记", "success");
+  } catch (err) {
+    showToast(`放假停课失败: ${err.message || err}`, "error");
+  }
+}
+
+function openDayCourseMetaModal(item) {
+  const modal = document.getElementById("dayCourseMetaModal");
+  if (!modal || !item) return;
+  document.getElementById("dcmCourseId").value = item.id || "";
+  document.getElementById("dcmTitle").textContent = `${item.title || ""}（${state.todayDate}）`;
+  document.getElementById("dcmLocation").value = item.day_override_has_location ? item.location || "" : "";
+  document.getElementById("dcmNote").value = item.day_override_has_note ? item.note || "" : "";
+  modal.style.display = "flex";
+}
+
+async function handleDayCourseMetaSubmit(e) {
+  e.preventDefault();
+  const id = document.getElementById("dcmCourseId")?.value.trim();
+  const location = document.getElementById("dcmLocation")?.value.trim() || "";
+  const note = document.getElementById("dcmNote")?.value.trim() || "";
+  if (!id) return;
+  try {
+    const res = await callBridgeApi("course/toggle", "POST", {
+      id,
+      scope: "day",
+      date: state.todayDate,
+      location,
+      note,
+    });
+    const data = res?.data || res;
+    if (data.day_overview) {
+      state.dayOverview = data.day_overview;
+    } else if (data.today_overview && state.todayDate === formatDateYMD(new Date())) {
+      state.dayOverview = data.today_overview;
+    } else {
+      await loadDayOverview();
+    }
+    syncAdvanceStatsFromPayload(data);
+    closeModal("dayCourseMetaModal");
+    renderTodayView();
+    showToast(data.message || "已仅今日更新教室/备注", "success");
+  } catch (err) {
+    showToast(`修改失败: ${err.message || err}`, "error");
   }
 }
 
@@ -2039,11 +2266,17 @@ function renderEventsList() {
     const isCancel = evt.type === "cancel_course";
     const isMakeup = evt.type === "makeup_course";
     const isCourseAdjust = isCancel || isMakeup;
-    const hasRescheduleGroup = Boolean(evt.reschedule_group_id);
+    const rawGroupId = String(evt.reschedule_group_id || "");
+    const hasRescheduleGroup = Boolean(
+      rawGroupId && (isMakeup || evt.target_date || !rawGroupId.startsWith("hol_"))
+    );
+    const isHolidayCancel = Boolean(isCancel && !hasRescheduleGroup && (rawGroupId.startsWith("hol_") || String(evt.note || "").includes("假")));
     const tagClass = isCancel ? "cancel" : isMakeup ? "makeup" : "custom";
     const tagLabel = isCancel
       ? hasRescheduleGroup
         ? "↪️ 调课停课"
+        : isHolidayCancel
+        ? "🏖️ 放假/请假"
         : "🚫 停课标记"
       : isMakeup
       ? "🔄 调入补课"
@@ -2059,6 +2292,17 @@ function renderEventsList() {
         : "🕒 全天";
     const locPart = evt.location ? `📍 ${escapeHtml(evt.location)}` : "";
     const notePart = evt.note ? `💬 ${escapeHtml(evt.note)}` : "";
+    const isDdl = !isCourseAdjust && (Boolean(evt.is_important) || Number(evt.remind_days_before || 0) > 0);
+    let ddlBadgeHtml = "";
+    if (isDdl && !evt.done && evt.date) {
+      const todayYmd = formatDateYMD(new Date());
+      if (evt.date >= todayYmd) {
+        const diffDays = Math.round((parseDateYMD(evt.date) - parseDateYMD(todayYmd)) / 86400000);
+        const dayHint = diffDays === 0 ? "今天" : `剩${diffDays}天`;
+        const preHint = Number(evt.remind_days_before || 0) > 0 ? `·提前${evt.remind_days_before}天` : "";
+        ddlBadgeHtml = `<span class="ddl-badge">⭐ DDL · ${dayHint}${preHint}</span>`;
+      }
+    }
 
     const row = document.createElement("div");
     row.className = `event-row ${evt.done ? "is-muted-done" : ""}`;
@@ -2072,6 +2316,7 @@ function renderEventsList() {
           <div class="event-title-line">
             <span class="event-type-tag ${tagClass}">${tagLabel}</span>
             <span class="event-title-text">${escapeHtml(evt.title)}</span>
+            ${ddlBadgeHtml}
           </div>
           <div class="event-meta-line">
             ${timePart ? `<span>${timePart}</span>` : ""}
@@ -2174,6 +2419,8 @@ async function handleQuickEventSubmit(e) {
   const advance_min = document.getElementById("evtAdvance")
     ? parseAdvanceMinutes(document.getElementById("evtAdvance").value, state.settings?.default_schedule_advance_min ?? 30)
     : 30;
+  const is_important = Boolean(document.getElementById("evtImportant")?.checked);
+  const remind_days_before = Math.max(0, Math.min(30, parseInt(document.getElementById("evtRemindDays")?.value || "0", 10) || 0));
 
   if (!date || !title) {
     showToast("请填写生效日期与标题", "error");
@@ -2194,11 +2441,15 @@ async function handleQuickEventSubmit(e) {
         note,
         remind: type === "cancel_course" ? false : remind,
         advance_min,
+        is_important: type === "cancel_course" ? false : is_important,
+        remind_days_before: type === "cancel_course" ? 0 : remind_days_before,
       },
     });
     showToast("日程/调课记录已保存", "success");
     document.getElementById("evtTitle").value = "";
     document.getElementById("evtNote").value = "";
+    if (document.getElementById("evtImportant")) document.getElementById("evtImportant").checked = false;
+    if (document.getElementById("evtRemindDays")) document.getElementById("evtRemindDays").value = "0";
     await Promise.all([loadEvents(), loadDayOverview()]);
   } catch (err) {
     showToast(`保存日程失败: ${err.message || err}`, "error");
@@ -2770,6 +3021,13 @@ function bindUIEvents() {
   document.getElementById("rsEndPeriod")?.addEventListener("change", refreshRescheduleConflictBanner);
   document.getElementById("rsToDate")?.addEventListener("change", refreshRescheduleConflictBanner);
   document.getElementById("openMoveDayModalBtn")?.addEventListener("click", openMoveDayCoursesModal);
+  document.getElementById("openCancelDayModalBtn")?.addEventListener("click", () => openCancelDayCoursesModal(formatDateYMD(new Date())));
+  document.getElementById("openTodayHolidayBtn")?.addEventListener("click", () => openCancelDayCoursesModal(state.todayDate));
+  document.getElementById("cancelDayCoursesForm")?.addEventListener("submit", handleCancelDayCoursesSubmit);
+  document.getElementById("cdFromDate")?.addEventListener("change", refreshCancelDayPreview);
+  document.getElementById("cdToDate")?.addEventListener("change", refreshCancelDayPreview);
+  document.getElementById("cdNote")?.addEventListener("input", refreshCancelDayPreview);
+  document.getElementById("dayCourseMetaForm")?.addEventListener("submit", handleDayCourseMetaSubmit);
   document.getElementById("moveDayCoursesForm")?.addEventListener("submit", handleMoveDayCoursesSubmit);
   document.getElementById("mdFromDate")?.addEventListener("change", refreshMoveDayPreview);
   document.getElementById("mdToDate")?.addEventListener("change", refreshMoveDayPreview);
@@ -2839,6 +3097,8 @@ function bindUIEvents() {
   document.getElementById("evtType").addEventListener("change", (e) => {
     const isCancel = e.target.value === "cancel_course";
     document.getElementById("evtTargetCourseGroup").style.display = isCancel ? "flex" : "none";
+    const impRow = document.getElementById("evtImportantRow");
+    if (impRow) impRow.style.display = isCancel ? "none" : "flex";
     document.getElementById("evtTitleLabel").textContent = isCancel
       ? "停课课程名称 *"
       : "日程标题 *";
@@ -3420,6 +3680,8 @@ async function handleTodayQuickScheduleSubmit(e) {
     document.getElementById("tqsAdvance").value,
     state.settings?.default_schedule_advance_min ?? 30
   );
+  const is_important = Boolean(document.getElementById("tqsImportant")?.checked);
+  const remind_days_before = Math.max(0, Math.min(30, parseInt(document.getElementById("tqsRemindDays")?.value || "0", 10) || 0));
   if (!title) return showToast("请填写日程内容", "error");
 
   try {
@@ -3435,11 +3697,15 @@ async function handleTodayQuickScheduleSubmit(e) {
         note,
         remind,
         advance_min,
+        is_important,
+        remind_days_before,
       },
     });
     document.getElementById("tqsTitle").value = "";
     document.getElementById("tqsLocation").value = "";
     document.getElementById("tqsNote").value = "";
+    if (document.getElementById("tqsImportant")) document.getElementById("tqsImportant").checked = false;
+    if (document.getElementById("tqsRemindDays")) document.getElementById("tqsRemindDays").value = "0";
     closeModal("quickScheduleModal");
     showToast("已记入当日日程", "success");
     await Promise.all([loadEvents(), loadDayOverview()]);
@@ -3651,6 +3917,31 @@ function renderTodayView() {
     bannerEl.textContent = ov.context_banner || "（切换到今天可预览实时状态看板）";
   }
 
+  const cdStripEl = document.getElementById("todayCountdownStrip");
+  if (cdStripEl) {
+    const cdList = (Array.isArray(ov.countdown_items) ? ov.countdown_items : []).filter((c) => Number(c.days_left) >= 0);
+    if (cdList.length) {
+      cdStripEl.style.display = "flex";
+      cdStripEl.innerHTML = `<span class="muted-subtip" style="font-weight:600;">⏳ 重要日程/DDL 倒计时：</span>`;
+      for (const cd of cdList.slice(0, 6)) {
+        const dLeft = Number(cd.days_left);
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = `countdown-chip ${dLeft <= 2 ? "is-urgent" : ""}`;
+        chip.title = `${cd.date} · 点击编辑日程`;
+        chip.textContent = `⭐ ${cd.title}（${dLeft === 0 ? "今天" : `剩${dLeft}天`}）`;
+        chip.addEventListener("click", () => {
+          const matchedEvt = (state.events || []).find((ev) => ev.id === cd.id);
+          if (matchedEvt) openEditEventModal(matchedEvt);
+        });
+        cdStripEl.appendChild(chip);
+      }
+    } else {
+      cdStripEl.style.display = "none";
+      cdStripEl.innerHTML = "";
+    }
+  }
+
   if (!items.length) {
     timelineEl.classList.remove("timeline-track-list");
     timelineEl.innerHTML = `<div class="empty-state">${
@@ -3718,6 +4009,8 @@ function renderTodayView() {
       if (item.day_override_has_remind) overrideParts.push("开关");
       if (item.day_override_has_advance) overrideParts.push("提前时间");
       if (item.day_override_has_time) overrideParts.push("今日时间");
+      if (item.day_override_has_location) overrideParts.push("教室");
+      if (item.day_override_has_note) overrideParts.push("备注");
     }
     const overrideDetail = overrideParts.length ? `仅今日修改了${overrideParts.join("、")}` : "仅今日临时修改";
     const overrideTitle = item.bypass_module_off
@@ -3799,14 +4092,33 @@ function renderTodayView() {
           ${
             !isCourse
               ? `<button type="button" class="btn btn-outline btn-xs tl-done-btn">${isDone ? "恢复" : isDaily ? "✓ 打卡" : "✓ 完成"}</button>`
-              : ov.is_today
-              ? `<button type="button" class="btn btn-outline btn-xs tl-early-end-btn" title="仅今日标记这节课提前结束（立刻归入已完成清单并同步给 AI，不影响固定课表）">${
-                  item.status === "ongoing" ? "✓ 提前下课" : "✓ 提前结束"
-                }</button>`
-              : ""
+              : `
+                <button type="button" class="btn btn-ghost btn-xs tl-course-meta-btn" title="仅今日临时修改教室或添加备注（不影响课表模板）">📍 改教室/备注</button>
+                <button type="button" class="btn btn-ghost btn-xs tl-course-cancel-btn" title="仅今天这节课请假或停课，不影响下周">🚫 请假</button>
+                ${
+                  ov.is_today
+                    ? `<button type="button" class="btn btn-outline btn-xs tl-early-end-btn" title="仅今日标记这节课提前结束（立刻归入已完成清单并同步给 AI，不影响固定课表）">${
+                        item.status === "ongoing" ? "✓ 提前下课" : "✓ 提前结束"
+                      }</button>`
+                    : ""
+                }
+              `
           }
         `
-            : `<span class="slot-meta-text">${escapeHtml(item.status_label || "已停课")}</span>`
+            : `<span class="slot-meta-text">${escapeHtml(
+                (() => {
+                  const lbl = String(item.status_label || "已停课").trim();
+                  const nt = String(item.note || "").trim();
+                  if (!nt || nt === lbl || (lbl === "已请假" && nt === "请假") || (lbl === "已停课" && nt === "临时停课")) {
+                    return lbl;
+                  }
+                  return `${lbl} · ${nt}`;
+                })()
+              )}</span>${
+                item.cancel_event_id
+                  ? `<button type="button" class="btn btn-outline btn-xs tl-restore-cancel-btn" title="恢复当天这节课正常上课">↩️ 恢复</button>`
+                  : ""
+              }`
         }
       </div>
     `;
@@ -3859,10 +4171,22 @@ function renderTodayView() {
           }
         });
       } else {
+        row.querySelector(".tl-course-meta-btn")?.addEventListener("click", () => {
+          openDayCourseMetaModal(item);
+        });
+        row.querySelector(".tl-course-cancel-btn")?.addEventListener("click", () => {
+          handleCancelSingleCourse(item.id, item.title, state.todayDate, "请假");
+        });
         row.querySelector(".tl-early-end-btn")?.addEventListener("click", () => {
           toggleCourseEarlyEnd(item.id, true);
         });
       }
+    } else {
+      row.querySelector(".tl-restore-cancel-btn")?.addEventListener("click", () => {
+        if (item.cancel_event_id) {
+          handleRestoreCancelledCourse(item.cancel_event_id, item.title);
+        }
+      });
     }
 
     timelineEl.appendChild(row);
@@ -3891,10 +4215,11 @@ async function handleMemoAddSubmit(e, inputId) {
   }
 }
 
-async function handleMemoOp(action, id, done = null) {
+async function handleMemoOp(action, id, done = null, pinned = null) {
   try {
     const payload = { action, id };
     if (done !== null) payload.done = done;
+    if (pinned !== null) payload.pinned = pinned;
     const res = await callBridgeApi("memos", "POST", payload);
     const data = res?.data || res;
     if (Array.isArray(data.memos)) state.memos = data.memos;
@@ -3907,6 +4232,8 @@ async function handleMemoOp(action, id, done = null) {
     renderTodayView();
     if (action === "delete") {
       showToast("备忘已移入回收站", "success");
+    } else if (action === "pin" && data.message) {
+      showToast(data.message, "success");
     }
   } catch (err) {
     showToast(`备忘操作失败: ${err.message || err}`, "error");
@@ -3917,7 +4244,17 @@ function renderMemosLists() {
   const todayListEl = document.getElementById("todayMemoList");
   const tabListEl = document.getElementById("tabMemosList");
   const counterEl = document.getElementById("memosCounter");
-  const unfinished = state.memos.filter((m) => !m.done);
+  const unfinished = state.memos
+    .filter((m) => !m.done)
+    .slice()
+    .sort((a, b) => (a.pinned ? 0 : 1) - (b.pinned ? 0 : 1));
+  const sortedAll = state.memos
+    .slice()
+    .sort((a, b) => {
+      const doneDiff = (a.done ? 1 : 0) - (b.done ? 1 : 0);
+      if (doneDiff !== 0) return doneDiff;
+      return (a.pinned ? 0 : 1) - (b.pinned ? 0 : 1);
+    });
   if (counterEl) counterEl.textContent = String(unfinished.length);
 
   const renderInto = (el, items, emptyTip) => {
@@ -3928,20 +4265,30 @@ function renderMemosLists() {
     }
     el.innerHTML = "";
     for (const m of items) {
+      const isPinned = Boolean(m.pinned) && !m.done;
       const row = document.createElement("div");
-      row.className = `event-row ${m.done ? "is-muted-done" : ""}`;
+      row.className = `event-row ${m.done ? "is-muted-done" : ""} ${isPinned ? "is-pinned-memo" : ""}`;
       row.innerHTML = `
         <div class="event-info-main">
           <div class="event-title-line">
+            ${isPinned ? `<span title="已置顶，优先进入 AI 视角">📌</span>` : ""}
             <span class="event-title-text" style="${m.done ? "text-decoration:line-through" : ""}">${escapeHtml(m.content)}</span>
           </div>
           <div class="event-meta-line"><span>🕒 ${escapeHtml(m.created_at || "")}</span></div>
         </div>
         <div class="timeline-controls">
+          ${
+            !m.done
+              ? `<button type="button" class="btn btn-ghost btn-xs memo-pin-btn ${isPinned ? "is-active" : ""}" title="${
+                  isPinned ? "取消置顶" : "置顶备忘（排在最前并优先进入 AI 看板）"
+                }">${isPinned ? "取消置顶" : "📌 置顶"}</button>`
+              : ""
+          }
           <button type="button" class="btn btn-outline btn-xs memo-toggle-btn">${m.done ? "恢复" : "✓ 完成"}</button>
           <button type="button" class="btn btn-ghost btn-xs memo-del-btn">删</button>
         </div>
       `;
+      row.querySelector(".memo-pin-btn")?.addEventListener("click", () => handleMemoOp("pin", m.id, null, !m.pinned));
       row.querySelector(".memo-toggle-btn").addEventListener("click", () => handleMemoOp("toggle", m.id, !m.done));
       row.querySelector(".memo-del-btn").addEventListener("click", () => handleMemoOp("delete", m.id));
       el.appendChild(row);
@@ -3949,7 +4296,7 @@ function renderMemosLists() {
   };
 
   renderInto(todayListEl, unfinished, "暂无未完成备忘");
-  renderInto(tabListEl, state.memos, "暂无备忘录记录");
+  renderInto(tabListEl, sortedAll, "暂无备忘录记录");
 }
 
 async function handleTodayDailyTaskSubmit(e) {
@@ -5085,6 +5432,12 @@ function openEditEventModal(evt) {
   document.getElementById("editEvtAdvance").value = String(
     evt.advance_min !== undefined && evt.advance_min !== null ? Number(evt.advance_min) : 30
   );
+  if (document.getElementById("editEvtImportant")) {
+    document.getElementById("editEvtImportant").checked = Boolean(evt.is_important);
+  }
+  if (document.getElementById("editEvtRemindDays")) {
+    document.getElementById("editEvtRemindDays").value = String(Number(evt.remind_days_before || 0));
+  }
   modal.style.display = "flex";
 }
 
@@ -5103,10 +5456,28 @@ async function handleEditEventSubmit(e) {
     document.getElementById("editEvtAdvance").value,
     state.settings?.default_schedule_advance_min ?? 30
   );
+  const is_important = Boolean(document.getElementById("editEvtImportant")?.checked);
+  const remind_days_before = Math.max(
+    0,
+    Math.min(30, parseInt(document.getElementById("editEvtRemindDays")?.value || "0", 10) || 0)
+  );
   try {
     const res = await callBridgeApi("events/save", "POST", {
       action: "save",
-      event: { id, date, type: "custom_event", title, start_time, end_time, location, note, remind, advance_min },
+      event: {
+        id,
+        date,
+        type: "custom_event",
+        title,
+        start_time,
+        end_time,
+        location,
+        note,
+        remind,
+        advance_min,
+        is_important,
+        remind_days_before,
+      },
     });
     const data = res?.data || res;
     if (Array.isArray(data.events)) state.events = data.events;

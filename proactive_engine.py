@@ -1317,16 +1317,15 @@ class ProactiveEngine:
 
     def _collect_hard_reminder_candidates_sync(
         self, now: datetime
-    ) -> Tuple[Optional[str], Dict[str, Any], List[Tuple[datetime, Dict[str, Any]]]]:
+    ) -> Tuple[Optional[str], Dict[str, Any], List[Tuple[datetime, Dict[str, Any]]], List[Dict[str, Any]]]:
         settings = self.storage.get_runtime_settings(self.plugin_config)
-        if settings.get("mute_hard_reminders_in_quiet") and self.manager.is_in_quiet_hours(
-            settings.get("quiet_hours", ""), now
-        ):
-            return None, settings, []
+        in_quiet = self.manager.is_in_quiet_hours(settings.get("quiet_hours", ""), now)
+        if settings.get("mute_hard_reminders_in_quiet") and in_quiet:
+            return None, settings, [], []
 
         target_umo = self.storage.get_target_umo()
         if not target_umo:
-            return None, settings, []
+            return None, settings, [], []
 
         raw_dates = [now.date()]
         if now.hour >= 22:
@@ -1342,13 +1341,47 @@ class ProactiveEngine:
                 base_dt=now,
             )
             dates_to_check.append((datetime(target_d.year, target_d.month, target_d.day), ov))
-        return target_umo, settings, dates_to_check
+
+        ddl_candidates: List[Dict[str, Any]] = []
+        today_str = now.strftime("%Y-%m-%d")
+        if (
+            settings.get("enable_schedule_reminders", True)
+            and now.hour >= 9
+            and not in_quiet
+            and not self.storage.is_date_muted(today_str)
+        ):
+            today_d = now.date()
+            for ev in self.storage.load_events():
+                if ev.type != "custom_event" or ev.done or not ev.remind:
+                    continue
+                days_before = int(getattr(ev, "remind_days_before", 0) or 0)
+                if days_before <= 0 or not ev.date or ev.date <= today_str:
+                    continue
+                try:
+                    ev_d = datetime.strptime(ev.date, "%Y-%m-%d").date()
+                except ValueError:
+                    continue
+                days_left = (ev_d - today_d).days
+                if days_left == days_before or (days_before > 1 and days_left == 1):
+                    ddl_candidates.append(
+                        {
+                            "id": ev.id,
+                            "title": ev.title,
+                            "date": ev.date,
+                            "start_time": ev.start_time,
+                            "location": ev.location,
+                            "note": ev.note,
+                            "days_left": days_left,
+                        }
+                    )
+
+        return target_umo, settings, dates_to_check, ddl_candidates
 
     async def _check_hard_reminders(self, now: datetime) -> List[str]:
-        target_umo, settings, dates_to_check = await asyncio.to_thread(
+        target_umo, settings, dates_to_check, ddl_candidates = await asyncio.to_thread(
             self._collect_hard_reminder_candidates_sync, now
         )
-        if not target_umo or not dates_to_check:
+        if not target_umo or (not dates_to_check and not ddl_candidates):
             return []
 
         today_str = now.strftime("%Y-%m-%d")
@@ -1400,8 +1433,9 @@ class ProactiveEngine:
                             f"现在距离上课{time_hint}，请用符合你当前人设的口吻自然地提醒对方准时上课（顺带留意调课教室变化）。"
                         )
                     else:
+                        day_note_str = f"，当日备注：{course['note']}" if course.get("note") else ""
                         reason = (
-                            f"课程准点提醒：用户在 {target_d_str} {course_span} 有一门固定课程《{course['title']}》{loc_str}，"
+                            f"课程准点提醒：用户在 {target_d_str} {course_span} 有一门固定课程《{course['title']}》{loc_str}{day_note_str}，"
                             f"现在距离上课{time_hint}，请用符合你当前人设的口吻自然地提醒对方准备上课。"
                         )
                     res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="course_alarm")
@@ -1524,6 +1558,36 @@ class ProactiveEngine:
                         )
                 finally:
                     self._inflight_keys.discard(dedup_key)
+
+        # 2b. 重要日程 / DDL 提前按天提醒（09:00 后、非免打扰、每天至多触发一次）
+        for ddl in ddl_candidates:
+            dedup_key = f"ddl:{ddl['id']}:{today_str}:d{ddl['days_left']}"
+            now_ts = now.timestamp()
+            if dedup_key in self._inflight_keys or await asyncio.to_thread(
+                self.storage.is_triggered, dedup_key, today_str, now_ts
+            ):
+                continue
+
+            self._inflight_keys.add(dedup_key)
+            try:
+                loc_str = f"（地点：{ddl['location']}）" if ddl.get("location") else ""
+                note_str = f"，备注：{ddl['note']}" if ddl.get("note") else ""
+                time_part = f" {ddl['start_time']}" if ddl.get("start_time") and ddl["start_time"] != "00:00" else ""
+                reason = (
+                    f"重要日程/DDL 提前提醒：距离用户在 {ddl['date']}{time_part} 安排的重要事项《{ddl['title']}》{loc_str}{note_str}"
+                    f" 还有 {ddl['days_left']} 天，请用你的人设自然且温柔地提前提醒对方早做准备。"
+                )
+                res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="schedule_alarm")
+                if res.get("ok"):
+                    await asyncio.to_thread(self.storage.mark_triggered, dedup_key, today_str, now_ts)
+                    self._failed_alarm_logged.pop(dedup_key, None)
+                    fired_keys.append(dedup_key)
+                else:
+                    await self._record_alarm_failure(
+                        dedup_key, "schedule_alarm", ddl.get("title", "重要日程"), res.get("message", ""), reason, now
+                    )
+            finally:
+                self._inflight_keys.discard(dedup_key)
 
         return fired_keys
 
@@ -2094,7 +2158,14 @@ class ProactiveEngine:
         else:
             daily_txt = "今日无周期任务"
 
-        memo_txt = "；".join(m["content"] for m in overview.get("memos", [])[:5]) or "无未完成备忘"
+        memo_txt = "；".join(
+            f"{'📌' if m.get('pinned') else ''}{m['content']}" for m in overview.get("memos", [])[:5]
+        ) or "无未完成备忘"
+        ddl_list = [x for x in (overview.get("countdown_items") or []) if 0 < int(x.get("days_left", -1)) <= 14]
+        ddl_line = ""
+        if ddl_list:
+            ddl_str = "；".join(f"{x['title']}（{x['date']}，剩 {x['days_left']} 天）" for x in ddl_list[:3])
+            ddl_line = f"- 近期重要日程/DDL 倒计时：{ddl_str}\n"
         eff_turns = min(20, max(1, int(context_turns or 4)))
         visible_turns = recent_turns[-(eff_turns * 2) :]
         formatted_turns: List[str] = []
@@ -2113,6 +2184,7 @@ class ProactiveEngine:
             f"【今日后续安排（尚未到点或进行中，到点自有本地闹钟，此刻勿提前催促）】\n{upcoming_txt}\n\n"
             f"【每日任务打卡与备忘录】\n"
             f"- 每日任务：{daily_txt}\n"
+            f"{ddl_line}"
             f"- 未完成备忘：{memo_txt}\n\n"
             f"【最近真实对话（最多 {eff_turns} 轮）】\n{turns_txt}"
         )

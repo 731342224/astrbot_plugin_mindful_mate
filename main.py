@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+from datetime import datetime
 from pathlib import Path
 import json
 from typing import Any, Dict, List, Optional
@@ -38,7 +39,7 @@ BANNER_PREFIX = "[实时状态看板 |"
     PLUGIN_NAME,
     "夜玄",
     "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生决策模型主动陪伴管家",
-    "2.14.1",
+    "2.15.2",
     "https://github.com/731342224/astrbot_plugin_mindful_mate",
 )
 class SchedulePlugin(Star):
@@ -59,7 +60,7 @@ class SchedulePlugin(Star):
 
         self._register_web_apis()
         logger.info(
-            f"[{PLUGIN_NAME}] v2.14.1 已初始化 | 数据目录: {self.storage.data_dir} | "
+            f"[{PLUGIN_NAME}] v2.15.2 已初始化 | 数据目录: {self.storage.data_dir} | "
             f"主动引擎: {'启用' if self.proactive_engine else '关闭'}"
         )
 
@@ -274,11 +275,13 @@ class SchedulePlugin(Star):
         note: str = "",
         enable_remind: Optional[bool] = None,
         advance_min: Optional[int] = None,
+        is_important: Optional[bool] = None,
+        remind_days_before: Optional[int] = None,
     ) -> str:
         """管理单次日程与无钟点备忘。
 
         Args:
-            action(string): add_schedule|update_schedule|complete_schedule|delete_schedule|add_memo|complete_memo|delete_memo
+            action(string): add_schedule|update_schedule|complete_schedule|delete_schedule|add_memo|complete_memo|pin_memo|unpin_memo|delete_memo
             title(string): 标题/关键词
             date_str(string): today|tomorrow|YYYY-MM-DD|星期
             start_time(string): 开始HH:MM(全天留空)
@@ -287,6 +290,8 @@ class SchedulePlugin(Star):
             note(string): 备注
             enable_remind(boolean): 闹钟开关,默认true
             advance_min(number): 提前分钟
+            is_important(boolean): 重要/DDL倒计时(add_memo时可置顶)
+            remind_days_before(number): 提前N天硬提醒(0~30)
         """
         raw = str(action or "add_schedule").strip().lower()
         act_map = {
@@ -300,6 +305,12 @@ class SchedulePlugin(Star):
             "delete": "delete_schedule",
             "remove": "delete_schedule",
             "memo": "add_memo",
+            "pin": "pin_memo",
+            "pin_memo": "pin_memo",
+            "top_memo": "pin_memo",
+            "unpin": "unpin_memo",
+            "unpin_memo": "unpin_memo",
+            "toggle_pin_memo": "toggle_pin_memo",
         }
         mapped = act_map.get(raw, raw)
         return await self._run_llm_action(
@@ -314,6 +325,8 @@ class SchedulePlugin(Star):
             enable_remind=enable_remind,
             advance_min=advance_min,
             today_only=False,
+            is_important=is_important,
+            remind_days_before=remind_days_before,
         )
 
     @llm_tool(name="manage_daily_task")
@@ -400,13 +413,13 @@ class SchedulePlugin(Star):
         today_only: bool = False,
         note: str = "",
     ) -> str:
-        """管理课表:调课/提前下课/停课/闹钟/改课。
+        """管理课表:调课/提前下课/停课恢复/闹钟/改课。
 
         Args:
-            action(string): reschedule_course(单节)|move_day_courses(整天)|undo_reschedule|end_course_early(提前下课)|undo_end_course_early|cancel_course(停课)|toggle_remind|update_course|add_course|delete_course
-            course_name(string): 课名/调课组ID
+            action(string): reschedule_course(单节)|move_day_courses(整天)|undo_reschedule|end_course_early(提前下课)|undo_end_course_early|cancel_course(停课/请假,note含请假=请假,课名空=全天)|restore_cancel(恢复停课)|toggle_remind|update_course|add_course|delete_course
+            course_name(string): 课名/组ID(全天放假或恢复可留空)
             date_str(string): 日期/原日期(today|周五|YYYY-MM-DD)
-            to_date(string): 目标日(下周一|YYYY-MM-DD)
+            to_date(string): 目标日/放假结束日(YYYY-MM-DD)
             reschedule_mode(string): move|replace|swap
             day_of_week(string): 星期1~7
             start_time(string): 上课HH:MM
@@ -416,7 +429,7 @@ class SchedulePlugin(Star):
             location(string): 教室
             enable_remind(boolean): 闹钟
             advance_min(number): 提前分
-            today_only(boolean): 仅今日
+            today_only(boolean): 仅今日(改教室/备注/闹钟不改课表)
             note(string): 备注
         """
         raw = str(action or "toggle_remind").strip().lower()
@@ -426,6 +439,17 @@ class SchedulePlugin(Star):
             "toggle_course_remind": "toggle_course_remind",
             "cancel": "cancel_course",
             "cancel_course": "cancel_course",
+            "leave": "cancel_course",
+            "ask_leave": "cancel_course",
+            "leave_course": "cancel_course",
+            "cancel_day": "cancel_day_courses",
+            "cancel_day_courses": "cancel_day_courses",
+            "holiday": "cancel_day_courses",
+            "restore_cancel": "restore_cancel",
+            "undo_cancel": "restore_cancel",
+            "uncancel": "restore_cancel",
+            "restore_course": "restore_cancel",
+            "restore_cancelled_course": "restore_cancel",
             "end_early": "end_course_early",
             "early_end": "end_course_early",
             "finish_early": "end_course_early",
@@ -458,6 +482,9 @@ class SchedulePlugin(Star):
             "create_profile": "create_profile",
         }
         mapped = act_map.get(raw, raw)
+        eff_note = note
+        if not str(eff_note or "").strip() and raw in ("leave", "ask_leave", "leave_course"):
+            eff_note = "请假"
         return await self._run_llm_action(
             "manage_course",
             action=mapped,
@@ -474,7 +501,7 @@ class SchedulePlugin(Star):
             from_week=None,
             location=location,
             teacher="",
-            note=note,
+            note=eff_note,
             enable_remind=enable_remind,
             advance_min=advance_min,
             today_only=today_only,
@@ -959,6 +986,23 @@ class SchedulePlugin(Star):
                             "today_overview": self.manager.get_today_overview(),
                             "advance_sync": self._build_advance_sync_stats(),
                         }
+                    if "location" in body or "note" in body:
+                        ov = self.manager.set_day_course_meta(
+                            date_str=resolved_d,
+                            course_id=target,
+                            location=body.get("location") if "location" in body else None,
+                            note=body.get("note") if "note" in body else None,
+                        )
+                        return {
+                            "status": "ok",
+                            "scope": "day",
+                            "date": resolved_d,
+                            "override": ov,
+                            "message": f"已仅更新 {resolved_d} 当天这节课的教室/备注（不改动固定课表）",
+                            "day_overview": self.manager.get_day_overview(date_str=resolved_d),
+                            "today_overview": self.manager.get_today_overview(),
+                            "advance_sync": self._build_advance_sync_stats(),
+                        }
                     ov = self.manager.toggle_day_course_remind(
                         date_str=resolved_d,
                         course_id=target,
@@ -1098,7 +1142,13 @@ class SchedulePlugin(Star):
                 payload = await asyncio.to_thread(
                     lambda: {
                         "status": "ok",
-                        "memos": [m.to_dict() for m in self.storage.load_memos()],
+                        "memos": [
+                            m.to_dict()
+                            for m in sorted(
+                                self.storage.load_memos(),
+                                key=lambda m: (1 if m.done else 0, 0 if m.pinned else 1),
+                            )
+                        ],
                         "today_overview": self.manager.get_today_overview(),
                     }
                 )
@@ -1116,17 +1166,27 @@ class SchedulePlugin(Star):
                         done=bool(body.get("done", True)),
                     )
                     msg = "已更新备忘状态"
+                elif action == "pin":
+                    memo = self.manager.toggle_memo_pin(
+                        target=str(body.get("id") or body.get("content") or ""),
+                        pinned=body.get("pinned") if "pinned" in body else None,
+                    )
+                    msg = "已置顶备忘" if memo.pinned else "已取消置顶"
                 elif action == "delete":
                     removed = self.manager.delete_memo(str(body.get("id") or body.get("content") or ""))
                     memo = removed[0] if removed else None
                     msg = "备忘已移入回收站"
                 else:
                     raise ValueError(f"不支持的备忘操作: {action}")
+                sorted_memos = sorted(
+                    self.storage.load_memos(),
+                    key=lambda m: (1 if m.done else 0, 0 if m.pinned else 1),
+                )
                 return {
                     "status": "ok",
                     "message": msg,
                     "memo": memo.to_dict() if memo else None,
-                    "memos": [m.to_dict() for m in self.storage.load_memos()],
+                    "memos": [m.to_dict() for m in sorted_memos],
                     "trash": self.manager.list_trash(),
                     "today_overview": self.manager.get_today_overview(),
                 }
@@ -1792,8 +1852,30 @@ class SchedulePlugin(Star):
                         target_id=str(body.get("group_id") or body.get("id") or body.get("target") or "").strip(),
                         move_to_trash=bool(body.get("move_to_trash", True)),
                     )
+                elif action == "cancel_single":
+                    ok, msg = self.manager.cancel_course(
+                        title=str(body.get("course_name") or body.get("title") or body.get("target") or "").strip(),
+                        course_id=str(body.get("course_id") or "").strip(),
+                        date_str=str(body.get("date") or body.get("from_date") or "today").strip(),
+                        note=str(body.get("note") or "请假").strip(),
+                    )
+                    res = {"ok": ok, "message": msg}
+                elif action == "cancel_day":
+                    dry_run = bool(body.get("dry_run", False))
+                    res = self.manager.cancel_day_courses(
+                        from_date=str(body.get("from_date") or body.get("date") or "today").strip(),
+                        to_date=str(body.get("to_date") or "").strip(),
+                        note=str(body.get("note") or "放假停课").strip(),
+                        dry_run=dry_run,
+                    )
+                    if dry_run:
+                        return {"status": "ok", "dry_run": True, "preview": res, "message": res.get("summary", "")}
+                elif action == "restore_cancel":
+                    res = self.manager.restore_cancelled_course(
+                        event_id=str(body.get("event_id") or body.get("id") or "").strip(),
+                    )
                 else:
-                    raise ValueError(f"不支持的调课操作 action='{action}'（可选：single / day / undo）")
+                    raise ValueError(f"不支持的调课操作 action='{action}'（可选：single / day / undo / cancel_single / cancel_day / restore_cancel）")
 
                 payload: Dict[str, Any] = {
                     "status": "ok",
@@ -1887,9 +1969,17 @@ class SchedulePlugin(Star):
                     if candidate_evt.type == "custom_event" and not self.manager._is_schedule_ended(candidate_evt):
                         event_payload["done"] = False
                         event_payload["reopened"] = False
+                        event_payload["completed_at"] = ""
                     else:
                         event_payload["done"] = existing.done
                         event_payload["reopened"] = existing.reopened
+                        event_payload["completed_at"] = existing.completed_at
+                elif "done" in event_payload:
+                    done_flag = _coerce_bool(event_payload["done"], False)
+                    if done_flag and not event_payload.get("completed_at"):
+                        event_payload["completed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    elif not done_flag:
+                        event_payload["completed_at"] = ""
 
                 saved_evt = self.storage.upsert_event(event_payload)
                 if existing is not None:

@@ -3380,3 +3380,81 @@ html[data-theme="dark"] .log-card-starred {
   color: #fbbf24;
   background: rgba(245, 158, 11, 0.16);
 }
+
+.today-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.today-countdown-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.countdown-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  background: var(--bg-card, #fff);
+  color: #b45309;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}
+
+.countdown-chip:hover {
+  transform: translateY(-1px);
+}
+
+.countdown-chip.is-urgent {
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #dc2626;
+}
+
+[data-theme="dark"] .countdown-chip {
+  color: #fbbf24;
+}
+
+[data-theme="dark"] .countdown-chip.is-urgent {
+  color: #f87171;
+}
+
+.ddl-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+  border: 1px solid rgba(245, 158, 11, 0.32);
+}
+
+[data-theme="dark"] .ddl-badge {
+  color: #fbbf24;
+}
+
+.is-pinned-memo {
+  border-left: 3px solid #f59e0b !important;
+  background: linear-gradient(90deg, rgba(245, 158, 11, 0.07) 0%, var(--bg-surface) 60%);
+}
+
+.memo-pin-btn.is-active {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #d97706;
+  background: rgba(245, 158, 11, 0.12);
+}

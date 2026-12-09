@@ -257,6 +257,9 @@ class ScheduleEvent:
     remind: bool = True
     advance_min: int = 30
     done: bool = False
+    completed_at: str = ""
+    is_important: bool = False
+    remind_days_before: int = 0
     custom_advance: bool = False
     reopened: bool = False
     reschedule_group_id: str = ""
@@ -276,6 +279,9 @@ class ScheduleEvent:
         self.remind = _coerce_bool(self.remind, default_remind)
         self.advance_min = min(180, _coerce_int(self.advance_min, 30, minimum=0))
         self.done = _coerce_bool(self.done, False)
+        self.completed_at = str(self.completed_at or "").strip()
+        self.is_important = _coerce_bool(self.is_important, False)
+        self.remind_days_before = min(30, _coerce_int(self.remind_days_before, 0, minimum=0))
         self.custom_advance = _coerce_bool(self.custom_advance, False)
         self.reopened = _coerce_bool(self.reopened, False)
         self.reschedule_group_id = str(self.reschedule_group_id or "").strip()
@@ -311,6 +317,9 @@ class ScheduleEvent:
             remind=_coerce_bool(data.get("remind"), default_remind),
             advance_min=min(180, _coerce_int(data.get("advance_min"), 30, minimum=0)),
             done=_coerce_bool(data.get("done"), False),
+            completed_at=str(data.get("completed_at", "")).strip(),
+            is_important=_coerce_bool(data.get("is_important"), False),
+            remind_days_before=min(30, _coerce_int(data.get("remind_days_before", 0), 0, minimum=0)),
             custom_advance=_coerce_bool(data.get("custom_advance"), False),
             reopened=_coerce_bool(data.get("reopened"), False),
             reschedule_group_id=str(data.get("reschedule_group_id", "")).strip(),
@@ -330,6 +339,7 @@ class MemoItem:
     id: str = ""
     content: str = ""
     done: bool = False
+    pinned: bool = False
     created_at: str = ""
     completed_at: str = ""
 
@@ -338,6 +348,7 @@ class MemoItem:
             self.id = f"memo_{_short_uuid()}"
         self.content = str(self.content or "").strip()
         self.done = _coerce_bool(self.done, False)
+        self.pinned = _coerce_bool(self.pinned, False)
         if not self.created_at:
             self.created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.completed_at = str(self.completed_at or "").strip()
@@ -351,6 +362,7 @@ class MemoItem:
             id=str(data.get("id", "")).strip() or f"memo_{_short_uuid()}",
             content=str(data.get("content", "")).strip(),
             done=_coerce_bool(data.get("done"), False),
+            pinned=_coerce_bool(data.get("pinned"), False),
             created_at=str(data.get("created_at", "")).strip(),
             completed_at=str(data.get("completed_at", "")).strip(),
         )
@@ -1828,6 +1840,10 @@ class ScheduleStorage:
         clear_time: bool = False,
         ended_at: Optional[str] = None,
         clear_ended_at: bool = False,
+        location: Optional[str] = None,
+        clear_location: bool = False,
+        note: Optional[str] = None,
+        clear_note: bool = False,
     ) -> Dict[str, Any]:
         d_key = str(date_str or "").strip()
         c_key = str(course_id or "").strip()
@@ -1867,6 +1883,22 @@ class ScheduleStorage:
                     entry["ended_at"] = clean_e
                 else:
                     entry.pop("ended_at", None)
+            if clear_location:
+                entry.pop("location", None)
+            elif location is not None:
+                clean_loc = str(location or "").strip()
+                if clean_loc:
+                    entry["location"] = clean_loc
+                else:
+                    entry.pop("location", None)
+            if clear_note:
+                entry.pop("note", None)
+            elif note is not None:
+                clean_note = str(note or "").strip()
+                if clean_note:
+                    entry["note"] = clean_note
+                else:
+                    entry.pop("note", None)
             if entry:
                 day_ov[c_key] = entry
                 all_ov[d_key] = day_ov
