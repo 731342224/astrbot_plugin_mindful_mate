@@ -11,10 +11,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-try:
-    import aiohttp
-except ImportError:
-    aiohttp = None
+import aiohttp
 
 from astrbot.api import logger
 from astrbot.api.event import MessageChain

@@ -4,6 +4,14 @@
 
 ---
 
+## [v2.15.3] - 2026-12-10
+### 🔧 修复 AstrBot v4.30.4 依赖核对与自动安装不触发的问题
+- **移除 `requirements.txt` 声明依赖的静默导入兜底**（[schedule_manager.py](schedule_manager.py)、[proactive_engine.py](proactive_engine.py)）：
+  - 将 `icalendar`、`dateutil`、`aiohttp` 改为顶层直接导入，不再用 `try ... except ImportError` 吞掉异常；
+  - 修复 AstrBot v4.30.4 加载插件后校验 `requirements.txt` 时因未抛出 `ModuleNotFoundError` 导致未自动安装 `icalendar` 并报红字错误（`star.star_manager:658`）的问题。
+
+---
+
 ## [v2.15.2] - 2026-12-09
 ### 🐛 修复对话中「请假 / 停课 / 恢复停课」名称匹配与状态回显问题
 - **消除全半角括号/空格导致的课程匹配失败**（[schedule_manager.py](schedule_manager.py)）：

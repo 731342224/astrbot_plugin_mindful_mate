@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./logo.png" alt="心跳日程伴侣封面" width="220" />
   <h1>💓 心跳日程伴侣 (<code>astrbot_plugin_mindful_mate</code>)</h1>
-  <p><b>v2.15.2</b> · 适配 <code>AstrBot &gt;= 4.16</code></p>
+  <p><b>v2.15.3</b> · 适配 <code>AstrBot &gt;= 4.16</code></p>
   <p>集 <b>固定课表 · 单次日程 · 周期任务与详细要求 · 今日已完成清单 · 回收站 · 原生 Jev / Kev-4B 主动陪伴</b> 于一体的四模块全生命周期日程伴侣，采用极简四界面设计集成于 AstrBot 单侧边栏。</p>
 </div>
 

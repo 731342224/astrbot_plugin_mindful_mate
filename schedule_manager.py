@@ -8,17 +8,9 @@ import uuid
 from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-try:
-    from dateutil import parser as date_parser
-    from dateutil import rrule
-except ImportError:
-    date_parser = None
-    rrule = None
-
-try:
-    from icalendar import Calendar
-except ImportError:
-    Calendar = None
+from dateutil import parser as date_parser
+from dateutil import rrule
+from icalendar import Calendar
 
 from .storage import (
     COURSE_PALETTE,
