@@ -3259,6 +3259,12 @@ function bindUIEvents() {
   document.getElementById("clearJevKeyBtn")?.addEventListener("click", handleClearJevKey);
   document.getElementById("pinSessionBtn")?.addEventListener("click", () => handlePinSession(true));
   document.getElementById("unpinSessionBtn")?.addEventListener("click", () => handlePinSession(false));
+  document.getElementById("psJevProviderSelect")?.addEventListener("change", (ev) => {
+    const manualDetails = document.getElementById("manualEndpointDetails");
+    if (manualDetails && ev.target?.value === "manual") {
+      manualDetails.open = true;
+    }
+  });
   document.getElementById("testJudgeBtn")?.addEventListener("click", handleTestJudge);
   document.getElementById("testWakeupBtn")?.addEventListener("click", handleTestWakeup);
   document.getElementById("editEventForm")?.addEventListener("submit", handleEditEventSubmit);
@@ -4751,16 +4757,16 @@ function renderProactiveTab() {
     const dmSources = allSources.filter((p) => p.group === "decision" || p.is_decision_model);
     const llmSources = allSources.filter((p) => p.group !== "decision" && !p.is_decision_model);
 
-    let html = `<option value="">✨ 自动识别（优先直配 / 专用决策模型 / 插件配置）</option>`;
+    let html = `<option value="">✨ 自动识别（优先 AstrBot 原生决策模型）</option>`;
     if (dmSources.length) {
-      html += `<optgroup label="🧠 已检测到的专用决策模型 (${dmSources.length})">`;
+      html += `<optgroup label="🧠 AstrBot 原生决策模型 / 专用决策源 (${dmSources.length})">`;
       html += dmSources
         .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`)
         .join("");
       html += `</optgroup>`;
     }
     if (llmSources.length) {
-      html += `<optgroup label="💬 AstrBot 大语言模型（兼容模式 ${llmSources.length}）">`;
+      html += `<optgroup label="💬 AstrBot 原生大语言模型 (${llmSources.length})">`;
       html += llmSources
         .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`)
         .join("");
@@ -4783,9 +4789,13 @@ function renderProactiveTab() {
   if (keyStatusEl) {
     keyStatusEl.textContent = hasKey ? `✓ 已保存 (${masked})` : "";
   }
+  const manualDetails = document.getElementById("manualEndpointDetails");
+  if (manualDetails) {
+    manualDetails.open = Boolean(
+      st.jev_provider_id === "manual" || st.jev_api_base || jm.manual_api_base || hasKey
+    );
+  }
   state.clearJevKeyPending = false;
-
-  if (document.getElementById("psJevProtocol")) document.getElementById("psJevProtocol").value = st.jev_protocol || "auto";
   if (document.getElementById("psJevThreshold")) document.getElementById("psJevThreshold").value = String(st.jev_threshold ?? 0.65);
   if (document.getElementById("psQuietHours")) document.getElementById("psQuietHours").value = st.quiet_hours || "";
   if (document.getElementById("psJevInterval")) document.getElementById("psJevInterval").value = String(st.jev_check_interval_min ?? 45);
@@ -4828,6 +4838,13 @@ function renderProactiveTab() {
   if (logsEl) {
     renderJevLogs();
   }
+}
+
+function formatJudgeProtoLabel(proto) {
+  const p = String(proto || "");
+  if (p === "astrbot_decision") return "AstrBot 原生决策";
+  if (p === "astrbot_llm") return "AstrBot 原生模型";
+  return p;
 }
 
 function renderJevLogs() {
@@ -4898,7 +4915,7 @@ function renderJevLogs() {
     const isTest = isTestEntry(log);
     const proto = String(log.protocol || "");
     const isAlarm = proto.endsWith("_alarm");
-    const isLlmProto = proto === "openai_chat";
+    const isLlmProto = proto === "openai_chat" || proto === "astrbot_llm";
     const probLabel = isLlmProto ? "意愿分" : "概率";
     const isParseError = Boolean(log.parse_error || log.truncated);
     let probStr = "";
@@ -4921,7 +4938,7 @@ function renderJevLogs() {
         <span class="log-prob-text">${escapeHtml(pFmt)} / ${escapeHtml(thresholdTwo)}</span>
       </span>`;
     }
-    const protoStr = proto ? ` · ${proto}` : "";
+    const protoStr = proto ? ` · ${formatJudgeProtoLabel(proto)}` : "";
     const tagClass = isTest ? "test-tag" : isAlarm ? "alarm-tag" : log.should_reach_out ? "custom" : "";
     const statusBorderClass = isTest
       ? "log-status-test"
@@ -5190,7 +5207,7 @@ function readSettingsFormSnapshot() {
     pause_jev_during_busy: Boolean(document.getElementById("psPauseBusy")?.checked),
     enable_jev_sentinel: Boolean(document.getElementById("psEnableJev")?.checked),
     jev_provider_id: document.getElementById("psJevProviderSelect")?.value || "",
-    jev_protocol: document.getElementById("psJevProtocol")?.value || "auto",
+    jev_protocol: "auto",
     jev_threshold: normFloat("psJevThreshold", 0.65, 2),
     jev_check_interval_min: normInt("psJevInterval", 45),
     chat_cooldown_hours: normFloat("psCooldownHours", 3.0, 2),
@@ -5255,7 +5272,7 @@ async function handleSaveProactiveSettings(e) {
     enable_context_banner: document.getElementById("psEnableBanner").checked,
     wakeup_mode: document.getElementById("psWakeupMode")?.value || "auto",
     jev_provider_id: document.getElementById("psJevProviderSelect")?.value || "",
-    jev_protocol: document.getElementById("psJevProtocol")?.value || "auto",
+    jev_protocol: "auto",
     jev_threshold: parseFloat(document.getElementById("psJevThreshold")?.value || "0.65") || 0.65,
     jev_api_base: document.getElementById("psJevApiBase")?.value.trim() || "",
     jev_model: document.getElementById("psJevModel")?.value.trim() || "",
@@ -5314,7 +5331,7 @@ async function handleTestJudge() {
     const data = res?.data || res;
     if (box) {
       box.style.display = "block";
-      const isLlmProto = String(data.protocol || "") === "openai_chat";
+      const isLlmProto = String(data.protocol || "") === "openai_chat" || String(data.protocol || "") === "astrbot_llm";
       const probTxt = typeof data.probability === "number" ? `${(data.probability * 100).toFixed(1)}%` : "N/A";
       const hasScore = typeof data.score === "number" && Number.isFinite(data.score);
       const scoreTxt = hasScore ? String(Number(data.score.toFixed(2))) : escapeHtml(String(data.score ?? "-"));

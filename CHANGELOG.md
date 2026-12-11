@@ -4,6 +4,26 @@
 
 ---
 
+## [v2.16.1] - 2026-12-11
+### 🧹 剔除 Rerank 重排序模型与未启用配置模板对决策模型列表的污染
+- **彻底过滤 `rerank` 重排序提供商**（[proactive_engine.py](proactive_engine.py)）：
+  - 移除 `get_all_rerank_providers` 扫描，不再将重排序（`rerank` / `vllm_rerank`）模型归类为决策模型，并将 `"rerank"` 加入非对话非决策类型黑名单；
+- **跳过未启用的提供商模板**（[proactive_engine.py](proactive_engine.py)）：
+  - `_scan_astrbot_cmd_config_providers()` 严格跳过 `enable: false` 与未填写凭据的占位项，确保下拉列表只展示用户真实已配置的模型。
+
+---
+
+## [v2.16.0] - 2026-12-11
+### 🧠 决策模型全面接入 AstrBot 原生通道，移除冗余「通信协议」设置
+- **优先直连 AstrBot 原生决策与大模型通道**（[proactive_engine.py](proactive_engine.py)）：
+  - **原生决策模型 (`context.decision.ask`)**：自动扫描并接入 AstrBot v4.29.4+ 原生决策提供商（如 `custom_decision` / TypeSafe Jev / Gemini Decisions 等），通过 `DecisionBooleanQuestion`、`DecisionChoiceQuestion`、`DecisionScoreQuestion` 原生调用，无需插件自己抠 Key 或拼接 `/v1/systemone` URL；若当前 AstrBot 版本未提供 `context.decision` 或调用异常且配有 HTTP 凭证时自动回退兼容模式；
+  - **原生大语言模型 (`context.llm_generate`)**：选择 AstrBot 已配好的大语言模型（如 Anthropic Claude、Gemini、DeepSeek、OpenAI）时，直接通过 `context.llm_generate(chat_provider_id=...)` 原生调用，自动继承 Anthropic `/v1/messages`、Gemini 原生格式、代理及多 Key 轮换，不再强拼 `/chat/completions`。
+- **简化侧边栏「⚙️ 设置」界面**（[index.html](views/schedule-manager/index.html)、[app.js](views/schedule-manager/app.js)）：
+  - **移除冗余的「通信协议」下拉框**，选中模型来源即自动匹配原生协议；
+  - 将「独立手动直配 API Base / Key / 模型名」收折为高级折叠面板（仅在未于 AstrBot 配置提供商或选为手动直配时展开），界面更清爽。
+
+---
+
 ## [v2.15.3] - 2026-12-10
 ### 🔧 修复 AstrBot v4.30.4 依赖核对与自动安装不触发的问题
 - **移除 `requirements.txt` 声明依赖的静默导入兜底**（[schedule_manager.py](schedule_manager.py)、[proactive_engine.py](proactive_engine.py)）：

@@ -25,7 +25,7 @@ from .schedule_manager import ScheduleManager
 from .storage import ScheduleStorage, mask_secret
 
 
-SYSTEMONE_PROTO_KEYWORDS = ("system-one", "systemone", "typesafe", "jev", "kev", "decision", "judge", "subconscious")
+SYSTEMONE_PROTO_KEYWORDS = ("system-one", "systemone", "typesafe", "jev", "kev", "decision", "judge", "subconscious", "moark")
 DECISION_MODEL_KEYWORDS = (
     "system-one",
     "systemone",
@@ -346,6 +346,7 @@ def _looks_like_decision_model(*parts: str) -> bool:
 
 _NON_CHAT_PROVIDER_TYPE_TOKENS = (
     "embedding",
+    "rerank",
     "speech_to_text",
     "text_to_speech",
     "stt",
@@ -664,6 +665,8 @@ def _scan_astrbot_cmd_config_providers(data_dir: Path, context: Any = None) -> L
         for prov in cfg.get("provider") or []:
             if not isinstance(prov, dict):
                 continue
+            if not bool(prov.get("enable", True)):
+                continue
             pid = str(prov.get("id") or "").strip()
             if not pid or pid in seen_pids:
                 continue
@@ -686,8 +689,14 @@ def _scan_astrbot_cmd_config_providers(data_dir: Path, context: Any = None) -> L
             model_cfg = prov.get("model_config") if isinstance(prov.get("model_config"), dict) else {}
             model = str(prov.get("model") or model_cfg.get("model") or "").strip()
             ptype = str(prov.get("provider_type") or prov.get("type") or src_info.get("type") or "").strip().lower()
-            is_dm = ptype in ("rerank", "judge", "decision") or _looks_like_decision_model(pid, model, api_base, ptype)
-            if _is_non_chat_provider_type(ptype) and not is_dm:
+            is_dm = (
+                ptype in ("judge", "decision")
+                or "decision" in ptype
+                or "systemone" in ptype
+                or "system_one" in ptype
+                or _looks_like_decision_model(pid, model, api_base, ptype)
+            )
+            if (_is_non_chat_provider_type(ptype) or _is_non_chat_provider_type(pid)) and not is_dm:
                 continue
             if not (api_base and api_key):
                 continue
@@ -791,6 +800,38 @@ class ProactiveEngine:
             "label": label,
         }
 
+    def _has_native_decision_service(self) -> bool:
+        dec = getattr(self.context, "decision", None)
+        return dec is not None and callable(getattr(dec, "ask", None))
+
+    def _has_native_llm_generate(self) -> bool:
+        return callable(getattr(self.context, "llm_generate", None))
+
+    def _has_default_native_decision_provider(self) -> bool:
+        if not self._has_native_decision_service():
+            return False
+        dec = getattr(self.context, "decision", None)
+        pm = getattr(self.context, "provider_manager", None)
+        for attr_obj, attr_name in (
+            (dec, "provider"),
+            (dec, "default_provider"),
+            (pm, "curr_decision_provider_inst"),
+        ):
+            if attr_obj is not None and getattr(attr_obj, attr_name, None) is not None:
+                return True
+        for getter in ("get_all_decision_providers",):
+            fn = getattr(self.context, getter, None)
+            if callable(fn):
+                try:
+                    if fn():
+                        return True
+                except Exception:
+                    pass
+        for pm_attr in ("decision_insts", "decision_providers"):
+            if pm is not None and getattr(pm, pm_attr, None):
+                return True
+        return False
+
     def _decide_protocol(
         self,
         api_base: str,
@@ -805,7 +846,7 @@ class ProactiveEngine:
         return "openai_chat"
 
     def _collect_runtime_providers(self) -> List[Dict[str, Any]]:
-        """收集 AstrBot 运行时暴露的可用提供商（包含 chat / rerank，自动过滤 embedding/STT/TTS 并从 cmd_config 补齐凭证）。"""
+        """收集 AstrBot 运行时暴露的可用提供商（优先原生决策提供商 -> chat，自动过滤 rerank/embedding/STT/TTS）。"""
         collected: List[Dict[str, Any]] = []
         seen_ids: Set[str] = set()
         cmd_by_pid: Optional[Dict[str, Dict[str, Any]]] = None
@@ -819,19 +860,8 @@ class ProactiveEngine:
                 }
             return cmd_by_pid
 
-        method_hints = (
-            ("get_all_providers", "chat_completion"),
-            ("get_all_rerank_providers", "rerank"),
-        )
-        for method_name, default_ptype in method_hints:
-            fn = getattr(self.context, method_name, None)
-            if not callable(fn):
-                continue
-            try:
-                providers = fn() or []
-            except Exception:
-                providers = []
-            for p in providers:
+        def _ingest_provider_list(providers: Any, default_ptype: str, force_decision: bool = False, native_llm: bool = False) -> None:
+            for p in providers or []:
                 info = _extract_provider_details(p)
                 pid = info.get("provider_id", "")
                 if not pid or pid in seen_ids:
@@ -849,10 +879,15 @@ class ProactiveEngine:
                         model = model or cmd_entry.get("model", "")
                         if ptype in ("", default_ptype) and cmd_entry.get("provider_type"):
                             ptype = cmd_entry["provider_type"]
-                is_dm = ptype in ("rerank", "judge", "decision") or _looks_like_decision_model(
-                    pid, model, api_base, ptype
+                is_dm = (
+                    force_decision
+                    or ptype in ("judge", "decision")
+                    or "decision" in ptype
+                    or "systemone" in ptype
+                    or "system_one" in ptype
+                    or _looks_like_decision_model(pid, model, api_base, ptype)
                 )
-                if _is_non_chat_provider_type(ptype) and not is_dm:
+                if (_is_non_chat_provider_type(ptype) or _is_non_chat_provider_type(pid)) and not is_dm:
                     continue
                 collected.append(
                     {
@@ -863,30 +898,77 @@ class ProactiveEngine:
                         "model": model,
                         "provider_type": ptype,
                         "is_decision_model": is_dm,
+                        "is_native_decision": force_decision,
+                        "is_native_llm": native_llm and not is_dm,
                         "provider_obj": p,
                         "kind": "astrbot_provider",
                     }
                 )
+
+        # 1. 优先收集 AstrBot 原生决策提供商（≥ v4.29.4）
+        native_dec_sources: List[Any] = []
+        fn_all_dec = getattr(self.context, "get_all_decision_providers", None)
+        if callable(fn_all_dec):
+            try:
+                native_dec_sources.extend(fn_all_dec() or [])
+            except Exception:
+                pass
+        pm = getattr(self.context, "provider_manager", None)
+        if pm is not None:
+            for attr in ("decision_insts", "decision_providers"):
+                raw = getattr(pm, attr, None)
+                if isinstance(raw, dict):
+                    native_dec_sources.extend(raw.values())
+                elif isinstance(raw, (list, tuple)):
+                    native_dec_sources.extend(raw)
+        dec_svc = getattr(self.context, "decision", None)
+        if dec_svc is not None:
+            fn_dec_get = getattr(dec_svc, "get_all_providers", None)
+            if callable(fn_dec_get):
+                try:
+                    native_dec_sources.extend(fn_dec_get() or [])
+                except Exception:
+                    pass
+        if native_dec_sources:
+            _ingest_provider_list(native_dec_sources, "decision", force_decision=True, native_llm=False)
+
+        # 2. 收集 AstrBot chat_completion 提供商
+        method_hints = (
+            ("get_all_providers", "chat_completion", True),
+        )
+        for method_name, default_ptype, is_chat_src in method_hints:
+            fn = getattr(self.context, method_name, None)
+            if not callable(fn):
+                continue
+            try:
+                providers = fn() or []
+            except Exception:
+                providers = []
+            _ingest_provider_list(providers, default_ptype, force_decision=False, native_llm=is_chat_src)
+
         return collected
 
     def list_available_decision_sources(self) -> List[Dict[str, Any]]:
-        """供侧边栏下拉选择：按「专用决策模型 → AstrBot 大语言模型」分组返回所有可用源（绝不含明文 Key）。"""
+        """供侧边栏下拉选择：按「AstrBot 原生决策模型 / 专用决策源 → AstrBot 原生大语言模型」分组返回所有可用源（绝不含明文 Key）。"""
         decision_items: List[Dict[str, Any]] = []
         llm_items: List[Dict[str, Any]] = []
         seen_ids: Set[str] = set()
+        has_native_dec = self._has_native_decision_service()
+        has_native_llm = self._has_native_llm_generate()
 
         for item in self._collect_runtime_providers():
             pid = item["id"]
             seen_ids.add(pid)
             is_dm = bool(item["is_decision_model"])
-            proto_hint = (
-                "systemone"
-                if (is_dm or _looks_like_systemone_proto(item.get("api_base", ""), item.get("model", "")))
-                else "openai_chat"
-            )
+            if is_dm:
+                proto_hint = "astrbot_decision" if has_native_dec else "systemone"
+                suffix = " [AstrBot 决策模型]" if has_native_dec else " [决策模型]"
+            else:
+                proto_hint = "astrbot_llm" if has_native_llm else "openai_chat"
+                suffix = " [AstrBot 大语言模型]"
             entry = {
                 "id": pid,
-                "label": f"{pid} ({item.get('model') or '未填模型'})" + (" [决策模型]" if is_dm else " [大语言模型]"),
+                "label": f"{pid} ({item.get('model') or '未填模型'}){suffix}",
                 "model": item.get("model", ""),
                 "api_base": item.get("api_base", ""),
                 "is_decision_model": is_dm,
@@ -903,12 +985,12 @@ class ProactiveEngine:
             cid = f"cmd_cfg:{raw_pid}"
             seen_ids.add(raw_pid)
             is_dm = bool(cmd_item["is_decision_model"])
-            proto_hint = (
-                "systemone"
-                if (is_dm or _looks_like_systemone_proto(cmd_item.get("api_base", ""), cmd_item.get("model", "")))
-                else "openai_chat"
-            )
-            tag = "决策模型" if is_dm else f"cmd_config/{cmd_item.get('provider_type', 'llm')}"
+            if is_dm:
+                proto_hint = "astrbot_decision" if has_native_dec else "systemone"
+                tag = "AstrBot 决策模型" if has_native_dec else "决策模型"
+            else:
+                proto_hint = "astrbot_llm" if has_native_llm else "openai_chat"
+                tag = f"cmd_config/{cmd_item.get('provider_type', 'llm')}"
             entry = {
                 "id": cid,
                 "label": f"{raw_pid} ({cmd_item.get('model') or '未填模型'}) [{tag}]",
@@ -952,8 +1034,72 @@ class ProactiveEngine:
 
         return decision_items + llm_items
 
+    def _build_native_or_http_endpoint(
+        self,
+        raw_pid: str,
+        item: Dict[str, Any],
+        source_prefix: str,
+        manual_model: str,
+        cfg_proto: str,
+    ) -> Optional[Dict[str, Any]]:
+        m = manual_model or item.get("model") or raw_pid
+        api_base = str(item.get("api_base") or "").strip()
+        api_key = str(item.get("api_key") or "").strip()
+        is_dm = bool(item.get("is_decision_model"))
+        fallback_http = (
+            {"api_base": api_base, "api_key": api_key, "model": m}
+            if (api_base and api_key)
+            else None
+        )
+
+        if is_dm and self._has_native_decision_service() and cfg_proto != "openai_chat":
+            return {
+                "configured": True,
+                "mode": "native_decision",
+                "source": f"{source_prefix}:{raw_pid}",
+                "source_label": f"AstrBot 原生决策模型 {raw_pid} ({m})",
+                "protocol": "astrbot_decision",
+                "provider_id": raw_pid,
+                "model": m,
+                "api_base": api_base,
+                "api_key": api_key,
+                "fallback_http": fallback_http,
+                "provider_obj": item.get("provider_obj"),
+            }
+
+        if (not is_dm) and self._has_native_llm_generate():
+            return {
+                "configured": True,
+                "mode": "native_llm",
+                "source": f"{source_prefix}:{raw_pid}",
+                "source_label": f"AstrBot 原生大模型 {raw_pid} ({m})",
+                "protocol": "astrbot_llm",
+                "provider_id": raw_pid,
+                "model": m,
+                "api_base": api_base,
+                "api_key": api_key,
+                "fallback_http": fallback_http,
+                "provider_obj": item.get("provider_obj"),
+            }
+
+        if api_base and api_key:
+            proto = self._decide_protocol(api_base, m, cfg_proto, is_decision_model=is_dm)
+            return {
+                "configured": True,
+                "mode": "http",
+                "source": f"{source_prefix}:{raw_pid}",
+                "source_label": f"已选提供商 {raw_pid} ({m} · {proto})",
+                "protocol": proto,
+                "provider_id": raw_pid,
+                "api_base": api_base,
+                "api_key": api_key,
+                "model": m,
+                "provider_obj": item.get("provider_obj"),
+            }
+        return None
+
     def resolve_jev_endpoint(self) -> Dict[str, Any]:
-        """按优先级解析判断模型连接信息（绝不在日志或公开接口泄露完整 api_key）。"""
+        """按优先级解析判断模型连接信息（优先复用 AstrBot 原生决策与大模型通道，绝不泄露明文 api_key）。"""
         settings = self.storage.get_runtime_settings(self.plugin_config)
         if not settings.get("enable_jev_sentinel", True):
             return {"configured": False, "mode": "disabled", "source_label": "潜意识哨兵已关闭", "protocol": "none", "model": ""}
@@ -984,7 +1130,7 @@ class ProactiveEngine:
                 "model": manual_model,
             }
 
-        # 1. 显式指定来源时（manual / plugin_cfg: / cmd_cfg: / env: / provider_id）
+        # 1. 显式指定来源时（manual / plugin_cfg: / env: / cmd_cfg: / provider_id）
         if selected_pid == "manual":
             manual_res = _make_manual_result()
             if manual_res:
@@ -1014,27 +1160,6 @@ class ProactiveEngine:
                             "api_key": sib["api_key"],
                             "model": sib["model"],
                         }
-            elif selected_pid.startswith("cmd_cfg:"):
-                target_pid = selected_pid.split(":", 1)[1]
-                for cmd_item in _scan_astrbot_cmd_config_providers(self.storage.data_dir, self.context):
-                    if cmd_item["provider_id"] == target_pid and cmd_item.get("api_base") and cmd_item.get("api_key"):
-                        m = manual_model or cmd_item.get("model") or target_pid
-                        proto = self._decide_protocol(
-                            cmd_item["api_base"],
-                            m,
-                            cfg_proto,
-                            is_decision_model=bool(cmd_item.get("is_decision_model")),
-                        )
-                        return {
-                            "configured": True,
-                            "mode": "http",
-                            "source": selected_pid,
-                            "source_label": f"AstrBot 配置源 {target_pid} ({m} · {proto})",
-                            "protocol": proto,
-                            "api_base": cmd_item["api_base"],
-                            "api_key": cmd_item["api_key"],
-                            "model": m,
-                        }
             elif selected_pid == "env:TYPESAFE_API_KEY":
                 env_key = str(os.environ.get("TYPESAFE_API_KEY", "")).strip()
                 if env_key:
@@ -1052,86 +1177,73 @@ class ProactiveEngine:
                         "model": m,
                     }
             else:
-                for item in self._collect_runtime_providers():
-                    if item["provider_id"] == selected_pid and item.get("api_base") and item.get("api_key"):
-                        m = manual_model or item.get("model") or selected_pid
-                        proto = self._decide_protocol(
-                            item["api_base"],
-                            m,
-                            cfg_proto,
-                            is_decision_model=bool(item.get("is_decision_model")),
-                        )
-                        return {
-                            "configured": True,
-                            "mode": "http",
-                            "source": f"provider:{selected_pid}",
-                            "source_label": f"已选提供商 {selected_pid} ({m} · {proto})",
-                            "protocol": proto,
-                            "api_base": item["api_base"],
-                            "api_key": item["api_key"],
-                            "model": m,
-                            "provider_obj": item.get("provider_obj"),
-                        }
-                for cmd_item in _scan_astrbot_cmd_config_providers(self.storage.data_dir, self.context):
-                    if cmd_item["provider_id"] == selected_pid and cmd_item.get("api_base") and cmd_item.get("api_key"):
-                        m = manual_model or cmd_item.get("model") or selected_pid
-                        proto = self._decide_protocol(
-                            cmd_item["api_base"],
-                            m,
-                            cfg_proto,
-                            is_decision_model=bool(cmd_item.get("is_decision_model")),
-                        )
-                        return {
-                            "configured": True,
-                            "mode": "http",
-                            "source": f"provider:{selected_pid}",
-                            "source_label": f"已选提供商 {selected_pid} ({m} · {proto})",
-                            "protocol": proto,
-                            "api_base": cmd_item["api_base"],
-                            "api_key": cmd_item["api_key"],
-                            "model": m,
-                        }
+                raw_pid = selected_pid.split(":", 1)[1] if selected_pid.startswith("cmd_cfg:") else selected_pid
+                runtime_items = self._collect_runtime_providers()
+                cmd_items = _scan_astrbot_cmd_config_providers(self.storage.data_dir, self.context)
+                for item in runtime_items:
+                    if item["provider_id"] == raw_pid:
+                        built = self._build_native_or_http_endpoint(raw_pid, item, "provider", manual_model, cfg_proto)
+                        if built:
+                            return built
+                for cmd_item in cmd_items:
+                    if cmd_item["provider_id"] == raw_pid:
+                        built = self._build_native_or_http_endpoint(raw_pid, cmd_item, "provider", manual_model, cfg_proto)
+                        if built:
+                            return built
+                # 兜底：若该 ID 属于 AstrBot 原生决策或对话源，即使未在列表元数据展开，仍可直接透传 provider_id 原生调用
+                if self._has_native_decision_service() and _looks_like_decision_model(raw_pid):
+                    return {
+                        "configured": True,
+                        "mode": "native_decision",
+                        "source": f"provider:{raw_pid}",
+                        "source_label": f"AstrBot 原生决策模型 {raw_pid}",
+                        "protocol": "astrbot_decision",
+                        "provider_id": raw_pid,
+                        "model": manual_model or raw_pid,
+                    }
+                if self._has_native_llm_generate():
+                    return {
+                        "configured": True,
+                        "mode": "native_llm",
+                        "source": f"provider:{raw_pid}",
+                        "source_label": f"AstrBot 原生大模型 {raw_pid}",
+                        "protocol": "astrbot_llm",
+                        "provider_id": raw_pid,
+                        "model": manual_model or raw_pid,
+                    }
 
-        # 2. 自动模式：优先本插件已填写完整的独立直配接口
+        # 2. 自动模式：若用户已在独立直配框填全了参数，保持独立直配最高优先级
         manual_res = _make_manual_result()
         if manual_res:
             return manual_res
 
-        # 3. 自动发现 AstrBot 提供商（含 chat / rerank / cmd_config 源）中的决策模型
+        # 3. 自动发现 AstrBot 原生决策模型与配置源中的决策模型
         for item in self._collect_runtime_providers():
-            if not (item.get("api_base") and item.get("api_key")):
-                continue
             if item.get("is_decision_model"):
-                m = item.get("model") or item["provider_id"]
-                proto = self._decide_protocol(item["api_base"], m, cfg_proto, is_decision_model=True)
-                return {
-                    "configured": True,
-                    "mode": "http",
-                    "source": f"auto_provider:{item['provider_id']}",
-                    "source_label": f"自动识别提供商 {item['provider_id']} ({m} · {proto})",
-                    "protocol": proto,
-                    "api_base": item["api_base"],
-                    "api_key": item["api_key"],
-                    "model": m,
-                    "provider_obj": item.get("provider_obj"),
-                }
+                built = self._build_native_or_http_endpoint(
+                    item["provider_id"], item, "auto_provider", "", cfg_proto
+                )
+                if built:
+                    return built
 
         for cmd_item in _scan_astrbot_cmd_config_providers(self.storage.data_dir, self.context):
-            if not (cmd_item.get("api_base") and cmd_item.get("api_key")):
-                continue
-            if cmd_item.get("is_decision_model"):
-                m = cmd_item.get("model") or cmd_item["provider_id"]
-                proto = self._decide_protocol(cmd_item["api_base"], m, cfg_proto, is_decision_model=True)
-                return {
-                    "configured": True,
-                    "mode": "http",
-                    "source": f"auto_cmd_cfg:{cmd_item['provider_id']}",
-                    "source_label": f"自动识别配置源 {cmd_item['provider_id']} ({m} · {proto})",
-                    "protocol": proto,
-                    "api_base": cmd_item["api_base"],
-                    "api_key": cmd_item["api_key"],
-                    "model": m,
-                }
+            if cmd_item.get("is_decision_model") and cmd_item.get("enable", True):
+                built = self._build_native_or_http_endpoint(
+                    cmd_item["provider_id"], cmd_item, "auto_cmd_cfg", "", cfg_proto
+                )
+                if built:
+                    return built
+
+        if self._has_default_native_decision_provider():
+            return {
+                "configured": True,
+                "mode": "native_decision",
+                "source": "auto_native_decision",
+                "source_label": "AstrBot 默认原生决策模型",
+                "protocol": "astrbot_decision",
+                "provider_id": "",
+                "model": "default_decision_provider",
+            }
 
         # 4. 自动读取其他已安装插件（如 Heartflow / plugin_data）中嵌套或顶层的决策模型参数
         sibs = _scan_sibling_plugin_jev_configs(self.storage.data_dir)
@@ -1172,8 +1284,8 @@ class ProactiveEngine:
                 "configured": True,
                 "mode": "main_llm",
                 "source": "main_llm",
-                "source_label": "复用当前主聊天模型 (openai_chat)",
-                "protocol": "openai_chat",
+                "source_label": "复用当前主聊天模型 (AstrBot 原生)",
+                "protocol": "astrbot_llm",
                 "model": "current_chat_provider",
             }
 
@@ -1181,7 +1293,7 @@ class ProactiveEngine:
             "configured": False,
             "mode": "unconfigured",
             "source": "none",
-            "source_label": "未检测到专用决策模型（可在「⚙️ 设置 → 决策模型」手动直配或选择兼容大模型）",
+            "source_label": "未检测到专用决策模型（可在 AstrBot「模型提供商」配置决策模型，或在下方选择兼容大模型）",
             "protocol": "none",
             "model": "",
         }
@@ -1664,6 +1776,22 @@ class ProactiveEngine:
     ) -> Dict[str, Any]:
         mode = resolved.get("mode")
         protocol = resolved.get("protocol", "openai_chat")
+        if mode == "native_decision":
+            return await self._call_native_decision(
+                provider_id=str(resolved.get("provider_id") or ""),
+                status_card=status_card,
+                threshold=threshold,
+                timeout_sec=timeout_sec,
+                fallback_http=resolved.get("fallback_http"),
+            )
+        if mode == "native_llm":
+            return await self._call_native_llm_judge(
+                provider_id=str(resolved.get("provider_id") or ""),
+                status_card=status_card,
+                threshold=threshold,
+                timeout_sec=timeout_sec,
+                fallback_http=resolved.get("fallback_http"),
+            )
         if mode == "http":
             if protocol == "systemone":
                 return await self._call_systemone(
@@ -1683,7 +1811,9 @@ class ProactiveEngine:
                 timeout_sec=timeout_sec,
             )
         if mode == "main_llm":
-            return await self._call_jev_via_main_llm(target_umo, status_card, threshold=threshold)
+            return await self._call_jev_via_main_llm(
+                target_umo, status_card, threshold=threshold, timeout_sec=timeout_sec
+            )
         return {"should_reach_out": False, "probability": 0.0, "reason": "unconfigured", "topic_hint": "", "protocol": "none"}
 
     def _apply_decision_guards(
@@ -2221,12 +2351,62 @@ class ProactiveEngine:
         return f"搭话概率 {prob_str} 未达到设定阈值 {threshold:.2f}，暂不发消息。"
 
     @staticmethod
-    def _parse_systemone_response(data: Dict[str, Any], threshold: float) -> Dict[str, Any]:
-        """解析 Jev / Kev-4B 原生 /v1/systemone 结构化概率输出。"""
-        answers_raw = data.get("answers")
+    def _decision_question_specs() -> Dict[str, Dict[str, Any]]:
+        return {
+            "should_reach_out": {
+                "instructions": (
+                    "Look at 【此刻状态】, 【眼下鲜活的事件】, 【今天更早结束的事】, 【每日任务打卡与备忘录】 and 【最近真实对话】. "
+                    "Would a considerate, natural companion reach out lightly right now? "
+                    "Notice: events under 【今天更早结束的事】 are ALREADY outdated background only (never treat them as just finished); "
+                    "only items in 【眼下鲜活的事件】 or open recent chat threads / unchecked actionable tasks justify reaching out."
+                ),
+            },
+            "topic_category": {
+                "instructions": "Pick ONE primary action or do-not-disturb reason that best fits right now:",
+                "criteria": {
+                    "just_finished": "There is an explicit item listed under 【眼下鲜活的事件】 that ended recently without post-event chat yet.",
+                    "upcoming_care": "An upcoming schedule in 【今日后续安排】 with emotional note or important preparation is approaching.",
+                    "daily_task_nudge": "There is at least one all-day flexible or already-due/overdue unchecked daily task listed under 当下待打卡 (never for future timed tasks).",
+                    "memo_followup": "There are unfinished casual memos suitable to mention lightly.",
+                    "unfinished_thread": "Recent dialogue ended with an open emotional thread, ongoing plan, or unfinished topic worth gently following up after sufficient silence.",
+                    "casual_checkin": "Long enough silence and relaxed/free context (including weekends or empty schedule days) for a warm casual greeting or checking in on recent chat topics.",
+                    "dnd_resting": "Do NOT disturb: user is likely sleeping, resting, showering, or in a private wind-down period.",
+                    "dnd_busy": "Do NOT disturb: user is currently in class, doing an experiment, or focused on work.",
+                    "dnd_just_chatted": "Do NOT disturb: user just chatted very recently, wrapped up naturally without enough silence, or last message was already an unanswered proactive ping.",
+                    "dnd_no_topic": "Do NOT disturb: 【眼下鲜活的事件】 is empty and context shows no natural need to interrupt right now.",
+                },
+            },
+            "appropriateness": {
+                "instructions": "Rate how natural and non-intrusive reaching out right now feels.",
+                "criteria": [
+                    "Very intrusive or awkward",
+                    "Slightly premature",
+                    "Natural and friendly",
+                    "Ideal moment to reach out",
+                ],
+            },
+        }
+
+    @staticmethod
+    def _parse_systemone_response(
+        data: Dict[str, Any], threshold: float, protocol: str = "systemone"
+    ) -> Dict[str, Any]:
+        """解析 SystemOne / AstrBot 原生 DecisionService 结构化概率输出。"""
+        answers_raw = data.get("answers") if isinstance(data, dict) else getattr(data, "answers", None)
+        if answers_raw is None and isinstance(data, dict):
+            answers_raw = data
         answers: Dict[str, Dict[str, Any]] = {}
         if isinstance(answers_raw, dict):
-            answers = {str(k): v for k, v in answers_raw.items() if isinstance(v, dict)}
+            for k, v in answers_raw.items():
+                if isinstance(v, dict):
+                    answers[str(k)] = v
+                elif v is not None:
+                    answers[str(k)] = {
+                        "probability": getattr(v, "probability", None),
+                        "noul": getattr(v, "noul", None),
+                        "choice": getattr(v, "choice", None),
+                        "score": getattr(v, "score", None),
+                    }
         elif isinstance(answers_raw, list):
             for item in answers_raw:
                 if isinstance(item, dict) and item.get("name"):
@@ -2270,7 +2450,8 @@ class ProactiveEngine:
             skip_reason_cn=skip_reason_cn,
         )
         prob_str = _format_prob_for_threshold(prob, threshold)
-        reason = f"SystemOne 概率={prob_str}(阈值{threshold:.2f})｜分类={topic_cat or '未知'}"
+        label_prefix = "AstrBot 决策" if protocol == "astrbot_decision" else "SystemOne"
+        reason = f"{label_prefix} 概率={prob_str}(阈值{threshold:.2f})｜分类={topic_cat or '未知'}"
         if skip_reason_cn and not should:
             reason += f"｜{skip_reason_cn}"
         elif score_val is not None:
@@ -2286,8 +2467,92 @@ class ProactiveEngine:
             "reason": reason,
             "verdict_explain": verdict_explain,
             "topic_hint": topic_hint,
-            "protocol": "systemone",
+            "protocol": protocol,
         }
+
+    async def _call_native_decision(
+        self,
+        provider_id: str,
+        status_card: str,
+        threshold: float,
+        timeout_sec: int = 25,
+        fallback_http: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        eff_timeout = min(180, max(5, int(timeout_sec or 25)))
+        specs = self._decision_question_specs()
+        try:
+            from astrbot.api.provider import (
+                DecisionBooleanQuestion,
+                DecisionChoiceQuestion,
+                DecisionScoreQuestion,
+            )
+        except Exception as imp_err:
+            if fallback_http and fallback_http.get("api_base") and fallback_http.get("api_key"):
+                logger.debug(f"[astrbot_plugin_mindful_mate] 未导出 DecisionQuestion 类型({imp_err})，回退直连 SystemOne")
+                return await self._call_systemone(
+                    api_base=fallback_http["api_base"],
+                    api_key=fallback_http["api_key"],
+                    model=fallback_http["model"],
+                    status_card=status_card,
+                    threshold=threshold,
+                    timeout_sec=eff_timeout,
+                )
+            return {
+                "should_reach_out": False,
+                "probability": 0.0,
+                "reason": f"AstrBot 原生决策类型不可用: {imp_err}",
+                "topic_hint": "",
+                "protocol": "astrbot_decision",
+            }
+
+        questions = {
+            "should_reach_out": DecisionBooleanQuestion(instructions=specs["should_reach_out"]["instructions"]),
+            "topic_category": DecisionChoiceQuestion(
+                instructions=specs["topic_category"]["instructions"],
+                criteria=specs["topic_category"]["criteria"],
+            ),
+            "appropriateness": DecisionScoreQuestion(
+                instructions=specs["appropriateness"]["instructions"],
+                criteria=specs["appropriateness"]["criteria"],
+            ),
+        }
+        try:
+            kwargs: Dict[str, Any] = {"questions": questions, "state": status_card}
+            if provider_id:
+                kwargs["provider_id"] = provider_id
+            res = await asyncio.wait_for(self.context.decision.ask(**kwargs), timeout=eff_timeout)
+            return self._parse_systemone_response(res, threshold, protocol="astrbot_decision")
+        except asyncio.TimeoutError:
+            msg = f"请求 AstrBot 原生决策模型超时（>{eff_timeout}s）"
+            logger.warning(f"[astrbot_plugin_mindful_mate] {msg}")
+            return {
+                "should_reach_out": False,
+                "probability": 0.0,
+                "reason": msg,
+                "topic_hint": "",
+                "protocol": "astrbot_decision",
+            }
+        except Exception as e:
+            if fallback_http and fallback_http.get("api_base") and fallback_http.get("api_key"):
+                logger.debug(
+                    f"[astrbot_plugin_mindful_mate] 原生 context.decision.ask({provider_id or 'default'}) 失败({e})，自动降级直连 SystemOne"
+                )
+                return await self._call_systemone(
+                    api_base=fallback_http["api_base"],
+                    api_key=fallback_http["api_key"],
+                    model=fallback_http["model"],
+                    status_card=status_card,
+                    threshold=threshold,
+                    timeout_sec=eff_timeout,
+                )
+            logger.warning(f"[astrbot_plugin_mindful_mate] 调用 AstrBot 原生决策模型失败: {e}")
+            return {
+                "should_reach_out": False,
+                "probability": 0.0,
+                "reason": str(e),
+                "topic_hint": "",
+                "protocol": "astrbot_decision",
+            }
 
     async def _call_systemone(
         self,
@@ -2305,45 +2570,14 @@ class ProactiveEngine:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
+        specs = self._decision_question_specs()
         payload = {
             "model": model,
             "state": status_card,
             "questions": {
-                "should_reach_out": {
-                    "type": "noul",
-                    "instructions": (
-                        "Look at 【此刻状态】, 【眼下鲜活的事件】, 【今天更早结束的事】, 【每日任务打卡与备忘录】 and 【最近真实对话】. "
-                        "Would a considerate, natural companion reach out lightly right now? "
-                        "Notice: events under 【今天更早结束的事】 are ALREADY outdated background only (never treat them as just finished); "
-                        "only items in 【眼下鲜活的事件】 or open recent chat threads / unchecked actionable tasks justify reaching out."
-                    ),
-                },
-                "topic_category": {
-                    "type": "choice",
-                    "instructions": "Pick ONE primary action or do-not-disturb reason that best fits right now:",
-                    "criteria": {
-                        "just_finished": "There is an explicit item listed under 【眼下鲜活的事件】 that ended recently without post-event chat yet.",
-                        "upcoming_care": "An upcoming schedule in 【今日后续安排】 with emotional note or important preparation is approaching.",
-                        "daily_task_nudge": "There is at least one all-day flexible or already-due/overdue unchecked daily task listed under 当下待打卡 (never for future timed tasks).",
-                        "memo_followup": "There are unfinished casual memos suitable to mention lightly.",
-                        "unfinished_thread": "Recent dialogue ended with an open emotional thread, ongoing plan, or unfinished topic worth gently following up after sufficient silence.",
-                        "casual_checkin": "Long enough silence and relaxed/free context (including weekends or empty schedule days) for a warm casual greeting or checking in on recent chat topics.",
-                        "dnd_resting": "Do NOT disturb: user is likely sleeping, resting, showering, or in a private wind-down period.",
-                        "dnd_busy": "Do NOT disturb: user is currently in class, doing an experiment, or focused on work.",
-                        "dnd_just_chatted": "Do NOT disturb: user just chatted very recently, wrapped up naturally without enough silence, or last message was already an unanswered proactive ping.",
-                        "dnd_no_topic": "Do NOT disturb: 【眼下鲜活的事件】 is empty and context shows no natural need to interrupt right now.",
-                    },
-                },
-                "appropriateness": {
-                    "type": "score",
-                    "instructions": "Rate how natural and non-intrusive reaching out right now feels.",
-                    "criteria": [
-                        "Very intrusive or awkward",
-                        "Slightly premature",
-                        "Natural and friendly",
-                        "Ideal moment to reach out",
-                    ],
-                },
+                "should_reach_out": {"type": "noul", **specs["should_reach_out"]},
+                "topic_category": {"type": "choice", **specs["topic_category"]},
+                "appropriateness": {"type": "score", **specs["appropriateness"]},
             },
         }
         try:
@@ -2468,7 +2702,56 @@ class ProactiveEngine:
             logger.warning(f"[astrbot_plugin_mindful_mate] 调用判断模型失败: {e}")
             return {"should_reach_out": False, "reason": str(e), "protocol": "openai_chat"}
 
-    async def _call_jev_via_main_llm(self, umo: str, status_card: str, threshold: float = 0.65) -> Dict[str, Any]:
+    async def _call_native_llm_judge(
+        self,
+        provider_id: str,
+        status_card: str,
+        threshold: float = 0.65,
+        timeout_sec: int = 25,
+        fallback_http: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        eff_timeout = min(180, max(5, int(timeout_sec or 25)))
+        try:
+            llm_resp = await asyncio.wait_for(
+                self.context.llm_generate(
+                    chat_provider_id=provider_id,
+                    prompt=status_card,
+                    system_prompt=self._openai_judge_system_prompt(),
+                ),
+                timeout=eff_timeout,
+            )
+            content = str(getattr(llm_resp, "completion_text", "") or "")
+            parsed = _parse_jev_json(content, threshold=threshold)
+            parsed["protocol"] = "astrbot_llm"
+            return parsed
+        except asyncio.TimeoutError:
+            msg = f"请求 AstrBot 原生大模型超时（>{eff_timeout}s）"
+            logger.warning(f"[astrbot_plugin_mindful_mate] {msg}")
+            return {"should_reach_out": False, "reason": msg, "protocol": "astrbot_llm"}
+        except Exception as e:
+            if fallback_http and fallback_http.get("api_base") and fallback_http.get("api_key"):
+                logger.debug(
+                    f"[astrbot_plugin_mindful_mate] 原生 llm_generate({provider_id}) 失败({e})，降级直连 Chat"
+                )
+                return await self._call_openai_judge(
+                    api_base=fallback_http["api_base"],
+                    api_key=fallback_http["api_key"],
+                    model=fallback_http["model"],
+                    status_card=status_card,
+                    threshold=threshold,
+                    timeout_sec=eff_timeout,
+                )
+            logger.warning(f"[astrbot_plugin_mindful_mate] 调用 AstrBot 原生大模型评估失败: {e}")
+            return {"should_reach_out": False, "reason": str(e), "protocol": "astrbot_llm"}
+
+    async def _call_jev_via_main_llm(
+        self,
+        umo: str,
+        status_card: str,
+        threshold: float = 0.65,
+        timeout_sec: int = 25,
+    ) -> Dict[str, Any]:
+        eff_timeout = min(180, max(5, int(timeout_sec or 25)))
         try:
             provider_id = None
             if hasattr(self.context, "get_current_chat_provider_id"):
@@ -2477,19 +2760,26 @@ class ProactiveEngine:
                 except TypeError:
                     provider_id = await _maybe_await(self.context.get_current_chat_provider_id(umo))
             if not provider_id:
-                return {"should_reach_out": False, "reason": "no_provider", "protocol": "openai_chat"}
-            llm_resp = await self.context.llm_generate(
-                chat_provider_id=provider_id,
-                prompt=status_card,
-                system_prompt=self._openai_judge_system_prompt(),
+                return {"should_reach_out": False, "reason": "no_provider", "protocol": "astrbot_llm"}
+            llm_resp = await asyncio.wait_for(
+                self.context.llm_generate(
+                    chat_provider_id=provider_id,
+                    prompt=status_card,
+                    system_prompt=self._openai_judge_system_prompt(),
+                ),
+                timeout=eff_timeout,
             )
             content = str(getattr(llm_resp, "completion_text", "") or "")
             parsed = _parse_jev_json(content, threshold=threshold)
-            parsed["protocol"] = "openai_chat"
+            parsed["protocol"] = "astrbot_llm"
             return parsed
+        except asyncio.TimeoutError:
+            msg = f"请求主模型评估超时（>{eff_timeout}s）"
+            logger.warning(f"[astrbot_plugin_mindful_mate] {msg}")
+            return {"should_reach_out": False, "reason": msg, "protocol": "astrbot_llm"}
         except Exception as e:
             logger.warning(f"[astrbot_plugin_mindful_mate] 复用主模型进行评估失败: {e}")
-            return {"should_reach_out": False, "reason": str(e), "protocol": "openai_chat"}
+            return {"should_reach_out": False, "reason": str(e), "protocol": "astrbot_llm"}
 
     # ------------------ 跨平台完整人格唤醒 ------------------
 

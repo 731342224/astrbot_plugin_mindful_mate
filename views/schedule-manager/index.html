@@ -767,18 +767,10 @@
 
               <div class="judge-banner-tip" id="psJevModeHint">正在检测可用决策模型...</div>
 
-              <div class="form-row-3" style="margin-top: 12px;">
+              <div class="form-row-2" style="margin-top: 12px;">
                 <div class="form-group">
-                  <label for="psJevProviderSelect">模型来源（优先显示专用决策模型）</label>
+                  <label for="psJevProviderSelect">模型来源（直接调用 AstrBot 已配置的决策模型或大语言模型）</label>
                   <select id="psJevProviderSelect" class="form-select"></select>
-                </div>
-                <div class="form-group">
-                  <label for="psJevProtocol">通信协议</label>
-                  <select id="psJevProtocol" class="form-select">
-                    <option value="auto">自动识别（决策模型走 /v1/systemone，普通模型走 Chat）</option>
-                    <option value="systemone">强制原生决策协议 (/v1/systemone)</option>
-                    <option value="openai_chat">强制标准对话协议 (/v1/chat/completions)</option>
-                  </select>
                 </div>
                 <div class="form-group">
                   <label for="psJevThreshold">触发阈值 (概率/意愿分: 0.05~0.99)</label>
@@ -826,34 +818,31 @@
                   </div>
                 </div>
               </div>
-            </div>
 
-            <div class="card">
-              <div class="card-header">
-                <h2>
-                  <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
-                  独立决策模型接口直配 &amp; 判别试测
-                </h2>
-              </div>
-              <div class="form-row-3">
-                <div class="form-group">
-                  <label for="psJevApiBase">API Base URL</label>
-                  <input type="text" id="psJevApiBase" class="form-input" placeholder="如 https://api.example.com/v1" />
-                </div>
-                <div class="form-group">
-                  <label for="psJevApiKey">API Key <span id="psJevKeyStatus" class="key-status-tag"></span></label>
-                  <div class="key-input-row">
-                    <input type="password" id="psJevApiKey" class="form-input" placeholder="输入新 Key（留空则保留已保存的 Key）" autocomplete="new-password" />
-                    <button type="button" class="btn btn-ghost btn-xs" id="clearJevKeyBtn" title="清除已保存的独立 Key">清空</button>
+              <details id="manualEndpointDetails" style="margin-top: 12px;">
+                <summary style="cursor: pointer; font-weight: 500; font-size: 0.9rem; padding: 4px 0;">
+                  ⚙️ 高级：手动直配独立接口（未在 AstrBot 配置提供商时使用）
+                </summary>
+                <div class="form-row-3" style="margin-top: 10px;">
+                  <div class="form-group">
+                    <label for="psJevApiBase">API Base URL</label>
+                    <input type="text" id="psJevApiBase" class="form-input" placeholder="如 https://api.example.com/v1" />
+                  </div>
+                  <div class="form-group">
+                    <label for="psJevApiKey">API Key <span id="psJevKeyStatus" class="key-status-tag"></span></label>
+                    <div class="key-input-row">
+                      <input type="password" id="psJevApiKey" class="form-input" placeholder="输入新 Key（留空则保留已保存的 Key）" autocomplete="new-password" />
+                      <button type="button" class="btn btn-ghost btn-xs" id="clearJevKeyBtn" title="清除已保存的独立 Key">清空</button>
+                    </div>
+                  </div>
+                  <div class="form-group">
+                    <label for="psJevModel">模型名称</label>
+                    <input type="text" id="psJevModel" class="form-input" placeholder="填写决策模型 ID，如 u2-decision" />
                   </div>
                 </div>
-                <div class="form-group">
-                  <label for="psJevModel">模型名称</label>
-                  <input type="text" id="psJevModel" class="form-input" placeholder="填写决策模型 ID，如 u2-decision" />
-                </div>
-              </div>
+              </details>
 
-              <div class="settings-action-bar">
+              <div class="settings-action-bar" style="margin-top: 14px;">
                 <button type="submit" class="btn btn-primary">
                   <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/></svg>
                   保存决策模型设置
