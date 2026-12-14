@@ -4,6 +4,23 @@
 
 ---
 
+## [v2.16.3] - 2026-12-14
+### ✨ 优化课程编辑弹窗单次快捷操作分区与底栏全宽对齐
+- **语义分层排版（方案 A）**（[index.html](views/schedule-manager/index.html)、[app.js](views/schedule-manager/app.js)、[style.css](views/schedule-manager/style.css)）：
+  - 将「🚫 仅本日请假/停课 / ↩️ 恢复本周上课」与「🔄 临时调课」上移为教学周次下方的轻量单次快捷操作条（标注“仅影响本周单次，不改整学期课表”），与整学期表单提交解耦；
+  - 弹窗最底部 `.modal-footer` 回归干净的三按钮单行（左：`🗑️ 删除课程`，右：`取消` + `💾 保存课程`）；
+  - 移除 `.modal-footer` 冲突的 `max-width: 100%`，让所有 `.modal-body > .modal-footer` 严丝合缝贴满弹窗左、右、底三边圆角，彻底消除右侧 40px 白边缺口。
+
+---
+
+## [v2.16.2] - 2026-12-14
+### 🎨 修复课程编辑弹窗底部按钮栏溢出挤出边界问题
+- **重构课程弹窗底部双组自适应按钮栏**（[index.html](views/schedule-manager/index.html)、[style.css](views/schedule-manager/style.css)）：
+  - 为所有 `.modal-footer` 启用全局 `flex-wrap: wrap` 与全宽贴边布局，防止多按钮在桌面/侧边栏窄窗口内横向溢出；
+  - 将 `#courseModal` 的底部按钮拆分为左侧次要操作组（删除/恢复/停课/修改调课）与右侧主操作组（取消/保存课程），窄屏或 5 按钮共存时自动自然折行，不再把「🗑️ 删除课程」挤出弹窗左侧。
+
+---
+
 ## [v2.16.1] - 2026-12-11
 ### 🧹 剔除 Rerank 重排序模型与未启用配置模板对决策模型列表的污染
 - **彻底过滤 `rerank` 重排序提供商**（[proactive_engine.py](proactive_engine.py)）：

@@ -1115,18 +1115,29 @@
           <div class="week-pills-container" id="weekPillsContainer"></div>
         </div>
 
-        <div class="modal-footer">
-          <button type="button" class="btn btn-danger" id="deleteCourseBtn" style="display: none; margin-right: auto;">
+        <div class="course-single-actions-bar" id="courseSingleActionsBar" style="display: none;">
+          <div class="course-single-actions-meta">
+            <span class="course-single-actions-title">⚡ 仅影响本周单次</span>
+            <span class="course-single-actions-sub">即时生效，不改整学期课表</span>
+          </div>
+          <div class="course-single-actions-btns">
+            <button type="button" class="btn btn-outline btn-sm" id="cancelSingleCourseBtn" style="display: none;" title="仅本周这一节请假或停课，不影响下周和整学期课表">
+              🚫 仅本日请假/停课
+            </button>
+            <button type="button" class="btn btn-outline btn-sm" id="openRescheduleFromCourseBtn" style="display: none;">
+              🔄 临时调课
+            </button>
+          </div>
+        </div>
+
+        <div class="modal-footer modal-footer-split">
+          <button type="button" class="btn btn-danger" id="deleteCourseBtn" style="display: none;">
             🗑️ 删除课程
           </button>
-          <button type="button" class="btn btn-outline" id="cancelSingleCourseBtn" style="display: none;" title="仅本周这一节请假或停课，不影响下周和整学期课表">
-            🚫 仅本日请假/停课
-          </button>
-          <button type="button" class="btn btn-outline" id="openRescheduleFromCourseBtn" style="display: none;">
-            🔄 临时调课
-          </button>
-          <button type="button" class="btn btn-ghost" data-close="courseModal">取消</button>
-          <button type="submit" class="btn btn-primary">💾 保存课程</button>
+          <div class="modal-footer-group modal-footer-right">
+            <button type="button" class="btn btn-ghost" data-close="courseModal">取消</button>
+            <button type="submit" class="btn btn-primary">💾 保存课程</button>
+          </div>
         </div>
       </form>
     </div>

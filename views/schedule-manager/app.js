@@ -1013,6 +1013,7 @@ function openCourseModal(course = null, prefill = {}) {
   const titleEl = document.getElementById("courseModalTitle");
   const deleteBtn = document.getElementById("deleteCourseBtn");
   const rescheduleBtn = document.getElementById("openRescheduleFromCourseBtn");
+  const singleBar = document.getElementById("courseSingleActionsBar");
   const noticeEl = document.getElementById("courseRescheduleNotice");
 
   const totalW = Math.max(1, Number(state.config.total_weeks) || 20);
@@ -1038,6 +1039,7 @@ function openCourseModal(course = null, prefill = {}) {
       course.advance_min !== undefined && course.advance_min !== null ? course.advance_min : 30
     );
     renderWeekPills(Array.isArray(course.weeks) ? course.weeks : allWeeks);
+    if (singleBar) singleBar.style.display = "flex";
     deleteBtn.style.display = "inline-flex";
 
     const cancelEvt = course._cancelEvt || null;
@@ -1114,6 +1116,7 @@ function openCourseModal(course = null, prefill = {}) {
       }
     }
   } else {
+    if (singleBar) singleBar.style.display = "none";
     const cancelSingleBtn = document.getElementById("cancelSingleCourseBtn");
     if (cancelSingleBtn) {
       cancelSingleBtn.style.display = "none";
