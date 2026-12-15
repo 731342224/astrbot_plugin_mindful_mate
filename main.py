@@ -1,4 +1,4 @@
-"""AstrBot 薄胶水入口：负责生命周期调度、私聊追踪锁定、4 领域全扁平 @llm_tool、全模型安全的无感看板与统一侧边栏 API。"""
+"""AstrBot 薄胶水入口：负责生命周期调度、私聊追踪锁定、极简双多态 @llm_tool、全模型安全的无感看板与统一侧边栏 API。"""
 
 import asyncio
 import copy
@@ -39,7 +39,7 @@ BANNER_PREFIX = "[实时状态看板 |"
     PLUGIN_NAME,
     "夜玄",
     "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生决策模型主动陪伴管家",
-    "2.16.3",
+    "2.17.0",
     "https://github.com/731342224/astrbot_plugin_mindful_mate",
 )
 class SchedulePlugin(Star):
@@ -60,7 +60,7 @@ class SchedulePlugin(Star):
 
         self._register_web_apis()
         logger.info(
-            f"[{PLUGIN_NAME}] v2.16.3 已初始化 | 数据目录: {self.storage.data_dir} | "
+            f"[{PLUGIN_NAME}] v2.17.0 已初始化 | 数据目录: {self.storage.data_dir} | "
             f"主动引擎: {'启用' if self.proactive_engine else '关闭'}"
         )
 
@@ -231,280 +231,114 @@ class SchedulePlugin(Star):
             yield event.plain_result(f"记录备忘失败：{e}")
 
     # =========================================================================
-    # 3. 4 领域全扁平精简 @llm_tool（零 JSON 手拼，低 Token 占用）
+    # 3. 极简双多态 @llm_tool（面向 DeepSeek-V4.1-Flash-1214 优化）
     # =========================================================================
 
-    async def _run_llm_action(self, tool_label: str, **kwargs: Any) -> str:
-        """统一在线程池执行 ScheduleManager LLM 动作，确保不阻塞事件循环。"""
+    async def _run_llm_read(self, tool_label: str, fn: Any, *args: Any, **kwargs: Any) -> str:
+        """非阻塞只读执行，不阻塞事件循环。"""
         try:
-            return await asyncio.to_thread(self.manager.handle_llm_action, **kwargs)
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        except ValueError as e:
+            return f"参数错误: {e}"
+        except Exception as e:
+            logger.error(f"[{PLUGIN_NAME}] {tool_label} 查询异常: {e}")
+            return f"操作失败: {e}"
+
+    async def _run_llm_write(self, tool_label: str, fn: Any, *args: Any, **kwargs: Any) -> str:
+        """加 asyncio.Lock + storage._lock 串行保护的异步写入执行，防止同轮并发调用竞态丢失数据。"""
+        def _locked_call() -> str:
+            with self.storage._lock:
+                return fn(*args, **kwargs)
+
+        try:
+            async with self.storage.async_lock():
+                return await asyncio.to_thread(_locked_call)
+        except ValueError as e:
+            return f"参数错误: {e}"
         except Exception as e:
             logger.error(f"[{PLUGIN_NAME}] {tool_label} 执行异常: {e}")
-            return f"操作失败：{e}"
+            return f"操作失败: {e}"
 
-    @llm_tool(name="query_schedule")
-    async def query_schedule(
+    @llm_tool(name="mindful_planner")
+    async def mindful_planner(
         self,
         event: AstrMessageEvent,
-        date_str: str = "today",
+        action: str = "query",
+        target: str = "",
+        when: str = "",
+        note: str = "",
     ) -> str:
-        """查询课表/日程/周期/备忘。
+        """查个人课表日程，管理单次日程DDL、备忘与周期打卡（非日记/长期记忆）。
 
         Args:
-            date_str(string): today|tomorrow|day_after_tomorrow|this_week|next_week|daily|memos|all|YYYY-MM-DD。
+            action(string): query|add_event|edit_event|add_memo|add_task|done|del|pin
+            target(string): 标题/内容(query填today/tomorrow/this_week/next_week/daily/memos/日期)
+            when(string): 日期或时间(如tomorrow 14:00,08:30)
+            note(string): 地点/备注/重要/提前N天/置顶/周1,3,5/每N天/关闹钟
         """
-        clean_date = str(date_str or "today").strip()
-        action = "list_all" if clean_date.lower() in ("all", "list_all") else "query_day"
-        return await self._run_llm_action(
-            "query_schedule",
+        raw_act = str(action or "query").strip().lower()
+        is_query = raw_act in (
+            "",
+            "query",
+            "get",
+            "list",
+            "search",
+            "today",
+            "tomorrow",
+            "day_after_tomorrow",
+            "yesterday",
+            "this_week",
+            "next_week",
+            "daily",
+            "memos",
+            "memo",
+            "week",
+        )
+        if is_query:
+            return await self._run_llm_read(
+                "mindful_planner",
+                self.manager.handle_llm_planner,
+                action=action,
+                target=target,
+                when=when,
+                note=note,
+            )
+        return await self._run_llm_write(
+            "mindful_planner",
+            self.manager.handle_llm_planner,
             action=action,
-            date_str=clean_date or "today",
-            profile_name="",
-        )
-
-    @llm_tool(name="manage_event_or_memo")
-    async def manage_event_or_memo(
-        self,
-        event: AstrMessageEvent,
-        action: str = "add_schedule",
-        title: str = "",
-        date_str: str = "today",
-        start_time: str = "",
-        end_time: str = "",
-        location: str = "",
-        note: str = "",
-        enable_remind: Optional[bool] = None,
-        advance_min: Optional[int] = None,
-        is_important: Optional[bool] = None,
-        remind_days_before: Optional[int] = None,
-    ) -> str:
-        """管理单次日程与无钟点备忘。
-
-        Args:
-            action(string): add_schedule|update_schedule|complete_schedule|delete_schedule|add_memo|complete_memo|pin_memo|unpin_memo|delete_memo
-            title(string): 标题/关键词
-            date_str(string): today|tomorrow|YYYY-MM-DD|星期
-            start_time(string): 开始HH:MM(全天留空)
-            end_time(string): 结束HH:MM
-            location(string): 地点
-            note(string): 备注
-            enable_remind(boolean): 闹钟开关,默认true
-            advance_min(number): 提前分钟
-            is_important(boolean): 重要/DDL倒计时(add_memo时可置顶)
-            remind_days_before(number): 提前N天硬提醒(0~30)
-        """
-        raw = str(action or "add_schedule").strip().lower()
-        act_map = {
-            "add": "add_schedule",
-            "create": "add_schedule",
-            "update": "update_schedule",
-            "edit": "update_schedule",
-            "complete": "complete_schedule",
-            "done": "complete_schedule",
-            "finish": "complete_schedule",
-            "delete": "delete_schedule",
-            "remove": "delete_schedule",
-            "memo": "add_memo",
-            "pin": "pin_memo",
-            "pin_memo": "pin_memo",
-            "top_memo": "pin_memo",
-            "unpin": "unpin_memo",
-            "unpin_memo": "unpin_memo",
-            "toggle_pin_memo": "toggle_pin_memo",
-        }
-        mapped = act_map.get(raw, raw)
-        return await self._run_llm_action(
-            "manage_event_or_memo",
-            action=mapped,
-            target=title,
-            date_str=date_str,
-            start_time=start_time,
-            end_time=end_time,
-            location=location,
+            target=target,
+            when=when,
             note=note,
-            enable_remind=enable_remind,
-            advance_min=advance_min,
-            today_only=False,
-            is_important=is_important,
-            remind_days_before=remind_days_before,
         )
 
-    @llm_tool(name="manage_daily_task")
-    async def manage_daily_task(
+    @llm_tool(name="mindful_course")
+    async def mindful_course(
         self,
         event: AstrMessageEvent,
-        action: str = "add",
-        title: str = "",
-        time_str: str = "",
-        enable_remind: Optional[bool] = None,
-        advance_min: Optional[int] = None,
-        repeat_type: str = "",
-        interval_days: Optional[int] = None,
-        repeat_weekdays: str = "",
-        description: str = "",
-        today_only: bool = False,
-    ) -> str:
-        """管理周期任务与每日打卡。
-
-        Args:
-            action(string): add|complete|update|delete
-            title(string): 任务名
-            time_str(string): HH:MM(空为弹性)
-            enable_remind(boolean): true准点/false弹性
-            advance_min(number): 提前分钟,默认15
-            repeat_type(string): daily|interval|weekdays
-            interval_days(number): 隔N天
-            repeat_weekdays(string): 如1,3,5
-            description(string): 要求
-            today_only(boolean): 仅今日
-        """
-        raw = str(action or "add").strip().lower()
-        act_map = {
-            "add": "add_daily_task",
-            "create": "add_daily_task",
-            "add_daily_task": "add_daily_task",
-            "complete": "complete_daily_task",
-            "done": "complete_daily_task",
-            "check": "complete_daily_task",
-            "checkin": "complete_daily_task",
-            "finish": "complete_daily_task",
-            "complete_daily_task": "complete_daily_task",
-            "update": "update_daily_task",
-            "edit": "update_daily_task",
-            "toggle": "update_daily_task",
-            "update_daily_task": "update_daily_task",
-            "delete": "delete_daily_task",
-            "remove": "delete_daily_task",
-            "delete_daily_task": "delete_daily_task",
-        }
-        mapped = act_map.get(raw, raw)
-        return await self._run_llm_action(
-            "manage_daily_task",
-            action=mapped,
-            target=title,
-            start_time=time_str,
-            enable_remind=enable_remind,
-            advance_min=advance_min,
-            repeat_type=repeat_type,
-            interval_days=interval_days,
-            repeat_weekdays=repeat_weekdays,
-            description=description,
-            checklist="",
-            today_only=today_only,
-        )
-
-    @llm_tool(name="manage_course")
-    async def manage_course(
-        self,
-        event: AstrMessageEvent,
-        action: str = "toggle_remind",
-        course_name: str = "",
-        date_str: str = "today",
+        action: str = "cancel",
+        course: str = "",
+        date: str = "today",
         to_date: str = "",
-        reschedule_mode: str = "move",
-        day_of_week: str = "",
-        start_time: str = "",
-        end_time: str = "",
-        start_period: int = 0,
-        end_period: int = 0,
-        location: str = "",
-        enable_remind: Optional[bool] = None,
-        advance_min: Optional[int] = None,
-        today_only: bool = False,
-        note: str = "",
+        detail: str = "",
     ) -> str:
-        """管理课表:调课/提前下课/停课恢复/闹钟/改课。
+        """既有课表临时变动：请假/放假/恢复/提前下课/调课/仅今日改教室备注。
 
         Args:
-            action(string): reschedule_course(单节)|move_day_courses(整天)|undo_reschedule|end_course_early(提前下课)|undo_end_course_early|cancel_course(停课/请假,note含请假=请假,课名空=全天)|restore_cancel(恢复停课)|toggle_remind|update_course|add_course|delete_course
-            course_name(string): 课名/组ID(全天放假或恢复可留空)
-            date_str(string): 日期/原日期(today|周五|YYYY-MM-DD)
-            to_date(string): 目标日/放假结束日(YYYY-MM-DD)
-            reschedule_mode(string): move|replace|swap
-            day_of_week(string): 星期1~7
-            start_time(string): 上课HH:MM
-            end_time(string): 下课HH:MM
-            start_period(number): 起始节
-            end_period(number): 结束节
-            location(string): 教室
-            enable_remind(boolean): 闹钟
-            advance_min(number): 提前分
-            today_only(boolean): 仅今日(改教室/备注/闹钟不改课表)
-            note(string): 备注
+            action(string): cancel|restore|end_early|undo_early|move|move_day|undo_move|temp_edit|remind
+            course(string): 课名/组ID(全天放假或整天调课留空)
+            date(string): 当天/原日期(默认today)
+            to_date(string): 目标日/放假结束日
+            detail(string): 请假/教室/HH:MM/swap/备注/开或关
         """
-        raw = str(action or "toggle_remind").strip().lower()
-        act_map = {
-            "toggle": "toggle_course_remind",
-            "toggle_remind": "toggle_course_remind",
-            "toggle_course_remind": "toggle_course_remind",
-            "cancel": "cancel_course",
-            "cancel_course": "cancel_course",
-            "leave": "cancel_course",
-            "ask_leave": "cancel_course",
-            "leave_course": "cancel_course",
-            "cancel_day": "cancel_day_courses",
-            "cancel_day_courses": "cancel_day_courses",
-            "holiday": "cancel_day_courses",
-            "restore_cancel": "restore_cancel",
-            "undo_cancel": "restore_cancel",
-            "uncancel": "restore_cancel",
-            "restore_course": "restore_cancel",
-            "restore_cancelled_course": "restore_cancel",
-            "end_early": "end_course_early",
-            "early_end": "end_course_early",
-            "finish_early": "end_course_early",
-            "end_course_early": "end_course_early",
-            "undo_end_early": "undo_end_course_early",
-            "undo_early_end": "undo_end_course_early",
-            "undo_end_course_early": "undo_end_course_early",
-            "reschedule": "reschedule_course",
-            "reschedule_course": "reschedule_course",
-            "move_course": "reschedule_course",
-            "move_day": "move_day_courses",
-            "move_day_courses": "move_day_courses",
-            "reschedule_day": "move_day_courses",
-            "swap_day_courses": "move_day_courses",
-            "undo_reschedule": "undo_reschedule",
-            "cancel_reschedule": "undo_reschedule",
-            "revert_reschedule": "undo_reschedule",
-            "update": "update_course",
-            "edit": "update_course",
-            "update_course": "update_course",
-            "edit_course": "update_course",
-            "add": "add_course",
-            "add_course": "add_course",
-            "delete": "delete_course",
-            "remove": "delete_course",
-            "delete_course": "delete_course",
-            "switch": "switch_profile",
-            "switch_profile": "switch_profile",
-            "create": "create_profile",
-            "create_profile": "create_profile",
-        }
-        mapped = act_map.get(raw, raw)
-        eff_note = note
-        if not str(eff_note or "").strip() and raw in ("leave", "ask_leave", "leave_course"):
-            eff_note = "请假"
-        return await self._run_llm_action(
-            "manage_course",
-            action=mapped,
-            target=course_name,
-            date_str=date_str,
+        return await self._run_llm_write(
+            "mindful_course",
+            self.manager.handle_llm_course,
+            action=action,
+            course=course,
+            date=date,
             to_date=to_date,
-            reschedule_mode=reschedule_mode,
-            day_of_week=day_of_week,
-            start_time=start_time,
-            end_time=end_time,
-            start_period=start_period,
-            end_period=end_period,
-            weeks="",
-            from_week=None,
-            location=location,
-            teacher="",
-            note=eff_note,
-            enable_remind=enable_remind,
-            advance_min=advance_min,
-            today_only=today_only,
+            detail=detail,
         )
 
     # =========================================================================

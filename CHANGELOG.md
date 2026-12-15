@@ -4,6 +4,19 @@
 
 ---
 
+## [v2.17.0] - 2026-12-15
+### ⚡ 面向 DeepSeek-V4.1-Flash-1214 的工具瘦身、返回压缩与并发锁加固
+- **4 工具 37 参数收敛为 2 个正交极简多态工具**（[main.py](main.py)、[schedule_manager.py](schedule_manager.py)）：
+  - 注册带明确业务前缀与跨插件边界说明的 `mindful_planner`（4 参数：`action, target, when, note`）与 `mindful_course`（5 参数：`action, course, date, to_date, detail`），总 Schema Token 压缩超 60%；
+  - 将低频管理操作（固定课表永久增删改、多课表切换新建、`query(all)` 全量导出）下沉至侧边栏 WebUI 与 `/课表` 指令（`/课表 全部`、`/备忘`、WebUI 路由及 `on_llm_request` 无感看板/防重发机制均零副作用完整保留）。
+- **极致压缩 Tool Result 与强容错解析**（[schedule_manager.py](schedule_manager.py)）：
+  - 新增 `format_llm_query` 与多态入口 `handle_llm_planner` / `handle_llm_course`：查询默认最多 5 条紧凑单行（周课表按天单行聚合），剥离内部 UUID 与客套废话；
+  - 写操作统一返回 `OK | 动作 ...` 极简确认行，并自动清洗前导 `#`、多余空格与口语时间/全半角符号，缺参或重名冲突时返回极简纠错/消歧提示。
+- **并发调用安全（Lost Update 防护）**（[main.py](main.py)）：
+  - 写工具统一通过 `async with self.storage.async_lock():` 串行化并叠加 `storage._lock` 保护，彻底防止 `1214` 同轮并发多次调用导致的文件读写竞态覆盖。
+
+---
+
 ## [v2.16.3] - 2026-12-14
 ### ✨ 优化课程编辑弹窗单次快捷操作分区与底栏全宽对齐
 - **语义分层排版（方案 A）**（[index.html](views/schedule-manager/index.html)、[app.js](views/schedule-manager/app.js)、[style.css](views/schedule-manager/style.css)）：
