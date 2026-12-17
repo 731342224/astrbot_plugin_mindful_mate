@@ -39,7 +39,7 @@ BANNER_PREFIX = "[实时状态看板 |"
     PLUGIN_NAME,
     "夜玄",
     "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生决策模型主动陪伴管家",
-    "2.17.0",
+    "2.17.2",
     "https://github.com/731342224/astrbot_plugin_mindful_mate",
 )
 class SchedulePlugin(Star):
@@ -60,7 +60,7 @@ class SchedulePlugin(Star):
 
         self._register_web_apis()
         logger.info(
-            f"[{PLUGIN_NAME}] v2.17.0 已初始化 | 数据目录: {self.storage.data_dir} | "
+            f"[{PLUGIN_NAME}] v2.17.2 已初始化 | 数据目录: {self.storage.data_dir} | "
             f"主动引擎: {'启用' if self.proactive_engine else '关闭'}"
         )
 
@@ -480,6 +480,101 @@ class SchedulePlugin(Star):
             logger.debug(f"[{PLUGIN_NAME}] 主动唤醒工具过滤跳过: {e}")
         return False
 
+    @staticmethod
+    def _has_non_empty_func_tool(func_tool: Any) -> bool:
+        if func_tool is None:
+            return False
+        if isinstance(func_tool, (list, tuple, set, dict)):
+            return len(func_tool) > 0
+        empty_fn = getattr(func_tool, "empty", None)
+        if callable(empty_fn):
+            try:
+                return not bool(empty_fn())
+            except Exception:
+                pass
+        for attr in ("tools", "func_list", "_tools", "functions"):
+            if hasattr(func_tool, attr):
+                val = getattr(func_tool, attr, None)
+                if isinstance(val, (list, tuple, set, dict)):
+                    return len(val) > 0
+        desc_fn = getattr(func_tool, "get_func_desc_openai_style", None)
+        if callable(desc_fn):
+            try:
+                return bool(desc_fn())
+            except Exception:
+                pass
+        if hasattr(func_tool, "__len__"):
+            try:
+                return len(func_tool) > 0
+            except Exception:
+                pass
+        return False
+
+    @classmethod
+    def _has_non_empty_contexts(cls, contexts: Any) -> bool:
+        if not isinstance(contexts, (list, tuple)) or not contexts:
+            return False
+        return any(bool(cls._extract_msg_text(m).strip()) for m in contexts)
+
+    @staticmethod
+    def _has_populated_event_result(event: Any) -> bool:
+        if event is None:
+            return False
+        try:
+            res = event.get_result() if callable(getattr(event, "get_result", None)) else getattr(event, "_result", None)
+            if res is None:
+                return False
+            chain = getattr(res, "chain", None)
+            if isinstance(chain, list) and len(chain) > 0:
+                return True
+            if callable(getattr(res, "get_plain_text", None)):
+                if str(res.get_plain_text() or "").strip():
+                    return True
+            if str(getattr(res, "text", "") or "").strip():
+                return True
+        except Exception:
+            return False
+        return False
+
+    @classmethod
+    def _inspect_llm_request_shape(cls, event: Any, req: Any) -> Dict[str, Any]:
+        """提取用于判定辅助调用的请求结构特征，返回判定结果与关键字段。"""
+        has_result = cls._has_populated_event_result(event)
+        req_prompt = str(getattr(req, "prompt", "") or "")
+        req_prompt_stripped = req_prompt.lstrip()
+        is_proactive_prompt = req_prompt_stripped.startswith((PROACTIVE_WAKEUP_MARKER, BANNER_PREFIX))
+        has_sys = bool(str(getattr(req, "system_prompt", "") or "").strip())
+        has_ctx = cls._has_non_empty_contexts(getattr(req, "contexts", None))
+        func_tool = getattr(req, "func_tool", None)
+        has_tools = cls._has_non_empty_func_tool(func_tool)
+
+        if has_result:
+            is_aux = True
+        elif is_proactive_prompt:
+            is_aux = False
+        else:
+            is_aux = (not has_sys) and (not has_ctx) and (not has_tools)
+
+        return {
+            "is_auxiliary": is_aux,
+            "has_result": has_result,
+            "is_proactive_prompt": is_proactive_prompt,
+            "has_sys": has_sys,
+            "has_ctx": has_ctx,
+            "has_tools": has_tools,
+            "func_tool_cls": type(func_tool).__name__ if func_tool is not None else "None",
+            "prompt_len": len(req_prompt),
+            "prompt_head": req_prompt_stripped[:24].replace("\n", " "),
+        }
+
+    @classmethod
+    def _is_auxiliary_llm_request(cls, event: Any, req: Any) -> bool:
+        """
+        识别并跳过插件内部的无状态副模型调用或回复后处理/装饰阶段的二次 LLM 调用
+        （如表情包提取关键词、摘要压缩），同时严格放行主动唤醒主请求与工具循环。
+        """
+        return bool(cls._inspect_llm_request_shape(event, req)["is_auxiliary"])
+
     @filter.on_llm_request()
     async def inject_context_banner(self, event: AstrMessageEvent, req: ProviderRequest):
         """
@@ -491,6 +586,21 @@ class SchedulePlugin(Star):
             self._strip_proactive_blocked_tools(event, req, umo=umo)
         except Exception as e:
             logger.debug(f"[{PLUGIN_NAME}] 主动唤醒工具过滤跳过: {e}")
+        shape = self._inspect_llm_request_shape(event, req)
+        if shape["is_auxiliary"]:
+            logger.debug(
+                f"[{PLUGIN_NAME}] 跳过辅助/后处理 LLM 请求看板注入 | "
+                f"has_result={shape['has_result']} sys={shape['has_sys']} ctx={shape['has_ctx']} "
+                f"tools={shape['has_tools']}({shape['func_tool_cls']})"
+            )
+            return
+        if not (shape["has_sys"] and shape["has_ctx"] and shape["has_tools"]):
+            logger.info(
+                f"[{PLUGIN_NAME}] 边界放行诊断 | sys={shape['has_sys']} ctx={shape['has_ctx']} "
+                f"tools={shape['has_tools']}({shape['func_tool_cls']}) "
+                f"proactive={shape['is_proactive_prompt']} prompt_len={shape['prompt_len']} "
+                f"head={shape['prompt_head']!r}"
+            )
         is_private = True
         if hasattr(event, "is_private_chat") and callable(event.is_private_chat):
             try:

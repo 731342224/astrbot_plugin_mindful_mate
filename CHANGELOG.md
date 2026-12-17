@@ -4,6 +4,24 @@
 
 ---
 
+## [v2.17.2] - 2026-12-17
+### 🔧 修复空工具容器对象与文本引用导致辅助请求过滤漏判
+- **加固 `_is_auxiliary_llm_request()` 判定精度**（[main.py](main.py)）：
+  - **修复空 `FuncCallHolder` 漏判**：`_has_non_empty_func_tool()` 优先校验 `.empty()`、`.func_list`、`.tools`、`.get_func_desc_openai_style()` 与 `__len__`，未知空对象默认回退 `False`，彻底解决 `bool(empty_holder)` 恒为 `True` 导致三空判定失效的问题；
+  - **修正优先级与前缀白名单**：将 `event.get_result()` 非空拦截（条件 A）移至最高优先级，且主动唤醒白名单严格改为 `req.prompt.lstrip().startswith(...)`，防止其他插件在提示词中引用 `[主动唤醒指令...` 原话时绕过拦截；
+  - **过滤空白占位历史**：新增 `_has_non_empty_contexts()`，不再把仅含空文本的占位上下文误算为有效对话历史；
+  - **边界放行诊断日志**：当非三满条件被放行时输出精简 `logger.info` 诊断字段，方便对照 AstrBot 实际 `ProviderRequest` 结构继续精确调优。
+
+---
+
+## [v2.17.1] - 2026-12-17
+### 🛡️ 过滤插件辅助/后处理副模型请求，消除无感看板误注入
+- **新增 `_is_auxiliary_llm_request()` 精准拦截逻辑**（[main.py](main.py)）：
+  - 当其他插件（如表情包插件在结果装饰阶段压缩关键词）复用当前会话 `event` 触发 `on_llm_request` 时，若检测到 `event` 已产出回复内容（`result` 非空），或 `req` 属于无系统提示、无对话历史且无工具挂载的裸辅助调用，自动跳过 `[实时状态看板]` 注入，彻底省去每轮多余的上下文 Token 消耗；
+  - 严格通过 `req.prompt` 中的主动唤醒标记做白名单放行，并保留工具循环第 2+ 轮放行，确保正常私聊与主动唤醒陪伴 100% 正常注入看板。
+
+---
+
 ## [v2.17.0] - 2026-12-15
 ### ⚡ 面向 DeepSeek-V4.1-Flash-1214 的工具瘦身、返回压缩与并发锁加固
 - **4 工具 37 参数收敛为 2 个正交极简多态工具**（[main.py](main.py)、[schedule_manager.py](schedule_manager.py)）：
