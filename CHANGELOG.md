@@ -4,6 +4,14 @@
 
 ---
 
+## [v2.17.3] - 2026-12-18
+### ⚡ 保护主动唤醒前缀缓存：停止动态删减 `send_message_to_user` 工具定义
+- **彻底保持主动唤醒与普通对话工具前缀一致**（[main.py](main.py)）：
+  - 移除 `@filter.on_llm_request` 中主动唤醒轮次临时剔除 `send_message_to_user` 的 `_strip_proactive_blocked_tools()` 逻辑，避免「工具定义」前缀发生变化导致整段历史对话 KV Cache 失活重算；
+  - 防重复发消息继续由 [proactive_engine.py](proactive_engine.py) 主动唤醒提示词末尾的强约束保障（位于请求尾部，不影响前缀缓存）。
+
+---
+
 ## [v2.17.2] - 2026-12-17
 ### 🔧 修复空工具容器对象与文本引用导致辅助请求过滤漏判
 - **加固 `_is_auxiliary_llm_request()` 判定精度**（[main.py](main.py)）：
