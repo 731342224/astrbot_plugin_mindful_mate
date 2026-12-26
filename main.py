@@ -22,9 +22,11 @@ except ImportError:
         TextPart = None
 
 from .proactive_engine import (
+    PROACTIVE_BLOCKED_TOOL_NAMES,
     PROACTIVE_WAKEUP_MARKER,
     ProactiveEngine,
     invalidate_decision_scan_cache,
+    is_agent_status_boilerplate,
 )
 from .schedule_manager import ScheduleManager
 from .storage import ScheduleEvent, ScheduleStorage, _coerce_bool, mask_secret
@@ -37,7 +39,7 @@ BANNER_PREFIX = "[实时状态看板 |"
     PLUGIN_NAME,
     "夜玄",
     "心跳日程伴侣：四模块解耦智能课表、日程、周期任务与原生决策模型主动陪伴管家",
-    "2.17.3",
+    "2.18.1",
     "https://github.com/731342224/astrbot_plugin_mindful_mate",
 )
 class SchedulePlugin(Star):
@@ -58,7 +60,7 @@ class SchedulePlugin(Star):
 
         self._register_web_apis()
         logger.info(
-            f"[{PLUGIN_NAME}] v2.17.3 已初始化 | 数据目录: {self.storage.data_dir} | "
+            f"[{PLUGIN_NAME}] v2.18.1 已初始化 | 数据目录: {self.storage.data_dir} | "
             f"主动引擎: {'启用' if self.proactive_engine else '关闭'}"
         )
 
@@ -100,6 +102,10 @@ class SchedulePlugin(Star):
     def _get_wakeup_mode_info(self) -> Dict[str, Any]:
         engine = self.proactive_engine or self._build_proactive_engine()
         return engine.get_wakeup_mode_info()
+
+    def _get_health_status(self) -> Dict[str, Any]:
+        engine = self.proactive_engine or self._build_proactive_engine()
+        return engine.get_health_status()
 
     def _list_available_providers(self) -> List[Dict[str, Any]]:
         engine = self.proactive_engine or self._build_proactive_engine()
@@ -473,6 +479,36 @@ class SchedulePlugin(Star):
         """
         return bool(cls._inspect_llm_request_shape(event, req)["is_auxiliary"])
 
+    @classmethod
+    def _contexts_show_send_tool_in_current_turn(cls, contexts: Any) -> bool:
+        """仅扫描当前轮次（最后一条 user 消息之后）是否已通过 send_message_to_user 发出正文。"""
+        if not isinstance(contexts, (list, tuple)) or not contexts:
+            return False
+        for msg in reversed(contexts):
+            role = (msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", "")) or ""
+            role = str(role).strip().lower()
+            if role == "user":
+                break
+            if role == "assistant":
+                tcs = msg.get("tool_calls") if isinstance(msg, dict) else getattr(msg, "tool_calls", None)
+                if isinstance(tcs, (list, tuple)):
+                    for tc in tcs:
+                        if isinstance(tc, dict):
+                            fn = tc.get("function")
+                            name = tc.get("name") or (fn.get("name") if isinstance(fn, dict) else "")
+                        else:
+                            fn = getattr(tc, "function", None)
+                            name = getattr(tc, "name", "") or (getattr(fn, "name", "") if fn is not None else "")
+                        if str(name or "").strip() in PROACTIVE_BLOCKED_TOOL_NAMES:
+                            return True
+            elif role == "tool":
+                t_name = (msg.get("name") if isinstance(msg, dict) else getattr(msg, "name", "")) or ""
+                if str(t_name).strip() in PROACTIVE_BLOCKED_TOOL_NAMES:
+                    return True
+                if "message sent to session" in cls._extract_msg_text(msg).lower():
+                    return True
+        return False
+
     @filter.on_llm_request()
     async def inject_context_banner(self, event: AstrMessageEvent, req: ProviderRequest):
         """
@@ -480,6 +516,14 @@ class SchedulePlugin(Star):
         绝不改写 system_prompt 与 tools 前缀，且避免在历史中间插入 role=system 引发 Claude/Gemini 400。
         """
         umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        if umo and ProactiveEngine.is_agent_turn_active(umo):
+            if self._contexts_show_send_tool_in_current_turn(getattr(req, "contexts", None)):
+                ProactiveEngine.mark_agent_turn_sent_via_tool(umo)
+                if callable(getattr(event, "set_extra", None)):
+                    try:
+                        event.set_extra("mindful_sent_via_tool", True)
+                    except Exception:
+                        pass
         shape = self._inspect_llm_request_shape(event, req)
         if shape["is_auxiliary"]:
             logger.debug(
@@ -553,6 +597,86 @@ class SchedulePlugin(Star):
                 req.contexts = new_contexts
         except Exception as e:
             logger.debug(f"[{PLUGIN_NAME}] 状态看板注入跳过: {e}")
+
+    @staticmethod
+    def _is_system_or_proactive_event(event: Any, umo: str = "") -> bool:
+        if ProactiveEngine.is_agent_turn_active(umo):
+            return True
+        if event is None:
+            return False
+        sender_name = ""
+        if hasattr(event, "get_sender_name") and callable(event.get_sender_name):
+            try:
+                sender_name = str(event.get_sender_name() or "").strip()
+            except Exception:
+                sender_name = ""
+        if not sender_name:
+            sender_name = str(getattr(event, "sender", "") or "").strip()
+        if sender_name.lower() == "system":
+            return True
+        msg_str = str(getattr(event, "message_str", "") or "")
+        if not msg_str and hasattr(event, "get_message_str") and callable(event.get_message_str):
+            try:
+                msg_str = str(event.get_message_str() or "")
+            except Exception:
+                msg_str = ""
+        msg_l = msg_str.lstrip()
+        return (
+            PROACTIVE_WAKEUP_MARKER in msg_l
+            or msg_l.lower().startswith("output your last task result")
+            or msg_l.startswith(("[CronJob]", "【后台"))
+        )
+
+    @staticmethod
+    def _extract_plain_only_chain_text(chain: Any) -> Optional[str]:
+        if not isinstance(chain, list) or not chain:
+            return None
+        parts: List[str] = []
+        for seg in chain:
+            if isinstance(seg, str):
+                parts.append(seg)
+                continue
+            cls_name = type(seg).__name__.lower()
+            seg_type = str(getattr(seg, "type", "") or "").lower()
+            if cls_name in ("plain", "text", "textpart") or seg_type in ("plain", "text"):
+                txt = getattr(seg, "text", None)
+                parts.append(str(txt if txt is not None else ""))
+            else:
+                return None
+        joined = "".join(parts).strip()
+        return joined or None
+
+    @filter.on_decorating_result()
+    async def suppress_task_status_tail(self, event: AstrMessageEvent):
+        """静默拦截 Agent 在工具发完消息后残留的纯状态收尾词（如 Task complete / Done.）。"""
+        try:
+            res = event.get_result() if callable(getattr(event, "get_result", None)) else getattr(event, "_result", None)
+            if res is None:
+                return
+            chain = getattr(res, "chain", None)
+            plain_text = self._extract_plain_only_chain_text(chain)
+            if not plain_text:
+                return
+            umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
+            is_sys = self._is_system_or_proactive_event(event, umo=umo)
+            sent_via_tool = ProactiveEngine.has_agent_turn_sent_via_tool(umo)
+            if not sent_via_tool and callable(getattr(event, "get_extra", None)):
+                try:
+                    sent_via_tool = bool(event.get_extra("mindful_sent_via_tool"))
+                except Exception:
+                    sent_via_tool = False
+            if sent_via_tool and is_sys:
+                chain.clear()
+                logger.info(
+                    f"[{PLUGIN_NAME}] 本轮主动唤醒已通过 send_message_to_user 发送正文，"
+                    f"已静默拦截收尾文本: {plain_text[:40]!r}"
+                )
+                return
+            if is_agent_status_boilerplate(plain_text, is_system_turn=is_sys):
+                chain.clear()
+                logger.info(f"[{PLUGIN_NAME}] 已静默拦截无意义任务收尾语: {plain_text!r}")
+        except Exception as e:
+            logger.debug(f"[{PLUGIN_NAME}] 收尾状态词过滤跳过: {e}")
 
     # =========================================================================
     # 5. 统一侧边栏 WebUI 后端 API 路由
@@ -683,6 +807,7 @@ class SchedulePlugin(Star):
                     "proactive_running": self._is_proactive_running(),
                     "jev_mode": self._get_jev_mode_info(),
                     "wakeup_mode_info": self._get_wakeup_mode_info(),
+                    "health_status": self._get_health_status(),
                     "available_providers": self._list_available_providers(),
                 }
 
@@ -1180,6 +1305,7 @@ class SchedulePlugin(Star):
                         "session_state": self.storage.get_session_state(),
                         "proactive_running": self._is_proactive_running(),
                         "jev_mode": self._get_jev_mode_info(),
+                        "health_status": self._get_health_status(),
                         "available_providers": self._list_available_providers(),
                     }
                 )
@@ -1199,6 +1325,11 @@ class SchedulePlugin(Star):
             elif action == "rescan":
                 invalidate_decision_scan_cache()
                 msg = "已重新扫描可用决策模型与提供商"
+            elif action == "refresh_health_status":
+                msg = "已刷新健康快照联动状态"
+            elif action == "reset_health_fingerprints":
+                removed_cnt = await asyncio.to_thread(self.storage.reset_consumed_health_events)
+                msg = f"已重置 {removed_cnt} 条已消费健康事件指纹"
             elif action == "delete_log":
                 ok = await asyncio.to_thread(
                     self.storage.delete_jev_log,
@@ -1313,6 +1444,11 @@ class SchedulePlugin(Star):
                     "max_daily_proactive",
                     "trash_retention_days",
                     "wakeup_mode",
+                    "health_integration_enabled",
+                    "health_snapshot_path",
+                    "health_snapshot_ttl_min",
+                    "health_rest_dnd_enabled",
+                    "health_consumed_retention_days",
                 ):
                     if key in body:
                         updates[key] = body[key]
@@ -1335,6 +1471,7 @@ class SchedulePlugin(Star):
                     "proactive_running": self._is_proactive_running(),
                     "jev_mode": self._get_jev_mode_info(),
                     "wakeup_mode_info": self._get_wakeup_mode_info(),
+                    "health_status": self._get_health_status(),
                     "available_providers": self._list_available_providers(),
                     "courses": self._serialize_courses(),
                     "events": self._serialize_events(),

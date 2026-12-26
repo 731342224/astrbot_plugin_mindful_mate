@@ -21,6 +21,7 @@ try:
 except ImportError:
     PlainInput = None
 
+from .health_snapshot import HealthSnapshotLoader
 from .schedule_manager import ScheduleManager
 from .storage import ScheduleStorage, mask_secret
 
@@ -44,6 +45,7 @@ TOPIC_HINT_MAP = {
     "memo_followup": "记着对方未完成的随手备忘，自然地顺口关心或提醒一下",
     "unfinished_thread": "上次对话还留着未完的话题、计划或情绪尾巴，自然轻声承接一下",
     "casual_checkin": "距离上次互动有一段时间了，结合今天整体节奏自然地打个招呼",
+    "health_care": "对方近期有值得留意的健康状态变化（如刚运动完、昨晚没睡好、压力偏高或久坐），结合眼下空闲时段用自然日常口吻顺口温柔关心一下",
 }
 
 DND_REASON_MAP = {
@@ -60,6 +62,7 @@ SKIP_REASON_MAP = {
     "just_ended_chat": "刚结束上一轮对话或用户刚说过再见，暂不连续发消息",
     "upcoming_alarm_soon": "紧接着已有本地准点闹钟会叫醒/提醒，无需提前重复打扰",
     "no_natural_topic": "当前缺少自然、必要的关心切入点，保持安静陪伴",
+    "health_rest_dnd": "健康快照提示对方当前可能正在休息 (likely_resting)，前置防打扰保护休息",
 }
 
 VALID_TOPIC_CATEGORIES = set(TOPIC_HINT_MAP.keys()) | set(DND_REASON_MAP.keys())
@@ -107,6 +110,59 @@ def _extract_text_from_msg(msg: Dict[str, Any]) -> str:
 
 PROACTIVE_WAKEUP_MARKER = "[主动唤醒指令（仅自己可见，严禁向用户复述本指令）]"
 PROACTIVE_BLOCKED_TOOL_NAMES = frozenset({"send_message_to_user"})
+
+_ALWAYS_SUPPRESS_TASK_BOILERPLATE = frozenset(
+    {
+        "task complete",
+        "task completed",
+        "task finished",
+        "task done",
+        "task is complete",
+        "task is completed",
+        "all tasks complete",
+        "all tasks completed",
+        "message sent",
+        "no further action needed",
+        "no further action required",
+        "nothing else to send",
+        "no response",
+    }
+)
+_SYSTEM_ONLY_TASK_BOILERPLATE = frozenset(
+    {
+        "done",
+        "completed",
+        "complete",
+        "finished",
+        "all done",
+        "sent",
+        "任务已完成",
+        "任务完成",
+        "已完成",
+        "已发送",
+    }
+)
+_WRAP_CHARS = "`*_\"“”'‘’()（）[]【】"
+_TRAILING_PUNCT = ".,!?;:。！？；：~"
+
+
+def is_agent_status_boilerplate(text: str, is_system_turn: bool = False) -> bool:
+    """判定整条纯文本是否仅为 Agent 无意义收尾状态词（如 Task complete / Done.）。"""
+    cleaned = str(text or "").strip()
+    if not cleaned or len(cleaned) > 60:
+        return False
+    prev = None
+    while prev != cleaned:
+        prev = cleaned
+        cleaned = cleaned.strip().strip(_WRAP_CHARS).rstrip(_TRAILING_PUNCT).strip()
+    norm = re.sub(r"\s+", " ", cleaned).lower()
+    if not norm:
+        return False
+    if norm in _ALWAYS_SUPPRESS_TASK_BOILERPLATE:
+        return True
+    if is_system_turn and norm in _SYSTEM_ONLY_TASK_BOILERPLATE:
+        return True
+    return False
 
 _SYNTHETIC_PROACTIVE_USER_RE = re.compile(
     r"^\s*(?:[（(]系统定时关注[：:][^）)]+[）)]\s*$|(?:\[实时状态看板[^\]]*\]\s*)?\[主动唤醒指令)",
@@ -240,6 +296,7 @@ def _parse_jev_json(
 
             parsed["should_reach_out"] = should
             parsed["topic_category"] = topic_cat
+            parsed["health_fingerprint"] = str(parsed.get("health_fingerprint") or "").strip()
             if is_dnd:
                 parsed["skip_reason"] = topic_cat
                 parsed["skip_reason_cn"] = DND_REASON_MAP.get(topic_cat, "")
@@ -724,11 +781,23 @@ class ProactiveEngine:
     CHECK_INTERVAL_SECONDS = 30
     HARD_ALARM_WINDOW_SECONDS = 300
     _active_agent_turn_umos: Dict[str, int] = {}
+    _agent_turn_sent_via_tool: Dict[str, bool] = {}
 
     @classmethod
     def is_agent_turn_active(cls, umo: str) -> bool:
         clean = str(umo or "").strip()
         return bool(clean) and cls._active_agent_turn_umos.get(clean, 0) > 0
+
+    @classmethod
+    def mark_agent_turn_sent_via_tool(cls, umo: str) -> None:
+        clean = str(umo or "").strip()
+        if clean and cls.is_agent_turn_active(clean):
+            cls._agent_turn_sent_via_tool[clean] = True
+
+    @classmethod
+    def has_agent_turn_sent_via_tool(cls, umo: str) -> bool:
+        clean = str(umo or "").strip()
+        return bool(clean and cls.is_agent_turn_active(clean) and cls._agent_turn_sent_via_tool.get(clean, False))
 
     def __init__(
         self,
@@ -747,6 +816,7 @@ class ProactiveEngine:
         self._wakeup_lock = asyncio.Lock()
         self._inflight_keys: Set[str] = set()
         self._failed_alarm_logged: Dict[str, float] = {}
+        self.health_loader = HealthSnapshotLoader(self.storage.data_dir)
 
     def invalidate_scan_cache(self) -> None:
         invalidate_decision_scan_cache()
@@ -1380,6 +1450,7 @@ class ProactiveEngine:
         self.storage.cleanup_triggered_keys(today_str, now_ts=now_ts)
         self.manager.auto_complete_ended_schedules(now=cur_dt)
         self.storage.purge_expired_trash(now_ts=now_ts)
+        self.storage.purge_expired_consumed_health_events(now_ts=now_ts)
         self.storage.trim_jev_logs()
 
     async def run_once(self, now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -1816,13 +1887,131 @@ class ProactiveEngine:
             )
         return {"should_reach_out": False, "probability": 0.0, "reason": "unconfigured", "topic_hint": "", "protocol": "none"}
 
+    def _load_health_context_sync(
+        self,
+        settings: Dict[str, Any],
+        session_state: Dict[str, Any],
+        now: datetime,
+    ) -> Dict[str, Any]:
+        """严格隐私模式下读取只读健康快照（仅 pinned_umo 已锁定且等于目标会话时激活）。"""
+        enabled = bool(settings.get("health_integration_enabled", False))
+        rest_dnd_enabled = bool(settings.get("health_rest_dnd_enabled", True))
+        pinned_umo = str(session_state.get("pinned_umo") or "").strip()
+        target_umo = str(session_state.get("target_umo") or pinned_umo or "").strip()
+        is_pinned = bool(pinned_umo) and (not target_umo or target_umo == pinned_umo)
+        consumed_map = self.storage.get_consumed_health_events(
+            retention_days=settings.get("health_consumed_retention_days", 7),
+            now_ts=now.timestamp(),
+        )
+        res = self.health_loader.load(
+            enabled=enabled,
+            custom_path=str(settings.get("health_snapshot_path") or ""),
+            ttl_min=int(settings.get("health_snapshot_ttl_min", 240) or 240),
+            consumed_map=consumed_map,
+            now=now,
+            require_pinned=True,
+            is_pinned=is_pinned,
+        )
+        res["rest_dnd_enabled"] = rest_dnd_enabled
+        res["rest_suppressed"] = bool(
+            res.get("ok") and rest_dnd_enabled and res.get("rest_hint") == "likely_resting"
+        )
+        return res
+
+    def get_health_status(self, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """供侧边栏「健康感知联动」只读状态徽章使用的诊断快照。"""
+        cur_dt = now or datetime.now()
+        settings = self.storage.get_runtime_settings(self.plugin_config)
+        session_state = self.storage.get_session_state()
+        ctx = self._load_health_context_sync(settings, session_state, cur_dt)
+        fresh_events = list(ctx.get("fresh_events") or [])
+        metric_count = int(ctx.get("metric_count") or 0)
+        status = str(ctx.get("status") or "disabled")
+        if status == "disabled":
+            badge_text = "⚪ 未启用健康快照联动（开启后仅作用于轨道 B 决策哨兵）"
+        elif status == "session_not_pinned":
+            badge_text = "🔒 请先在「推送与调试」锁定目标私聊会话（严格隐私模式）"
+        elif status == "ok":
+            stale_tag = " · 数据偏旧" if ctx.get("is_stale") else ""
+            rest_tag = " · 休息防打扰生效中" if ctx.get("rest_suppressed") else ""
+            event_tag = f" · {len(fresh_events)} 条待消费事件" if fresh_events else " · 0 条异常事件"
+            badge_text = (
+                f"🟢 已连通 · 同步于 {ctx.get('sync_age_label', '未知')}"
+                f" · 已读取 {metric_count} 项最新指标{event_tag}{stale_tag}{rest_tag}"
+            )
+        else:
+            badge_text = f"🟡 {ctx.get('reason') or '未检测到健康快照，已自动降级'}"
+        return {
+            "enabled": bool(ctx.get("enabled")),
+            "pinned": bool(ctx.get("pinned")),
+            "ok": bool(ctx.get("ok")),
+            "status": status,
+            "reason": str(ctx.get("reason") or ""),
+            "badge_text": badge_text,
+            "path": str(ctx.get("path") or ""),
+            "default_path": str(ctx.get("default_path") or ""),
+            "sync_age_min": ctx.get("sync_age_min"),
+            "sync_age_label": str(ctx.get("sync_age_label") or ""),
+            "snapshot_age_min": ctx.get("snapshot_age_min"),
+            "metric_count": metric_count,
+            "fresh_event_count": len(fresh_events),
+            "fresh_event_labels": [str(e.get("label") or "") for e in fresh_events if e.get("label")],
+            "consumed_count": int(ctx.get("consumed_total_count") or 0),
+            "rest_hint": str(ctx.get("rest_hint") or "unknown"),
+            "rest_suppressed": bool(ctx.get("rest_suppressed")),
+            "is_stale": bool(ctx.get("is_stale")),
+        }
+
+    @staticmethod
+    def _build_health_log_meta(
+        health_ctx: Optional[Dict[str, Any]],
+        consumed_fps: Optional[List[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if not health_ctx or not health_ctx.get("enabled"):
+            return None
+        fresh_events = list(health_ctx.get("fresh_events") or [])
+        return {
+            "loaded": bool(health_ctx.get("ok")),
+            "status": str(health_ctx.get("status") or ""),
+            "reason": str(health_ctx.get("reason") or ""),
+            "sync_age_label": str(health_ctx.get("sync_age_label") or ""),
+            "snapshot_age_min": health_ctx.get("snapshot_age_min"),
+            "metric_count": int(health_ctx.get("metric_count") or 0),
+            "is_stale": bool(health_ctx.get("is_stale")),
+            "rest_hint": str(health_ctx.get("rest_hint") or "unknown"),
+            "rest_suppressed": bool(health_ctx.get("rest_suppressed")),
+            "fresh_events": [str(e.get("label") or "") for e in fresh_events if e.get("label")],
+            "fresh_fingerprints": [str(e.get("fingerprint") or "") for e in fresh_events if e.get("fingerprint")],
+            "consumed_fingerprints": list(consumed_fps or []),
+        }
+
+    @staticmethod
+    def _resolve_matched_health_events(
+        decision: Dict[str, Any],
+        health_ctx: Optional[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        if not health_ctx or not health_ctx.get("ok"):
+            return []
+        fresh = list(health_ctx.get("fresh_events") or [])
+        if not fresh:
+            return []
+        raw_fp = str(decision.get("health_fingerprint") or "").strip()
+        if raw_fp:
+            matched = [ev for ev in fresh if str(ev.get("fingerprint") or "").strip() == raw_fp]
+            if matched:
+                return matched[:1]
+        if str(decision.get("topic_category") or "").strip() == "health_care":
+            return fresh[:2]
+        return []
+
     def _apply_decision_guards(
         self,
         decision: Dict[str, Any],
         overview: Dict[str, Any],
         now: datetime,
+        health_ctx: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """保留未到点定时任务不提前剧透的唯一安全底线；课程/日程关怀由三桶快照前置消标并尊重模型最终裁决。"""
+        """保留未到点定时任务不提前剧透及无新鲜健康事件禁止 health_care 的安全底线。"""
         guarded = dict(decision)
         topic_cat = str(guarded.get("topic_category", "")).strip()
         if guarded.get("should_reach_out") and topic_cat == "daily_task_nudge":
@@ -1837,6 +2026,21 @@ class ProactiveEngine:
                 )
                 guarded["verdict_explain"] = (
                     "虽然判断模型偏向发起每日任务提醒，但代码核对当前没有全天弹性或已过点的未打卡任务（定时任务未到点前交给本地闹钟），已硬性拦截防提前催促。"
+                )
+        if guarded.get("should_reach_out") and topic_cat == "health_care":
+            has_health_data = bool(
+                health_ctx and health_ctx.get("ok") and health_ctx.get("has_health_data")
+            )
+            if not has_health_data:
+                guarded["should_reach_out"] = False
+                prev_reason = str(guarded.get("reason", "") or "").strip()
+                guarded["reason"] = (
+                    f"{prev_reason}｜已拦截：当前无有效健康快照数据"
+                    if prev_reason
+                    else "已拦截：当前无有效健康快照数据"
+                )
+                guarded["verdict_explain"] = (
+                    "虽然判断模型偏向发起健康关心 (health_care)，但代码核对当前未读取到有效的健康快照数据（未启用/未锁定/缺失/过期），已硬性拦截防幻觉搭话。"
                 )
         return guarded
 
@@ -1898,6 +2102,7 @@ class ProactiveEngine:
         just_finished_window_min = self._compute_just_finished_window_min(interval_min)
         last_interaction_ts = max(last_chat_ts, last_proactive_ts)
         silence_minutes = max(0, int((now_ts - last_chat_ts) // 60))
+        health_ctx = self._load_health_context_sync(settings, session_state, now)
         return {
             "settings": settings,
             "resolved": resolved,
@@ -1916,6 +2121,7 @@ class ProactiveEngine:
             ),
             "timeout_sec": min(180, max(5, int(settings.get("jev_timeout_sec", 25) or 25))),
             "context_turns": min(20, max(1, int(settings.get("jev_context_turns", 4) or 4))),
+            "health_ctx": health_ctx,
         }
 
     async def _check_jev_sentinel(self, now: datetime) -> bool:
@@ -1935,6 +2141,29 @@ class ProactiveEngine:
         fresh_care_keys = prep["fresh_care_keys"]
         timeout_sec = prep["timeout_sec"]
         context_turns = prep["context_turns"]
+        health_ctx = prep.get("health_ctx") or {}
+
+        # 前置防打扰拦截：开启休息增强且 rest_hint == likely_resting 时直接跳过决策模型调用（零 Token）
+        if health_ctx.get("rest_suppressed"):
+            rest_log: Dict[str, Any] = {
+                "time": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "should_reach_out": False,
+                "probability": None,
+                "topic_category": "dnd_resting",
+                "skip_reason": "health_rest_dnd",
+                "skip_reason_cn": SKIP_REASON_MAP["health_rest_dnd"],
+                "reason": "健康快照提示当前可能正在休息 (likely_resting)，前置防打扰拦截",
+                "verdict_explain": "已开启休息状态防打扰增强，健康快照 rest_hint=likely_resting，前置拦截本次巡检（未调用决策模型），保护休息。",
+                "topic_hint": "",
+                "protocol": "health_rest_dnd",
+                "mode": resolved.get("source", resolved.get("mode")),
+            }
+            h_meta = self._build_health_log_meta(health_ctx)
+            if h_meta is not None:
+                rest_log["health_meta"] = h_meta
+            await asyncio.to_thread(self.storage.append_jev_log, rest_log)
+            logger.debug("[astrbot_plugin_mindful_mate] 健康快照提示 likely_resting，已前置防打扰拦截本次轨道 B 巡检。")
+            return False
 
         # 第二级：三桶人话快照 + 决策模型单一裁决
         recent_turns = await self._load_recent_dialogue(target_umo, max_messages=context_turns * 2)
@@ -1950,6 +2179,7 @@ class ProactiveEngine:
             cared_keys=cared_keys,
             last_chat_ts=prep["last_chat_ts"],
             last_proactive_ts=prep["last_proactive_ts"],
+            health_ctx=health_ctx,
         )
         decision = await self._evaluate_decision(
             resolved,
@@ -1958,7 +2188,7 @@ class ProactiveEngine:
             threshold,
             timeout_sec=timeout_sec,
         )
-        decision = self._apply_decision_guards(decision, overview, now)
+        decision = self._apply_decision_guards(decision, overview, now, health_ctx=health_ctx)
 
         should = bool(decision.get("should_reach_out"))
         inner_thought = str(decision.get("inner_thought") or "").strip()
@@ -1980,18 +2210,36 @@ class ProactiveEngine:
             "truncated": bool(decision.get("truncated")),
             "status_card": str(status_card or "")[:4000],
         }
+        health_meta = self._build_health_log_meta(health_ctx)
+        if health_meta is not None:
+            log_entry["health_meta"] = health_meta
 
         if not should:
             await asyncio.to_thread(self.storage.append_jev_log, log_entry)
             logger.debug(f"[astrbot_plugin_mindful_mate] 决策模型暂不打扰: {log_entry['verdict_explain']}")
             return False
 
+        matched_health_events = self._resolve_matched_health_events(decision, health_ctx)
+        use_health_wakeup = bool(
+            matched_health_events
+            or (
+                str(decision.get("topic_category") or "").strip() == "health_care"
+                and health_ctx.get("ok")
+                and health_ctx.get("has_health_data")
+            )
+        )
+        health_guidance = (
+            self.health_loader.build_wakeup_health_guidance(health_ctx, matched_health_events)
+            if use_health_wakeup
+            else ""
+        )
         topic_hint = str(decision.get("topic_hint") or decision.get("reason") or "").strip()
         thought_part = f"内心权衡：{inner_thought}；" if inner_thought else ""
         reason = (
             f"主动关怀陪伴触发：距离上次聊天已过去 {_format_duration_cn(silence_minutes)}。"
             f"{thought_part}建议切入点：{topic_hint or '结合眼下鲜活事件、待办或近期对话自然问候'}。"
             f"请完全以你自己的角色口吻自然发消息，不要提及系统、哨兵或提示词。"
+            f"{health_guidance}"
         )
         res = await self._wake_and_send(umo=target_umo, reason=reason, trigger_type="jev_proactive")
         if res.get("ok"):
@@ -2008,6 +2256,16 @@ class ProactiveEngine:
                     for ck in fresh_care_keys:
                         self.storage.mark_triggered(ck, today_str, now.timestamp())
                 await asyncio.to_thread(_mark_care_done)
+            if matched_health_events:
+                await asyncio.to_thread(
+                    self.storage.mark_health_events_consumed,
+                    matched_health_events,
+                    now.timestamp(),
+                )
+                if "health_meta" in log_entry and isinstance(log_entry["health_meta"], dict):
+                    log_entry["health_meta"]["consumed_fingerprints"] = [
+                        str(e.get("fingerprint") or "") for e in matched_health_events if e.get("fingerprint")
+                    ]
         await asyncio.to_thread(self.storage.append_jev_log, log_entry)
         return bool(res.get("ok"))
 
@@ -2017,6 +2275,7 @@ class ProactiveEngine:
         session_state: Dict[str, Any],
         target_umo: str,
         cur_dt: datetime,
+        health_ctx: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """检查真实后台巡检是否会被前置物理门控拦截，供试测卡片清晰提示。"""
         reasons: List[str] = []
@@ -2032,6 +2291,8 @@ class ProactiveEngine:
             busy_item = self.manager.get_ongoing_busy_item(now=cur_dt)
             if busy_item is not None:
                 reasons.append(f"当前正在进行《{busy_item.get('title', '安排')}》（忙碌暂停中）")
+        if health_ctx and health_ctx.get("rest_suppressed"):
+            reasons.append("健康快照提示当前可能正在休息 (likely_resting)，后台真实巡检将前置防打扰拦截")
 
         cooldown_hours = max(0.0, float(settings.get("chat_cooldown_hours", 3.0) or 3.0))
         cooldown_sec = cooldown_hours * 3600.0
@@ -2094,11 +2355,12 @@ class ProactiveEngine:
             t_umo = self.storage.get_target_umo()
             ss = self.storage.get_session_state()
             ov = self.manager.get_today_overview(base_dt=cur_dt)
-            pf = self._inspect_sentinel_preflight(st, ss, t_umo, cur_dt)
+            h_ctx = self._load_health_context_sync(st, ss, cur_dt)
+            pf = self._inspect_sentinel_preflight(st, ss, t_umo, cur_dt, health_ctx=h_ctx)
             ck = self._load_today_cared_keys_sync(today_str)
-            return st, resv, t_umo, ss, ov, pf, ck
+            return st, resv, t_umo, ss, ov, pf, ck, h_ctx
 
-        settings, resolved, target_umo, session_state, overview, preflight, cared_keys = await asyncio.to_thread(
+        settings, resolved, target_umo, session_state, overview, preflight, cared_keys, health_ctx = await asyncio.to_thread(
             _prepare_test_sync
         )
         if not resolved.get("configured"):
@@ -2128,6 +2390,7 @@ class ProactiveEngine:
             cared_keys=cared_keys,
             last_chat_ts=last_chat_ts,
             last_proactive_ts=last_proactive_ts,
+            health_ctx=health_ctx,
         )
         t0 = time.monotonic()
         decision = await self._evaluate_decision(
@@ -2137,7 +2400,7 @@ class ProactiveEngine:
             threshold,
             timeout_sec=timeout_sec,
         )
-        decision = self._apply_decision_guards(decision, overview, cur_dt)
+        decision = self._apply_decision_guards(decision, overview, cur_dt, health_ctx=health_ctx)
         latency_ms = int((time.monotonic() - t0) * 1000)
 
         return {
@@ -2164,6 +2427,7 @@ class ProactiveEngine:
             "recent_turns_count": len(recent_turns),
             "context_turns": context_turns,
             "target_umo": target_umo or "",
+            "health_meta": self._build_health_log_meta(health_ctx),
         }
 
     def _build_jev_status_card(
@@ -2179,6 +2443,7 @@ class ProactiveEngine:
         cared_keys: Optional[Set[str]] = None,
         last_chat_ts: float = 0.0,
         last_proactive_ts: float = 0.0,
+        health_ctx: Optional[Dict[str, Any]] = None,
     ) -> str:
         eff_silence_min = (
             max(0, int(silence_minutes))
@@ -2301,6 +2566,11 @@ class ProactiveEngine:
             time_prefix = f"[{t['time']}] " if t.get("time") else ""
             formatted_turns.append(f"- {time_prefix}{role_lbl}: {t.get('content', '')}")
         turns_txt = "\n".join(formatted_turns) if formatted_turns else "（暂无近期对话记录）"
+        health_section = self.health_loader.build_status_card_section(
+            health_ctx,
+            rest_dnd_enabled=bool((health_ctx or {}).get("rest_dnd_enabled", True)),
+        )
+        health_block = f"{health_section}\n\n" if health_section else ""
         return (
             f"【此刻状态】\n"
             f"- 当前时间：{now.strftime('%Y-%m-%d %H:%M')}（{overview.get('weekday', '')}，第{overview.get('week_num', 1)}周）\n"
@@ -2313,6 +2583,7 @@ class ProactiveEngine:
             f"- 每日任务：{daily_txt}\n"
             f"{ddl_line}"
             f"- 未完成备忘：{memo_txt}\n\n"
+            f"{health_block}"
             f"【最近真实对话（最多 {eff_turns} 轮）】\n{turns_txt}"
         )
 
@@ -2355,16 +2626,18 @@ class ProactiveEngine:
         return {
             "should_reach_out": {
                 "instructions": (
-                    "Look at 【此刻状态】, 【眼下鲜活的事件】, 【今天更早结束的事】, 【每日任务打卡与备忘录】 and 【最近真实对话】. "
+                    "Look at 【此刻状态】, 【眼下鲜活的事件】, 【今天更早结束的事】, 【每日任务打卡与备忘录】, optional 【近期健康状态】 and 【最近真实对话】. "
                     "Would a considerate, natural companion reach out lightly right now? "
                     "Notice: events under 【今天更早结束的事】 are ALREADY outdated background only (never treat them as just finished); "
-                    "only items in 【眼下鲜活的事件】 or open recent chat threads / unchecked actionable tasks justify reaching out."
+                    "if 【近期健康状态】 is present, use all latest health metrics (sleep, stress, heart rate, steps, workout) and any highlighted events together with schedule/chat to judge whether gentle care is genuinely natural — do NOT force awkward checkup chatter on ordinary vitals or repeat already-cared events; "
+                    "items in 【眼下鲜活的事件】, open recent chat threads, unchecked actionable tasks, or meaningful health observations justify reaching out."
                 ),
             },
             "topic_category": {
                 "instructions": "Pick ONE primary action or do-not-disturb reason that best fits right now:",
                 "criteria": {
                     "just_finished": "There is an explicit item listed under 【眼下鲜活的事件】 that ended recently without post-event chat yet.",
+                    "health_care": "When 【近期健康状态】 is present and the latest health metrics (sleep, stress, activity, heart rate, workout) or highlighted events combined with current context genuinely warrant warm, natural care right now; NEVER repeat already-cared events or force awkward metric readouts.",
                     "upcoming_care": "An upcoming schedule in 【今日后续安排】 with emotional note or important preparation is approaching.",
                     "daily_task_nudge": "There is at least one all-day flexible or already-due/overdue unchecked daily task listed under 当下待打卡 (never for future timed tasks).",
                     "memo_followup": "There are unfinished casual memos suitable to mention lightly.",
@@ -2625,7 +2898,8 @@ class ProactiveEngine:
             "【适合主动开口的自然由头】\n"
             "1. 鲜活事件关怀（just_finished）：【眼下鲜活的事件】中明确列出了刚结束且尚未互动的课程或日程，适合结合备注顺口关心一句。\n"
             "2. 未完话题或生活线索（unfinished_thread）：对方上次提到具体生活动态（如去吃饭、洗澡、出门、睡一会儿）、带着情绪或“等会再聊/先去忙”收尾，且已安静了一段时间。\n"
-            "3. 待办轻关心或日常问候（daily_task_nudge / memo_followup / upcoming_care / casual_checkin）：有「当下待打卡」且已到点/全天弹性任务或备忘，或沉默较久后的轻松问候。\n\n"
+            "3. 待办轻关心或日常问候（daily_task_nudge / memo_followup / upcoming_care / casual_checkin）：有「当下待打卡」且已到点/全天弹性任务或备忘，或沉默较久后的轻松问候。\n"
+            "4. 健康状态轻关心（health_care）：当【近期健康状态】提供了最新完整健康数据时，请综合全部指标（今日活动、心率/压力、睡眠恢复、最近运动）与可选的 [重点变动事件]、当前日程和近期对话判断是否值得自然关心（例如睡得不够、压力偏高、运动完累不累、久坐没动等）；切忌像体检报告一样强行播报常规数字尬聊，已关心过的事件勿复读；若提示 likely_resting 则优先选 dnd_resting。\n\n"
             "【保持安静与勿扰原则（命中任一条应选 dnd_* 并给低分）】\n"
             "1. 不翻旧账：凡在【今天更早结束的事】里的课程/日程均已过时效或已互动过，绝不当成“刚结束”再追问。\n"
             "2. 不剧透：【今日后续安排】及“尚未到点”的定时任务自有本地闹钟提醒，绝不提前催促。\n"
@@ -2634,15 +2908,16 @@ class ProactiveEngine:
             "- 0.00 ~ 0.30：不宜打扰（刚聊完不久、对方可能正在休息/忙碌、上次主动消息未获回复、强行尬聊）\n"
             "- 0.35 ~ 0.55：略早或由头稍弱，倾向再等一会儿\n"
             "- 0.60 ~ 0.78：时机自然（沉默已够久，结合近期聊天生活线索或待办/备忘可自然接话或轻声关心）\n"
-            "- 0.80 ~ 1.00：极佳时机（【眼下鲜活的事件】刚结束未互动、或有明显情绪/未完约定尾巴）\n\n"
+            "- 0.80 ~ 1.00：极佳时机（【眼下鲜活的事件】刚结束未互动、未消费新鲜健康事件值得关心、或有明显情绪/未完约定尾巴）\n\n"
             "【topic_category 严格只能从以下枚举中选一个】\n"
-            "放行类：just_finished / unfinished_thread / daily_task_nudge / memo_followup / upcoming_care / casual_checkin\n"
+            "放行类：just_finished / health_care / unfinished_thread / daily_task_nudge / memo_followup / upcoming_care / casual_checkin\n"
             "勿扰类：dnd_resting / dnd_busy / dnd_just_chatted / dnd_no_topic\n\n"
             "严格只输出单个合法 JSON 对象（不要输出多余解释或 markdown 以外废话，简明扼要）：\n"
             '{"fresh_event_check": "核对【眼下鲜活的事件】是否有可聊项，无则写无", '
             '"inner_thought": "第一人称大白话写 1~2 句此刻真实的权衡想法", '
             '"willingness": 0.68, '
             '"topic_category": "unfinished_thread", '
+            '"health_fingerprint": "仅当选择 health_care 时填写对应的 fingerprint，其余留空字符串", '
             '"should_send": true, '
             '"topic_hint": "若倾向发送则简述自然切入点；勿扰则留空字符串"}'
         )
@@ -2956,7 +3231,7 @@ class ProactiveEngine:
             f"{banner_prefix}"
             f"{PROACTIVE_WAKEUP_MARKER}\n"
             f"{reason}\n"
-            f"请严格保持你的角色人设与上下文延续感，直接输出你要发给对方的简短消息内容（你的最终回复会自动送达对方，严禁调用 send_message_to_user 等发消息工具，以免造成重复发送）。"
+            f"请严格保持你的角色人设与上下文延续感，直接输出你要发给对方的简短消息内容（你的最终回复会自动送达对方，严禁调用 send_message_to_user 等发消息工具以免重复发送；若本轮已通过 send_message_to_user 发过正文，最后只需回复 DONE，切勿输出总结、汇报或内心独白）。"
         )
 
         curr_cid = None
@@ -2984,7 +3259,11 @@ class ProactiveEngine:
 
         clean_umo = str(umo or "").strip()
         active_map = type(self)._active_agent_turn_umos
+        sent_map = type(self)._agent_turn_sent_via_tool
+        sent_via_tool = False
         if clean_umo:
+            if active_map.get(clean_umo, 0) == 0:
+                sent_map.pop(clean_umo, None)
             active_map[clean_umo] = active_map.get(clean_umo, 0) + 1
         try:
             try:
@@ -3003,9 +3282,11 @@ class ProactiveEngine:
                 result = run_obj
         finally:
             if clean_umo:
+                sent_via_tool = type(self).has_agent_turn_sent_via_tool(clean_umo)
                 left = active_map.get(clean_umo, 1) - 1
                 if left <= 0:
                     active_map.pop(clean_umo, None)
+                    sent_map.pop(clean_umo, None)
                 else:
                     active_map[clean_umo] = left
 
@@ -3021,8 +3302,12 @@ class ProactiveEngine:
 
         raw_reply = getattr(result, "text", None) or getattr(result, "completion_text", None) or ""
         reply_text = _sanitize_proactive_reply(str(raw_reply))
-        if not reply_text:
+        if sent_via_tool:
+            reply_text = "（已通过 send_message_to_user 发送正文，已静默拦截收尾文本）"
+        elif not reply_text:
             reply_text = "（已通过官方 Agent 工作流完成本轮思考与发送）"
+        elif is_agent_status_boilerplate(reply_text, is_system_turn=True):
+            reply_text = "（已通过工具完成发送，已静默拦截收尾状态词）"
         return await self._record_wakeup_success(
             umo=umo,
             reason=reason,

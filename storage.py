@@ -54,6 +54,11 @@ DEFAULT_RUNTIME_SETTINGS: Dict[str, Any] = {
     "max_daily_proactive": 0,
     "trash_retention_days": 7,
     "wakeup_mode": "auto",
+    "health_integration_enabled": False,
+    "health_snapshot_path": "",
+    "health_snapshot_ttl_min": 240,
+    "health_rest_dnd_enabled": True,
+    "health_consumed_retention_days": 7,
 }
 
 COURSE_PALETTE = [
@@ -544,6 +549,7 @@ class ScheduleStorage:
             "daily_soft_proactive_count": 0,
             "daily_course_overrides": {},
             "muted_dates": [],
+            "consumed_health_events": {},
         }
 
     def _ensure_files_initialized(self) -> None:
@@ -1320,6 +1326,8 @@ class ScheduleStorage:
                 state["daily_course_overrides"] = {}
             if not isinstance(state.get("muted_dates"), list):
                 state["muted_dates"] = []
+            if not isinstance(state.get("consumed_health_events"), dict):
+                state["consumed_health_events"] = {}
             return state
 
     def save_state(self, state: Dict[str, Any]) -> Dict[str, Any]:
@@ -1383,6 +1391,11 @@ class ScheduleStorage:
             "max_daily_proactive": min(20, _coerce_int(_val("max_daily_proactive"), 0, minimum=0)),
             "trash_retention_days": min(90, _coerce_int(_val("trash_retention_days"), 7, minimum=1)),
             "wakeup_mode": wm,
+            "health_integration_enabled": _coerce_bool(_val("health_integration_enabled"), False),
+            "health_snapshot_path": str(_val("health_snapshot_path")).strip(),
+            "health_snapshot_ttl_min": min(1440, _coerce_int(_val("health_snapshot_ttl_min"), 240, minimum=10)),
+            "health_rest_dnd_enabled": _coerce_bool(_val("health_rest_dnd_enabled"), True),
+            "health_consumed_retention_days": min(30, _coerce_int(_val("health_consumed_retention_days"), 7, minimum=1)),
         }
 
     def _purge_legacy_settings_overrides(self) -> None:
@@ -1624,6 +1637,7 @@ class ScheduleStorage:
                     "status_card",
                     "protocol",
                     "mode",
+                    "health_meta",
                 ):
                     if key in item:
                         merged[key] = item[key]
@@ -2114,6 +2128,120 @@ class ScheduleStorage:
                     changed = True
             if changed:
                 self.save_state(state)
+
+    # ------------------ 健康感知联动事件指纹去重 (state.json) ------------------
+
+    def get_consumed_health_events(
+        self, retention_days: Optional[int] = None, now_ts: Optional[float] = None
+    ) -> Dict[str, Dict[str, Any]]:
+        """返回仍在保留期内的已消费健康事件指纹映射。"""
+        cur_ts = float(now_ts if now_ts is not None else time.time())
+        with self._lock:
+            if retention_days is None:
+                retention_days = self.get_runtime_settings().get("health_consumed_retention_days", 7)
+            days = max(1, min(30, _coerce_int(retention_days, 7, minimum=1)))
+            max_age_sec = days * 86400.0
+            state = self.load_state()
+            raw = state.get("consumed_health_events", {})
+            if not isinstance(raw, dict):
+                return {}
+            valid: Dict[str, Dict[str, Any]] = {}
+            for fp, meta in raw.items():
+                key = str(fp or "").strip()
+                if not key or not isinstance(meta, dict):
+                    continue
+                try:
+                    rec_ts = float(meta.get("ts", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if rec_ts > 0 and (cur_ts - rec_ts) < max_age_sec:
+                    valid[key] = dict(meta)
+            return valid
+
+    def mark_health_events_consumed(
+        self, events: List[Dict[str, Any]], now_ts: Optional[float] = None
+    ) -> int:
+        """将已成功触发主动关心的健康事件 fingerprint 写入 state.json，防止后续巡检复读。"""
+        if not events:
+            return 0
+        cur_ts = float(now_ts if now_ts is not None else time.time())
+        iso_now = datetime.fromtimestamp(cur_ts).strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            retention_days = self.get_runtime_settings().get("health_consumed_retention_days", 7)
+            days = max(1, min(30, _coerce_int(retention_days, 7, minimum=1)))
+            max_age_sec = days * 86400.0
+            state = self.load_state()
+            cur_map = dict(self.get_consumed_health_events(retention_days=days, now_ts=cur_ts))
+            added = 0
+            for ev in events:
+                if not isinstance(ev, dict):
+                    continue
+                fp = str(ev.get("fingerprint") or "").strip()
+                ev_type = str(ev.get("type") or "").strip().lower()
+                if not fp or ev_type == "normal":
+                    continue
+                if fp not in cur_map:
+                    added += 1
+                cur_map[fp] = {
+                    "ts": cur_ts,
+                    "consumed_at": iso_now,
+                    "type": ev_type,
+                    "label": str(ev.get("label") or "").strip()[:120],
+                }
+            pruned = {
+                k: v
+                for k, v in cur_map.items()
+                if (cur_ts - float(v.get("ts", 0.0) or 0.0)) < max_age_sec
+            }
+            state["consumed_health_events"] = pruned
+            self.save_state(state)
+            return added
+
+    def purge_expired_consumed_health_events(
+        self, retention_days: Optional[int] = None, now_ts: Optional[float] = None
+    ) -> int:
+        """清理超过保留天数的旧健康事件指纹。"""
+        cur_ts = float(now_ts if now_ts is not None else time.time())
+        with self._lock:
+            if retention_days is None:
+                retention_days = self.get_runtime_settings().get("health_consumed_retention_days", 7)
+            days = max(1, min(30, _coerce_int(retention_days, 7, minimum=1)))
+            max_age_sec = days * 86400.0
+            state = self.load_state()
+            raw = state.get("consumed_health_events", {})
+            if not isinstance(raw, dict) or not raw:
+                return 0
+            kept: Dict[str, Dict[str, Any]] = {}
+            removed = 0
+            for fp, meta in raw.items():
+                key = str(fp or "").strip()
+                if not key or not isinstance(meta, dict):
+                    removed += 1
+                    continue
+                try:
+                    rec_ts = float(meta.get("ts", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    removed += 1
+                    continue
+                if rec_ts > 0 and (cur_ts - rec_ts) < max_age_sec:
+                    kept[key] = dict(meta)
+                else:
+                    removed += 1
+            if removed > 0:
+                state["consumed_health_events"] = kept
+                self.save_state(state)
+            return removed
+
+    def reset_consumed_health_events(self) -> int:
+        """清空全部已消费的健康事件指纹（调试/重新验证用）。"""
+        with self._lock:
+            state = self.load_state()
+            raw = state.get("consumed_health_events", {})
+            cnt = len(raw) if isinstance(raw, dict) else 0
+            if cnt > 0:
+                state["consumed_health_events"] = {}
+                self.save_state(state)
+            return cnt
 
     def is_triggered(
         self, key: str, today_str: str, now_ts: Optional[float] = None, ttl_sec: float = 86400.0

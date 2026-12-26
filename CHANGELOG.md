@@ -4,6 +4,60 @@
 
 ---
 
+## [v2.18.1] - 2026-12-26
+### 💓 轨道 B 决策支持读取最新完整健康指标，不再局限于 4 类异常事件
+- **注入最新完整健康指标明细**（[health_snapshot.py](health_snapshot.py)）：
+  - 新增 `_format_metrics_summary()`（分组输出「今日活动 / 实时与近期生理 / 睡眠与恢复 / 最近运动」，自动过滤运维字段 `re_login_due_in_days` 并为瞬时心率/压力重算实时相对时间），`metrics` 为空时自动从 `prompt_summary` 正文兜底；
+  - 每次轨道 B 评估都会在状态卡中附上全部最新健康数据及可选重点变动事件，由决策模型结合日程与近期对话综合判断；
+  - `build_wakeup_health_guidance()` 优先使用最新完整指标摘要，确保零异常事件时选择 `health_care` 也能向主聊天模型交接完整背景。
+- **放宽 `health_care` 安全守卫与优化展示**（[proactive_engine.py](proactive_engine.py)、[app.js](views/schedule-manager/app.js)）：
+  - `health_care` 硬守卫改为校验 `has_health_data`（仅在未启用/未锁定/缺失/过期无有效快照时拦截，允许决策模型基于完整最新指标自由判断）；保留事件指纹去重与 `likely_resting` 前置拦截；
+  - 设置页健康状态徽章、评估日志与判别试测卡片新增显示实际读取的指标数量（如 `已读取 N 项最新指标 · 0 条异常事件`）。
+
+---
+
+## [v2.18.0] - 2026-12-26
+### 💓 轨道 B 新增可选健康感知联动（严格隐私模式 + 休息前置拦截）
+- **新增弱依赖只读快照加载器 `health_snapshot.py`**（[health_snapshot.py](health_snapshot.py)）：
+  - 默认自动探测同级 `plugin_data/astrbot_plugin_health_pulse/health_snapshot.json`（支持设置页手动覆盖路径），带 `mtime_ns + size` 内存缓存与完整容错（缺失、损坏、版本不兼容、超 TTL 均零抛错静默降级）；
+  - 精准适配健康插件实际 `schema_version: "1.0"` 契约：自动排除 `type/severity == "normal"` 占位事件、逐条校验事件独立 `expires_at`、基于当前时间重算 `generated_at`/`ha_last_synced_at` 耗时，并在 `prompt_summary` 为空时自动回退为事件标签摘要；
+  - 默认关闭 `health_integration_enabled`，轨道 A 30 秒硬闹钟、日常聊天无感看板、`@llm_tool` 与 `/课表` 指令均零改动。
+- **存储层增加联动配置与指纹去重**（[storage.py](storage.py)）：
+  - `settings.json` 新增 `health_integration_enabled`（默认 `false`）、`health_snapshot_path`、`health_snapshot_ttl_min`（默认 `240`）、`health_rest_dnd_enabled`（默认 `true`）、`health_consumed_retention_days`（默认 `7`）；
+  - `state.json` 新增 `consumed_health_events` 记录已成功触发主动关心的事件 `fingerprint`（超期自动清理，支持一键重置）。
+- **轨道 B 决策与两段式唤醒闭环**（[proactive_engine.py](proactive_engine.py)）：
+  - **严格隐私模式**：仅在已锁定目标私聊会话（`pinned_umo` 非空且等于目标会话）时读取健康快照，否则静默跳过（状态 `session_not_pinned`）；
+  - **休息状态前置拦截**：开启休息防打扰增强且快照 `rest_hint == "likely_resting"` 时，前置拦截轨道 B 巡检（不调用决策模型、零 Token 消耗，写入可折叠评估日志；干跑试测时保留调用并展示前置拦截提示）；
+  - **三向权重与反幻觉守卫**：决策状态卡仅附加未消费新鲜健康事件标签与已关心事件防复读标注，新增 `topic_category="health_care"` 与硬守卫（无新鲜事件时禁止 `health_care` 强行搭话）；
+  - **两段式上下文交接与消费闭环**：仅当本次决策命中健康关心时，才在本次主动唤醒临时 `reason` 中注入实时耗时重算的健康摘要与自然日常口吻/时效约束；仅在消息确认发出后写入已消费指纹。
+- **侧边栏 WebUI 与日志可观测性扩展**（[main.py](main.py)、[index.html](views/schedule-manager/index.html)、[app.js](views/schedule-manager/app.js)、[style.css](views/schedule-manager/style.css)）：
+  - 「⚙️ 设置 → 决策模型」新增「💓 健康感知联动」卡片（开关、实时连通状态只读徽章、休息防打扰开关、路径覆盖、TTL 与重置已消费指纹按钮）；
+  - 「📋 评估日志」卡片与展开详情补充展示 `health_meta`（快照状态、新鲜度、可见新鲜事件、休息拦截标记与已消费指纹）；
+  - `proactive/settings` 新增 `refresh_health_status` 与 `reset_health_fingerprints` 接口，`overview` 与 `test_judge` 返回健康诊断状态。
+
+---
+
+## [v2.17.5] - 2026-12-25
+### 🛡️ 基于 `send_message_to_user` 调用状态彻底拦截主动唤醒收尾独白
+- **根治主动唤醒末尾泄漏“心里话/内部总结”问题**（[main.py](main.py)、[proactive_engine.py](proactive_engine.py)）：
+  - 在 `ProactiveEngine` 新增按 UMO 隔离的每轮 `send_message_to_user` 发送状态标记（随主动轮次结束自动清理）；
+  - 在 `@filter.on_llm_request()` 中仅扫描当前轮次（最后一条 `user` 消息之后）的 `req.contexts`（不改写 `system_prompt` 与 `func_tool`，**KV 前缀缓存 100% 不受影响**），一旦发现本轮已通过 `send_message_to_user` 发过正文（兼容 `tool_calls` 与 `Message sent to session` 工具结果），立即置位；
+  - 在 `@filter.on_decorating_result()` 中，若命中该标记且待发结果不含媒体段，无论模型最终输出的是 `Task complete`、内心独白还是复读总结，统一静默清空 `chain`；未调用过 `send_message_to_user` 的主动回复与普通聊天 100% 原样放行。
+- **优化主动唤醒提示词尾注**（[proactive_engine.py](proactive_engine.py)）：
+  - 去掉容易诱发角色自言自语的“简短收尾”，改为明确提示若已由工具发出正文则仅回复 `DONE`（既省输出 Token 又与状态拦截双保险）。
+
+---
+
+## [v2.17.4] - 2026-12-24
+### 🧹 静默拦截 Agent 收尾状态废话（`Task complete` / `Done.`）
+- **新增 `@filter.on_decorating_result()` 纯状态词静默过滤器**（[main.py](main.py)、[proactive_engine.py](proactive_engine.py)）：
+  - 当定时任务或主动唤醒通过语音 / `send_message_to_user` 工具提前发送完内容后，模型在收尾轮次偶尔吐出的 `Task complete`、`Task completed.`、`Message sent.` 等无意义英文状态词将被静默清空（系统/主动轮次同时拦截 `Done.`、`任务已完成。` 等短词）；
+  - 仅在消息不含任何媒体段（语音/图片等）且整条纯文本精确匹配收尾词时触发，零误伤正常中英文对话、不影响前缀缓存、不调用 `event.stop_event()`；
+- **优化主动唤醒提示词尾注与日志**（[proactive_engine.py](proactive_engine.py)）：
+  - 在请求末尾提醒模型严禁输出 `Task complete` / `Done` 等英文状态词（位于请求尾部，不影响 KV Cache），并在记录主动日志时将空收尾状态词替换为可读说明。
+
+---
+
 ## [v2.17.3] - 2026-12-18
 ### ⚡ 保护主动唤醒前缀缓存：停止动态删减 `send_message_to_user` 工具定义
 - **彻底保持主动唤醒与普通对话工具前缀一致**（[main.py](main.py)）：

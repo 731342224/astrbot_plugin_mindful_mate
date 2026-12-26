@@ -111,6 +111,11 @@ const state = {
     max_daily_proactive: 0,
     trash_retention_days: 7,
     wakeup_mode: "auto",
+    health_integration_enabled: false,
+    health_snapshot_path: "",
+    health_snapshot_ttl_min: 240,
+    health_rest_dnd_enabled: true,
+    health_consumed_retention_days: 7,
   },
   clearJevKeyPending: false,
   settingsBaseline: null,
@@ -118,6 +123,7 @@ const state = {
   proactiveRunning: false,
   jevMode: { mode: "unconfigured", label: "检测中..." },
   wakeupModeInfo: null,
+  healthStatus: null,
   advanceSync: null,
   eventFilter: "all",
 };
@@ -356,6 +362,9 @@ async function loadOverview(preserveSelectedWeek = false) {
     }
     if (payload && payload.wakeup_mode_info) {
       state.wakeupModeInfo = payload.wakeup_mode_info;
+    }
+    if (payload && payload.health_status) {
+      state.healthStatus = payload.health_status;
     }
     if (payload && payload.advance_sync) {
       state.advanceSync = payload.advance_sync;
@@ -3259,6 +3268,8 @@ function bindUIEvents() {
   document.getElementById("clearAllLogsBtn")?.addEventListener("click", handleClearAllLogs);
 
   document.getElementById("rescanJudgeBtn")?.addEventListener("click", handleRescanJudgeSources);
+  document.getElementById("refreshHealthStatusBtn")?.addEventListener("click", handleRefreshHealthStatus);
+  document.getElementById("resetHealthFingerprintsBtn")?.addEventListener("click", handleResetHealthFingerprints);
   document.getElementById("clearJevKeyBtn")?.addEventListener("click", handleClearJevKey);
   document.getElementById("pinSessionBtn")?.addEventListener("click", () => handlePinSession(true));
   document.getElementById("unpinSessionBtn")?.addEventListener("click", () => handlePinSession(false));
@@ -4828,6 +4839,11 @@ function renderProactiveTab() {
   if (document.getElementById("psPauseBusy")) document.getElementById("psPauseBusy").checked = st.pause_jev_during_busy !== false;
   if (document.getElementById("psEnableJev")) document.getElementById("psEnableJev").checked = st.enable_jev_sentinel !== false;
   if (document.getElementById("psJevFallback")) document.getElementById("psJevFallback").checked = Boolean(st.jev_fallback_to_main_llm);
+  if (document.getElementById("psHealthEnabled")) document.getElementById("psHealthEnabled").checked = Boolean(st.health_integration_enabled);
+  if (document.getElementById("psHealthRestDnd")) document.getElementById("psHealthRestDnd").checked = st.health_rest_dnd_enabled !== false;
+  if (document.getElementById("psHealthSnapshotPath")) document.getElementById("psHealthSnapshotPath").value = st.health_snapshot_path || "";
+  if (document.getElementById("psHealthTtlMin")) document.getElementById("psHealthTtlMin").value = String(st.health_snapshot_ttl_min ?? 240);
+  renderHealthStatusBadge();
   renderAdvanceSyncStatus();
   state.settingsBaseline = readSettingsFormSnapshot();
   syncSettingsDirtyState();
@@ -4843,10 +4859,65 @@ function renderProactiveTab() {
   }
 }
 
+function renderHealthStatusBadge() {
+  const badge = document.getElementById("psHealthStatusBadge");
+  const pathInp = document.getElementById("psHealthSnapshotPath");
+  const consumedHint = document.getElementById("psHealthConsumedHint");
+  const hs = state.healthStatus;
+  if (!hs) {
+    if (badge) {
+      badge.className = "health-status-banner is-muted";
+      badge.textContent = "⚪ 未启用健康快照联动（开启后仅作用于轨道 B 决策哨兵）";
+    }
+    if (consumedHint) consumedHint.textContent = "";
+    return;
+  }
+  if (badge) {
+    let cls = "is-muted";
+    if (hs.status === "ok") cls = hs.is_stale || hs.rest_suppressed ? "is-warn" : "is-ok";
+    else if (hs.status === "session_not_pinned") cls = "is-locked";
+    else if (hs.enabled) cls = "is-warn";
+    badge.className = `health-status-banner ${cls}`;
+    badge.textContent = hs.badge_text || hs.reason || "健康快照状态未知";
+  }
+  if (pathInp && hs.default_path) {
+    pathInp.placeholder = `留空自动探测：${hs.default_path}`;
+  }
+  if (consumedHint) {
+    const cnt = Number(hs.consumed_count || 0);
+    consumedHint.textContent = cnt > 0 ? `当前已记录 ${cnt} 条已消费指纹` : "当前无已消费指纹";
+  }
+}
+
+async function handleRefreshHealthStatus() {
+  try {
+    const res = await callBridgeApi("proactive/settings", "POST", { action: "refresh_health_status" });
+    const data = res?.data || res;
+    if (data.health_status) state.healthStatus = data.health_status;
+    renderHealthStatusBadge();
+    showToast(data.message || "已刷新健康快照状态", "success");
+  } catch (err) {
+    showToast(`刷新健康状态失败: ${err.message || err}`, "error");
+  }
+}
+
+async function handleResetHealthFingerprints() {
+  try {
+    const res = await callBridgeApi("proactive/settings", "POST", { action: "reset_health_fingerprints" });
+    const data = res?.data || res;
+    if (data.health_status) state.healthStatus = data.health_status;
+    renderHealthStatusBadge();
+    showToast(data.message || "已重置已消费健康事件指纹", "success");
+  } catch (err) {
+    showToast(`重置指纹失败: ${err.message || err}`, "error");
+  }
+}
+
 function formatJudgeProtoLabel(proto) {
   const p = String(proto || "");
   if (p === "astrbot_decision") return "AstrBot 原生决策";
   if (p === "astrbot_llm") return "AstrBot 原生模型";
+  if (p === "health_rest_dnd") return "健康休息拦截";
   return p;
 }
 
@@ -4983,13 +5054,54 @@ function renderJevLogs() {
     const explainHtml = explainText
       ? `<div class="log-explain-line">💡 ${escapeHtml(explainText)}</div>`
       : "";
+    const hm = log.health_meta && typeof log.health_meta === "object" ? log.health_meta : null;
+    let healthLineHtml = "";
+    if (hm) {
+      const hParts = [];
+      if (hm.loaded) {
+        if (Number(hm.metric_count) > 0) {
+          hParts.push(`已读取 ${hm.metric_count} 项指标`);
+        }
+        hParts.push(`同步于 ${hm.sync_age_label || "未知"}`);
+        if (Array.isArray(hm.fresh_events) && hm.fresh_events.length) {
+          hParts.push(`重点事件：${hm.fresh_events.join("；")}`);
+        }
+        if (hm.rest_suppressed) hParts.push("休息防打扰已拦截");
+        else if (hm.rest_hint === "likely_resting") hParts.push("rest_hint=likely_resting");
+      } else {
+        hParts.push(`已降级(${hm.status || hm.reason || "unavailable"})`);
+      }
+      if (Array.isArray(hm.consumed_fingerprints) && hm.consumed_fingerprints.length) {
+        hParts.push(`已消费 ${hm.consumed_fingerprints.length} 条指纹`);
+      }
+      healthLineHtml = `<div class="log-health-line">💓 健康联动：${escapeHtml(hParts.join(" · "))}</div>`;
+    }
     const logKey = String(log.id || `${log.time || ""}_${origIndex}`);
     const isExpanded = state.expandedLogKeys.has(logKey);
 
     const contextSnap = String(log.status_card || log.trigger_reason || "").trim();
     const innerThought = String(log.inner_thought || "").trim();
+    const healthDetailHtml = hm
+      ? `<div class="log-detail-section">
+           <div class="log-detail-label">💓 健康感知联动观测</div>
+           <pre class="log-detail-pre">${escapeHtml(
+             [
+               `快照读取：${hm.loaded ? "成功" : "未生效/降级"} (${hm.status || "-"})`,
+               hm.reason ? `说明：${hm.reason}` : "",
+               hm.loaded ? `已读取指标：${Number(hm.metric_count || 0)} 项` : "",
+               hm.loaded ? `新鲜度：${hm.sync_age_label || "未知"}${hm.snapshot_age_min != null ? `（快照生成 ${hm.snapshot_age_min} 分钟前）` : ""}${hm.is_stale ? " [偏旧]" : ""}` : "",
+               hm.loaded ? `休息提示：${hm.rest_hint || "unknown"}${hm.rest_suppressed ? "（已触发前置防打扰拦截）" : ""}` : "",
+               hm.loaded ? `重点变动事件：${Array.isArray(hm.fresh_events) && hm.fresh_events.length ? hm.fresh_events.join("；") : "无"}` : "",
+               `本次消费指纹：${Array.isArray(hm.consumed_fingerprints) && hm.consumed_fingerprints.length ? hm.consumed_fingerprints.join(", ") : "无"}`,
+             ]
+               .filter(Boolean)
+               .join("\n")
+           )}</pre>
+         </div>`
+      : "";
     const detailHtml = isExpanded
       ? `<div class="log-detail-panel">
+          ${healthDetailHtml}
           ${
             innerThought
               ? `<div class="log-detail-section">
@@ -5048,6 +5160,7 @@ function renderJevLogs() {
             ${log.reason ? `<span>📊 ${escapeHtml(log.reason)}</span>` : ""}
           </div>
           ${explainHtml}
+          ${healthLineHtml}
           ${previewHtml}
         </div>
         <div class="timeline-controls">
@@ -5222,6 +5335,10 @@ function readSettingsFormSnapshot() {
     jev_model: document.getElementById("psJevModel")?.value.trim() || "",
     jev_api_key_input: document.getElementById("psJevApiKey")?.value.trim() || "",
     clear_jev_key_pending: Boolean(state.clearJevKeyPending),
+    health_integration_enabled: Boolean(document.getElementById("psHealthEnabled")?.checked),
+    health_rest_dnd_enabled: Boolean(document.getElementById("psHealthRestDnd")?.checked),
+    health_snapshot_path: document.getElementById("psHealthSnapshotPath")?.value.trim() || "",
+    health_snapshot_ttl_min: normInt("psHealthTtlMin", 240),
   });
 }
 
@@ -5249,6 +5366,7 @@ async function handleRescanJudgeSources() {
     const data = res?.data || res;
     if (data.jev_mode) state.jevMode = data.jev_mode;
     if (data.wakeup_mode_info) state.wakeupModeInfo = data.wakeup_mode_info;
+    if (data.health_status) state.healthStatus = data.health_status;
     if (Array.isArray(data.available_providers)) state.availableProviders = data.available_providers;
     renderTopbar();
     renderProactiveTab();
@@ -5289,6 +5407,10 @@ async function handleSaveProactiveSettings(e) {
     jev_timeout_sec: parseInt(document.getElementById("psJevTimeout")?.value, 10) || 25,
     jev_context_turns: parseInt(document.getElementById("psJevContextTurns")?.value, 10) || 4,
     max_daily_proactive: Math.min(20, Math.max(0, parseInt(document.getElementById("psMaxDailyProactive")?.value || "0", 10) || 0)),
+    health_integration_enabled: Boolean(document.getElementById("psHealthEnabled")?.checked),
+    health_rest_dnd_enabled: Boolean(document.getElementById("psHealthRestDnd")?.checked),
+    health_snapshot_path: document.getElementById("psHealthSnapshotPath")?.value.trim() || "",
+    health_snapshot_ttl_min: Math.min(1440, Math.max(10, parseInt(document.getElementById("psHealthTtlMin")?.value || "240", 10) || 240)),
   };
   if (state.clearJevKeyPending) {
     payload.clear_jev_api_key = true;
@@ -5303,6 +5425,7 @@ async function handleSaveProactiveSettings(e) {
     if (typeof data.proactive_running === "boolean") state.proactiveRunning = data.proactive_running;
     if (data.jev_mode) state.jevMode = data.jev_mode;
     if (data.wakeup_mode_info) state.wakeupModeInfo = data.wakeup_mode_info;
+    if (data.health_status) state.healthStatus = data.health_status;
     if (Array.isArray(data.available_providers)) state.availableProviders = data.available_providers;
     if (Array.isArray(data.courses)) state.courses = data.courses;
     if (Array.isArray(data.events)) state.events = data.events;
@@ -5363,6 +5486,18 @@ async function handleTestJudge() {
         : "";
       const turnsCnt = Number.isFinite(Number(data.recent_turns_count)) ? Number(data.recent_turns_count) : 0;
       const cfgTurns = Number.isFinite(Number(data.context_turns)) ? Number(data.context_turns) : 4;
+      const hm = data.health_meta && typeof data.health_meta === "object" ? data.health_meta : null;
+      const healthLine = hm
+        ? `\n💓 健康联动：${
+            hm.loaded
+              ? `已读取 ${Number(hm.metric_count || 0)} 项最新指标（同步于 ${escapeHtml(hm.sync_age_label || "未知")} · ${
+                  Array.isArray(hm.fresh_events) && hm.fresh_events.length
+                    ? `${hm.fresh_events.length} 条重点事件`
+                    : "0 条异常事件"
+                }${hm.rest_suppressed ? " · 休息防打扰将拦截" : ""}）`
+              : `已降级（${escapeHtml(hm.reason || hm.status || "unavailable")}）`
+          }`
+        : "";
       const statusCardHtml = data.status_card
         ? `<details class="judge-status-card-details">` +
           `<summary>📋 展开本次发给决策模型的完整状态卡（已读取 ${turnsCnt} 条近期对话 / 上限 ${cfgTurns} 轮）</summary>` +
@@ -5373,7 +5508,8 @@ async function handleTestJudge() {
         `${preflightHtml}` +
         `<strong>🧪 判别试测结果：${verdict}</strong>\n` +
         `来源：${escapeHtml(data.source_label || "")}｜耗时：${data.latency_ms ?? 0}ms\n` +
-        `${metricLine}\n` +
+        `${metricLine}` +
+        `${healthLine}\n` +
         `说明：${escapeHtml(data.verdict_explain || data.reason || "")}${
           data.inner_thought ? "\n💭 内心权衡：" + escapeHtml(data.inner_thought) : ""
         }${
@@ -5400,6 +5536,7 @@ async function handlePinSession(pin) {
     });
     const data = res?.data || res;
     if (data.session_state) state.sessionState = data.session_state;
+    if (data.health_status) state.healthStatus = data.health_status;
     renderProactiveTab();
     showToast(pin ? "已锁定目标推送会话" : "已解除会话锁定", "success");
   } catch (err) {

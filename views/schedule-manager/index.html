@@ -854,6 +854,68 @@
               </div>
               <div id="testJudgeResult" class="wakeup-preview-box" style="display: none;"></div>
             </div>
+
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>💓 健康感知联动</h2>
+                  <span class="muted-subtip">仅作用于轨道 B 决策哨兵（不影响 30 秒硬闹钟与日常聊天）</span>
+                </div>
+                <div class="header-right-controls">
+                  <button type="button" class="btn btn-outline btn-xs" id="refreshHealthStatusBtn">↻ 刷新状态</button>
+                </div>
+              </div>
+
+              <div class="health-status-banner is-muted" id="psHealthStatusBadge">正在检测健康快照联动状态...</div>
+
+              <div class="setting-list" style="margin-top: 10px;">
+                <div class="setting-row">
+                  <div class="setting-row-info">
+                    <div class="setting-row-title">启用健康快照联动</div>
+                    <div class="setting-row-desc">弱依赖读取健康插件只读快照 <code>health_snapshot.json</code>，仅在已锁定目标私聊会话时激活（严格隐私模式），缺失或超期自动静默降级。</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <label class="switch-pill">
+                      <input type="checkbox" id="psHealthEnabled" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-row-info">
+                    <div class="setting-row-title">休息状态防打扰增强</div>
+                    <div class="setting-row-desc">当快照 <code>rest_hint</code> 为 <code>likely_resting</code> 时前置拦截轨道 B 巡检（不调用决策模型、保护休息，硬闹钟不受影响）。</div>
+                  </div>
+                  <div class="setting-row-control">
+                    <label class="switch-pill">
+                      <input type="checkbox" id="psHealthRestDnd" />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <div class="form-row-2" style="margin-top: 12px;">
+                <div class="form-group">
+                  <label for="psHealthSnapshotPath">快照文件路径（留空自动探测同级目录）</label>
+                  <input type="text" id="psHealthSnapshotPath" class="form-input" placeholder="留空自动探测 health_snapshot.json" />
+                </div>
+                <div class="form-group">
+                  <label for="psHealthTtlMin">快照最大有效时长 TTL（分钟，10~1440）</label>
+                  <input type="number" id="psHealthTtlMin" class="form-input" min="10" max="1440" value="240" />
+                </div>
+              </div>
+
+              <div class="settings-action-bar" style="margin-top: 14px;">
+                <button type="submit" class="btn btn-primary">
+                  <svg class="ui-icon ui-icon-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/></svg>
+                  保存全部设置
+                </button>
+                <button type="button" class="btn btn-outline" id="resetHealthFingerprintsBtn">🧹 重置已消费事件指纹</button>
+                <span class="muted-subtip" id="psHealthConsumedHint"></span>
+              </div>
+            </div>
           </div>
         </div>
       </form>
